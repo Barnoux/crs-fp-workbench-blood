@@ -367,8 +367,13 @@ def body_from_data(data: str) -> Optional[str]:
 # ------------------------------------------------------------ caddy / coraza
 
 # Caddy JSON logs: one JSON object per line. Relevant loggers:
-#   http.log.access   -> "handled request" entries (the access log)
-#   http.handlers.waf -> Coraza alerts: '[client ".."] Coraza: Warning. .. [id "..]'
+#   http.log.access[.name] -> "handled request" entries (the access log;
+#                              per-site loggers append the site name)
+#   http.handlers.waf       -> Coraza alerts: '[client ".."] Coraza: Warning. ..'
+#                              and structured "WAF rule violation detected"
+#                              entries (blocked transactions) carrying the
+#                              hostname + unique_id — the only place a WAF
+#                              transaction names its app
 _CORAZA_PAIR_RE = re.compile(r'\[(\w+) "((?:[^"\\]|\\.)*)"\]')
 _CORAZA_CLIENT_RE = re.compile(r'^\[client "([^"]*)"\] Coraza: ([A-Za-z ]+?)\. ')
 _SCORES_RE = re.compile(
@@ -376,10 +381,19 @@ _SCORES_RE = re.compile(
     r'Outbound Scores: blocking=(\d+), detection=(\d+)')
 
 
+def _app_host(host: Optional[str]) -> Optional[str]:
+    """App identity: the hostname without port — Caddy logs host:port."""
+    if not host:
+        return None
+    h, sep, port = host.rpartition(":")
+    return h if sep and port.isdigit() else host
+
+
 @dataclass
 class _CaddyAccess:
     ts: float                # completion time (caddy logs at the end)
     duration: float
+    host: Optional[str]      # app identity (hostname, port stripped)
     rec: AccessRecord        # unique_id empty until the join assigns it
 
 
@@ -414,6 +428,7 @@ def _caddy_access_entry(d: dict) -> _CaddyAccess:
     hdrs = req.get("headers") or {}
     return _CaddyAccess(
         ts=float(d.get("ts") or 0.0), duration=float(d.get("duration") or 0.0),
+        host=_app_host(req.get("host")),
         rec=AccessRecord(
             unique_id="", client_ip=req.get("client_ip"),
             ts=_caddy_ts(d.get("ts")),
@@ -443,19 +458,24 @@ def _caddy_waf_entry(d: dict) -> Optional[_CaddyAlert]:
 
 
 def _parse_caddy_line(line: str):
-    """One Caddy JSON log line -> _CaddyAccess | _CaddyAlert | None."""
+    """One Caddy JSON log line.
+
+    -> _CaddyAccess | _CaddyAlert | ("violation", (unique_id, app_host)) | None
+    """
     if not line.startswith("{"):
         return None
     try:
         d = json.loads(line)
     except ValueError:
         return None
-    lg = d.get("logger")
-    if lg == "http.log.access":
+    lg = d.get("logger") or ""
+    if lg == "http.log.access" or lg.startswith("http.log.access."):
         return _caddy_access_entry(d)
-    if lg == "http.handlers.waf":
-        return _caddy_waf_entry(d)
-    return None
+    if lg != "http.handlers.waf":
+        return None
+    if d.get("msg") == "WAF rule violation detected" and d.get("unique_id"):
+        return ("violation", (d["unique_id"], _app_host(d.get("hostname"))))
+    return _caddy_waf_entry(d)
 
 
 def _expand_coraza_alert(ca: _CaddyAlert) -> list[AlertRecord]:
@@ -513,10 +533,13 @@ def is_caddy_log(text: str) -> bool:
     return False
 
 
-def _caddy_entries(texts: list[str]) -> tuple[list[_CaddyAccess], list[_CaddyAlert], int]:
-    """Parse all lines -> (access entries, WAF entries, skipped JSON lines)."""
+def _caddy_entries(texts: list[str]) -> tuple[list[_CaddyAccess], list[_CaddyAlert],
+                                              dict[str, Optional[str]], int]:
+    """Parse all lines -> (access entries, WAF entries, uid -> app host of
+    blocked transactions, skipped JSON lines)."""
     accesses: list[_CaddyAccess] = []
     waf: list[_CaddyAlert] = []
+    violations: dict[str, Optional[str]] = {}
     skipped = 0
     for text in texts:
         for line in text.splitlines():
@@ -527,8 +550,23 @@ def _caddy_entries(texts: list[str]) -> tuple[list[_CaddyAccess], list[_CaddyAle
                 if line.strip().startswith("{"):
                     skipped += 1      # other caddy loggers (tls, layer4, ...)
                 continue
-            (accesses if isinstance(rec, _CaddyAccess) else waf).append(rec)
-    return accesses, waf, skipped
+            if isinstance(rec, tuple):
+                violations[rec[1][0]] = rec[1][1]
+            elif isinstance(rec, _CaddyAccess):
+                accesses.append(rec)
+            else:
+                waf.append(rec)
+    return accesses, waf, violations, skipped
+
+
+def caddy_apps(texts: list[str]) -> list[tuple[str, int]]:
+    """Apps present in the logs: [(app host, requests)], busiest first."""
+    counts: dict[str, int] = {}
+    accesses, _, _, _ = _caddy_entries(texts)
+    for a in accesses:
+        if a.host:
+            counts[a.host] = counts.get(a.host, 0) + 1
+    return sorted(counts.items(), key=lambda kv: -kv[1])
 
 
 def _window_candidates(windows, ends, t: float, client: str,
@@ -702,7 +740,29 @@ def _synthesized_requests(by_uid, seen_uids, corr_by_uid, points_by_uid,
     return requests, verified
 
 
-def ingest_caddy(texts: list[str]) -> "IngestResult":
+def _other_app_uids(accesses, by_uid, violation_host,
+                    host: str) -> set[str]:
+    """WAF transactions that belong to another app than `host`.
+
+    Attribution, strongest signal first: the "WAF rule violation detected"
+    entry (unique_id -> hostname) for blocked transactions; then the
+    time-window join over ALL apps' access entries — a transaction that
+    joins to another app's request belongs to that app. Transactions with
+    no attribution stay (unattributable does not mean other-app).
+    """
+    other: set[str] = set()
+    for uid, h in violation_host.items():
+        if h is not None and h != host and uid in by_uid:
+            other.add(uid)
+    if any(a.host != host for a in accesses):
+        uid_to_idx, _ = _join_transactions(accesses, by_uid)
+        for uid, idx in uid_to_idx.items():
+            if accesses[idx].host != host:
+                other.add(uid)
+    return other
+
+
+def ingest_caddy(texts: list[str], host: Optional[str] = None) -> "IngestResult":
     """Ingest one or more Caddy JSON logs (access + WAF entries interleaved).
 
     Caddy access entries carry no request id, so each WAF transaction
@@ -714,9 +774,14 @@ def ingest_caddy(texts: list[str]) -> "IngestResult":
     for verification; requests without one get the score reconstructed
     from their alerts. The join method is measured (URI-joined / time /
     unjoined) and reported in the verification summary.
-    """
-    accesses, waf, skipped = _caddy_entries(texts)
 
+    host scopes the project to one app: access entries of other apps are
+    excluded, and WAF transactions whose "WAF rule violation detected"
+    entry names another app's hostname are dropped (counted in the join
+    stats). Unattributable transactions (no violation entry, no join)
+    stay as synthesized requests — the unjoined counter keeps them honest.
+    """
+    accesses, waf, violation_host, skipped = _caddy_entries(texts)
     by_uid: dict[str, list[_CaddyAlert]] = {}
     for ca in waf:
         by_uid.setdefault(ca.fields["unique_id"], []).append(ca)
@@ -724,8 +789,19 @@ def ingest_caddy(texts: list[str]) -> "IngestResult":
     # synthesize) like any other, so the coverage views can see what the
     # analyst's own rules catch
 
+    join_stats: dict = {}
+    if host is not None:
+        kept = [a for a in accesses if a.host == host]
+        join_stats["filtered_requests"] = len(accesses) - len(kept)
+        other = _other_app_uids(accesses, by_uid, violation_host, host)
+        join_stats["filtered_waf"] = len(other)
+        by_uid = {u: cas for u, cas in by_uid.items() if u not in other}
+        accesses = kept
+
     alerts, corr_by_uid = _caddy_alerts(by_uid)
-    uid_to_idx, join_stats = _join_transactions(accesses, by_uid)
+    uid_to_idx, joined = _join_transactions(accesses, by_uid)
+    joined.update(join_stats)          # host-scoping stats (if any) come first
+    join_stats = joined
     idx_to_uids, group_uid_of, corr_of_request = _group_transactions(
         uid_to_idx, corr_by_uid)
 
@@ -816,16 +892,18 @@ def _parse_error_log(text: str) -> tuple[list[AlertRecord], int]:
     return alerts, skipped
 
 
-def ingest(access_text: str, error_text: str) -> IngestResult:
+def ingest(access_text: str, error_text: str,
+           host: Optional[str] = None) -> IngestResult:
     """Ingest a log pair. Dispatches on format:
 
     - netnea extended Apache access log + ModSecurity error log (tutorial-8)
     - Caddy JSON logs (Coraza WAF): one or both arguments may be Caddy logs
-      (access + WAF entries are interleaved in the same file); they are merged.
+      (access + WAF entries are interleaved in the same file); they are
+      merged. host scopes a Caddy ingest to one app (see ingest_caddy).
     """
     texts = [t for t in (access_text, error_text) if t and t.strip()]
     if any(is_caddy_log(t) for t in texts):
-        return ingest_caddy(texts)
+        return ingest_caddy(texts, host)
 
     requests, skipped_a = _parse_access_log(access_text)
     alerts, skipped_e = _parse_error_log(error_text)

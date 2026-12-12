@@ -43,7 +43,10 @@ CREATE TABLE IF NOT EXISTS ingest_stats(
   independent_checked INTEGER NOT NULL DEFAULT 0,
   joined_by_uri INTEGER NOT NULL DEFAULT 0,
   joined_by_time INTEGER NOT NULL DEFAULT 0,
-  unjoined INTEGER NOT NULL DEFAULT 0
+  unjoined INTEGER NOT NULL DEFAULT 0,
+  app_host TEXT,                       -- caddy: the one app this ingest covers
+  filtered_requests INTEGER NOT NULL DEFAULT 0,   -- caddy: other apps' requests
+  filtered_waf INTEGER NOT NULL DEFAULT 0         -- caddy: other apps' WAF txns
 );
 CREATE TABLE IF NOT EXISTS ingest_mismatch_sample(
   project_id INTEGER NOT NULL,
@@ -123,7 +126,7 @@ LEFT JOIN (SELECT t.alert_id, GROUP_CONCAT(t.tag) AS tags
 
 _STAT_KEYS = ("requests", "alerts", "checked", "mismatches", "mass_requests",
               "mass_alerts", "independent_checked", "joined_by_uri",
-              "joined_by_time", "unjoined")
+              "joined_by_time", "unjoined", "filtered_requests", "filtered_waf")
 
 
 @contextmanager
@@ -161,6 +164,17 @@ def _table_names(conn) -> set[str]:
         "SELECT name FROM sqlite_master WHERE type='table'")}
 
 
+def _add_missing_columns(conn, table: str, decls: dict):
+    """ALTER TABLE ADD COLUMN for every (column -> SQL decl) not present.
+    A missing table has no columns to add — nothing to do."""
+    have = _columns(conn, table)
+    if not have:
+        return
+    for col, decl in decls.items():
+        if col not in have:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+
+
 def _migrate(conn):
     """Idempotent schema evolution, including the 3NF restructure.
 
@@ -169,7 +183,9 @@ def _migrate(conn):
     explode into alert_tags, the projects.verify_json blob becomes
     ingest_stats scalars plus the mismatch-sample child table, combo
     verdicts split into atomic uri/target, and the copied/derived columns
-    (alerts.msg/pl/attack_class/points/uri/tags, requests.label*) drop."""
+    (alerts.msg/pl/attack_class/points/tags, requests.label*) drop.
+    Later shapes only gain columns (alerts.uri; the Caddy app-scoping
+    ingest_stats columns) — additive, never destructive."""
     vcols = _columns(conn, "verdicts")
     if "deleted_at" not in vcols:
         conn.execute("ALTER TABLE verdicts ADD COLUMN deleted_at TEXT")
@@ -182,15 +198,20 @@ def _migrate(conn):
     acols = _columns(conn, "alerts")
     if "msg" in acols:                     # pre-3NF alerts table
         _migrate_alerts_3nf(conn)
-        acols = _columns(conn, "alerts")
-    if "uri" not in acols:  # intermediate dev builds: no [uri] evidence ever
-        conn.execute("ALTER TABLE alerts ADD COLUMN uri TEXT")  # recorded; joins fall back to time-fit
+    # intermediate dev builds never recorded the alert's [uri] evidence:
+    # the column exists (NULL), joins fall back to time-fit
+    _add_missing_columns(conn, "alerts", {"uri": "TEXT"})
     rcols = _columns(conn, "requests")
     for col in ("label", "label_note", "labeled_at"):
         if col in rcols:
             conn.execute(f"ALTER TABLE requests DROP COLUMN {col}")
     if "verify_json" in _columns(conn, "projects"):
         _migrate_stats_3nf(conn)
+    # caddy app-scoping columns (post-3NF databases predate them)
+    _add_missing_columns(conn, "ingest_stats", {
+        "app_host": "TEXT",
+        "filtered_requests": "INTEGER NOT NULL DEFAULT 0",
+        "filtered_waf": "INTEGER NOT NULL DEFAULT 0"})
     # the known-good-IP fast path is withdrawn: its verdicts move to the
     # Deleted-verdicts ledger (labels they applied stay operative)
     conn.execute("UPDATE verdicts SET deleted_at=COALESCE(deleted_at, ?)"
@@ -269,9 +290,11 @@ def create_project(name: str, verify: dict) -> int:
         cur = db.execute("INSERT INTO projects(name, created_at) VALUES (?,?)",
                          (name or "Untitled project", _now()))
         pid = cur.lastrowid
-        db.execute("INSERT INTO ingest_stats(project_id, " + ", ".join(_STAT_KEYS)
-                   + ") VALUES (" + str(pid) + ", "
-                   + ", ".join(str(verify.get(k) or 0) for k in _STAT_KEYS) + ")")
+        db.execute("INSERT INTO ingest_stats(project_id, app_host, "
+                   + ", ".join(_STAT_KEYS) + ") VALUES (?,?,"
+                   + ",".join("?" * len(_STAT_KEYS)) + ")",
+                   (pid, verify.get("app_host"))
+                   + tuple(verify.get(k) or 0 for k in _STAT_KEYS))
         db.executemany("INSERT INTO ingest_mismatch_sample(project_id, position, uid)"
                        " VALUES (?,?,?)", [(pid, pos, uid) for pos, uid in enumerate(sample)])
         return pid

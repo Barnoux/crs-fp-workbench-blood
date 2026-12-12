@@ -3,7 +3,7 @@
 The Caddy access log is JSON with no request id and no score column; the WAF
 alerts live in the same file (logger http.handlers.waf). These tests pin:
 
-- format detection (plain + .gz, tls-noise-tolerant)
+- format detection (plain JSON, tls-noise-tolerant — gz is NOT supported)
 - the time-window join of Coraza transactions to access entries (HTTP/2
   overlap: one window claimed by at most one transaction)
 - match expansion: Coraza deduplicates one rule's multiple matches into a
@@ -13,8 +13,12 @@ alerts live in the same file (logger http.handlers.waf). These tests pin:
 - verification against the rule 980170 correlation report
 - unjoinable transactions (log rotation gap) become synthesized requests,
   never dropped and never mis-joined
+- app scoping: a Caddy file can carry several apps (per-site loggers
+  http.log.access.<name>); ingest_caddy(host=...) keeps one app — other
+  apps' requests are excluded and their WAF transactions are attributed
+  away via the "WAF rule violation detected" unique_id->hostname entry or
+  the cross-app join
 """
-import gzip
 import json
 import re
 import os
@@ -24,7 +28,7 @@ from conftest import demo_texts
 
 CDIR = os.path.join(os.path.dirname(__file__), "..", "..", "caddy")
 PLAIN = os.path.join(CDIR, "caddy.log")
-ROTATED = os.path.join(CDIR, "caddy-2025-10-28T13-23-52.780.log.gz")
+ERRLOG = os.path.join(CDIR, "caddy-error.log")
 
 
 # ------------------------------------------------------------- inline sample
@@ -173,47 +177,170 @@ def test_ingest_dispatches_on_format(pid):
     assert res.requests, "netnea pair must still parse through the old path"
 
 
+# --------------------------------------------------------- app scoping
+
+def _violation(ts, uid, hostname, client="9.9.9.9", uri="/api/x"):
+    return json.dumps({
+        "level": "error", "ts": ts, "logger": "http.handlers.waf",
+        "msg": "WAF rule violation detected", "hostname": hostname,
+        "uri": uri, "client_ip": client, "unique_id": uid,
+    })
+
+
+def _site_access(logger, ts, dur, uri, host, ip="9.9.9.9"):
+    line = json.loads(_access(ts, dur, uri, ip=ip))
+    line["logger"] = logger
+    line["request"]["host"] = host
+    return json.dumps(line)
+
+
+def test_per_site_access_loggers_are_parsed():
+    """Caddy names per-site access loggers http.log.access.<name> — those
+    entries are real requests and must not be skipped."""
+    from app.parsers import ingest
+
+    text = "\n".join([
+        _site_access("http.log.access.vaultwarden", 1000.0, 0.1, "/api/x",
+                     "vault.example:443"),
+        _site_access("http.log.access.fizzy", 2000.0, 0.1, "/fizz",
+                     "fizz.example:8443"),
+    ])
+    res = ingest(text, "")
+    assert len(res.requests) == 2
+    assert {r.uri for r in res.requests} == {"/api/x", "/fizz"}
+
+
+def test_caddy_apps_lists_hosts_busiest_first():
+    from app.parsers import caddy_apps
+
+    text = "\n".join([
+        _site_access("http.log.access.a", 1000.0, 0.1, "/1", "a.example"),
+        _site_access("http.log.access.b", 2000.0, 0.1, "/2", "b.example"),
+        _site_access("http.log.access.b", 3000.0, 0.1, "/3", "b.example"),
+    ])
+    assert caddy_apps([text]) == [("b.example", 2), ("a.example", 1)]
+
+
+def test_scoping_keeps_one_app_and_attributes_the_rest():
+    """One project, one app: other apps' requests are excluded, their WAF
+    transactions are dropped — attributed by the violation entry (blocked)
+    or by the cross-app join (warning-only). Unattributable transactions
+    stay (synthesized), never silently dropped."""
+    from app.parsers import ingest_caddy
+
+    text = "\n".join([
+        # app A: a request carrying two transactions' alerts
+        _site_access("http.log.access.a", 1000.0, 0.10, "/api/ciphers/abc",
+                     "a.example", ip="9.9.9.9"),
+        _waf(999.95, "txA", "942420", "warning", client="9.9.9.9"),
+        # app B: one blocked transaction (violation entry names B)
+        _site_access("http.log.access.b", 2000.0, 0.10, "/fizz",
+                     "b.example", ip="7.7.7.7"),
+        _waf(1999.95, "txB", "942431", "warning", client="7.7.7.7"),
+        _violation(2000.0, "txB", "b.example"),
+        # app B: one warning-only transaction, attributable only by the join
+        _site_access("http.log.access.b", 3000.0, 0.10, "/fizz2",
+                     "b.example", ip="7.7.7.7"),
+        _waf(2999.95, "txC", "942436", "warning", client="7.7.7.7"),
+        # no access entry at all and no violation: unattributable, kept
+        _waf(9999.0, "txD", "932240", "warning", client="7.7.7.7"),
+    ])
+    res = ingest_caddy([text], "a.example")
+    s = res.verification_summary
+    assert s["filtered_requests"] == 2      # b.example's two requests
+    assert s["filtered_waf"] == 2            # txB (violation) + txC (join)
+    assert {r.uri for r in res.requests} == {"/api/ciphers/abc", "/api/x"}
+    assert {a.unique_id for a in res.alerts} == {"txA", "txD"}
+    assert s["unjoined"] == 1                # txD: synthesized, kept visible
+
+
+def test_scoping_single_app_changes_nothing():
+    """Scoping to the only app present must not distort the ingest."""
+    from app.parsers import ingest_caddy
+
+    text = "\n".join([
+        _access(1000.0, 0.10, "/api/ciphers/abc"),
+        _waf(999.95, "txA", "942420", "warning"),
+    ])
+    scoped = ingest_caddy([text], "vault.example")
+    unscoped = ingest_caddy([text])
+    assert len(scoped.requests) == len(unscoped.requests) == 1
+    assert len(scoped.alerts) == len(unscoped.alerts)
+    assert scoped.verification_summary["filtered_requests"] == 0
+    assert scoped.verification_summary["filtered_waf"] == 0
+
+
+def test_waf_handler_noise_is_skipped_not_misparsed():
+    """The WAF logger also emits housekeeping lines: structured violation
+    entries without a unique_id, and plugin warnings ('unclosed quotes in
+    action line'). None of them is an alert or an attribution signal —
+    they count as skipped, exactly like the tls/system loggers."""
+    from app.parsers import ingest
+
+    text = "\n".join([
+        _access(1000.0, 0.10, "/api/x"),
+        _violation(1000.0, "", "a.example"),          # no unique_id
+        json.dumps({"level": "warn", "ts": 1000.0,
+                    "logger": "http.handlers.waf",
+                    "msg": "unclosed quotes in action line",
+                    "actions": "id:'200003',phase:2,t:none,log,deny"}),
+        "plain-text noise line",                      # not JSON at all
+        '{"level": broken json',                      # malformed JSON
+    ])
+    res = ingest(text, "")
+    assert len(res.requests) == 1 and not res.alerts
+    assert res.skipped_access == 3
+
+
 # ------------------------------------------------------- real-log integration
 
-@pytest.mark.skipif(not (os.path.exists(PLAIN) and os.path.exists(ROTATED)),
+@pytest.mark.skipif(not (os.path.exists(PLAIN) and os.path.exists(ERRLOG)),
                     reason="real caddy logs not present")
 class TestRealCaddyLogs:
     @pytest.fixture(scope="class")
-    def res(self):
-        from app.parsers import ingest_caddy
-
+    def texts(self):
         with open(PLAIN) as f:
             plain = f.read()
-        with gzip.open(ROTATED, "rt", errors="replace") as f:
-            rotated = f.read()
-        return ingest_caddy([plain, rotated])
+        with open(ERRLOG) as f:
+            errlog = f.read()
+        return [plain, errlog]
+
+    @pytest.fixture(scope="class")
+    def res(self, texts):
+        from app.parsers import ingest_caddy
+
+        return ingest_caddy(texts)
 
     def test_totals(self, res):
-        assert len(res.requests) == 12785  # 12756 access + 29 synthesized
-        assert len(res.alerts) == 1095     # 328 CRS + 767 custom (900-series)
-        assert res.mismatch_uids == []          # every 980170 score reconstructs
-        assert res.verified_requests == 292
+        assert len(res.requests) == 8234  # 8175 access + 59 synthesized
+        assert len(res.alerts) == 1133    # 871 CRS + 262 custom (900-series)
+        assert len(res.mismatch_uids) == 8   # interrupted multipart txns
+        assert res.verified_requests == 385
 
     def test_blocked_at_five_matches_blocking_events(self, res):
         blocked = [r for r in res.requests if (r.score_in or 0) >= 5]
-        assert len(blocked) == 29               # == the 29 coraza 949110 events
+        assert len(blocked) == 353
 
     def test_custom_rules_kept_but_never_block(self, res):
         """Custom rules are KEPT (coverage views) — 0 points, never blocking."""
         from app.parsers import is_custom_rule
         custom = [a for a in res.alerts if is_custom_rule(a.rule_id)]
-        assert len(custom) == 767
+        assert len(custom) == 262
         assert all(a.severity == "emergency" for a in custom)
         assert all(a.points == 0 for a in custom)
-        assert res.skipped_access >= 100000     # tls/system lines ignored
+        assert res.skipped_access >= 8000       # tls/system lines ignored
 
-    def test_mass_consistency(self, res):
-        """Custom rules carry 0 points, so the mass identity still holds."""
+    def test_mass_consistency_outside_mismatches(self, res):
+        """The mass identity holds for every transaction except the 8 the
+        verification itself flags (interrupted multipart transactions whose
+        980170 blocking score outruns the alerts logged)."""
         from app.parsers import is_custom_rule
-        mass_req = sum(r.score_in or 0 for r in res.requests)
+        bad = set(res.mismatch_uids)
+        mass_req = sum(r.score_in or 0 for r in res.requests
+                       if r.unique_id not in bad)
         mass_alert = sum(a.points for a in res.alerts
-                         if not is_custom_rule(a.rule_id))
-        assert mass_req == mass_alert == 1037
+                         if not is_custom_rule(a.rule_id) and a.unique_id not in bad)
+        assert mass_req == mass_alert
 
     def test_rule_coverage(self, res):
         """CRS analysis only ever sees the CRS range; the analyst's own
@@ -226,31 +353,56 @@ class TestRealCaddyLogs:
         customs = {a.rule_id for a in res.alerts if is_custom_rule(a.rule_id)}
         assert customs and all(r < 900000 for r in customs)
 
+    def test_apps_found_and_scoping(self, texts):
+        """The real logs carry two apps; a project scoped to one keeps its
+        traffic and attributes the other app's transactions away."""
+        from app.parsers import caddy_apps, ingest_caddy
 
-@pytest.mark.skipif(not (os.path.exists(PLAIN) and os.path.exists(ROTATED)),
+        apps = caddy_apps(texts)
+        assert [h for h, _ in apps] == ["vaultwarden.one4all.icu",
+                                        "fizzy.one4all.icu"]
+        vw = ingest_caddy(texts, "vaultwarden.one4all.icu").verification_summary
+        assert vw["requests"] == 7536 and vw["alerts"] == 1030
+        assert vw["filtered_requests"] == 696 and vw["filtered_waf"] == 104
+        assert vw["unjoined"] == 57
+        fz = ingest_caddy(texts, "fizzy.one4all.icu").verification_summary
+        assert fz["requests"] == 714 and fz["alerts"] == 149
+        assert fz["filtered_requests"] == 7479 and fz["filtered_waf"] == 494
+        assert fz["mismatches"] == 0
+
+
+@pytest.mark.skipif(not (os.path.exists(PLAIN) and os.path.exists(ERRLOG)),
                     reason="real caddy logs not present")
 class TestRealUploadEndToEnd:
-    """Upload the real logs through /projects/create like the browser does
-    (including the .gz), then exercise the analysis pages."""
+    """Upload the real logs through /projects/create like the browser does;
+    two apps are present, so the picker step scopes the project to one."""
+
+    def _files(self):
+        with open(PLAIN, "rb") as f:
+            plain_bytes = f.read()
+        with open(ERRLOG, "rb") as f:
+            errlog_bytes = f.read()
+        return [("access_log", ("caddy.log", plain_bytes, "application/json")),
+                ("error_log", ("caddy-error.log", errlog_bytes, "application/json"))]
 
     def test_upload_and_browse(self):
-        import gzip
-
         from fastapi.testclient import TestClient
 
         from app.main import app
 
-        with open(PLAIN, "rb") as f:
-            plain_bytes = f.read()
-        with open(ROTATED, "rb") as f:      # raw .gz bytes, as the browser sends it
-            gz_bytes = f.read()
-
         client = TestClient(app)
         r = client.post("/projects/create",
                         data={"name": "vaultwarden (caddy, coraza, CRS 4.18)"},
-                        files=[("access_log", ("caddy.log", plain_bytes, "application/json")),
-                               ("error_log", ("caddy-2025-10-28T13-23-52.780.log.gz",
-                                              gz_bytes, "application/gzip"))],
+                        files=self._files(), follow_redirects=False)
+        # two apps in the log: the picker asks which one the project covers
+        assert r.status_code == 200 and "Which app" in r.text
+        assert "vaultwarden.one4all.icu" in r.text
+        assert "fizzy.one4all.icu" in r.text
+        token = re.search(r'name="token" value="([^"]+)"', r.text).group(1)
+
+        r = client.post("/projects/create-caddy",
+                        data={"token": token, "name": "",
+                              "app_host": "vaultwarden.one4all.icu"},
                         follow_redirects=False)
         assert r.status_code == 303
         pid = int(r.headers["location"].rsplit("/", 1)[-1])
@@ -259,11 +411,21 @@ class TestRealUploadEndToEnd:
         from app import db as adb
 
         verify = adb.get_project(pid)["verify"]
-        assert verify["requests"] == 12785
-        assert verify["mismatches"] == 0
-        assert verify["independent_checked"] == 292
+        assert verify["requests"] == 7536
+        assert verify["app_host"] == "vaultwarden.one4all.icu"
+        assert verify["filtered_requests"] == 696
+        assert verify["filtered_waf"] == 104
+        assert verify["mismatches"] == 8
+        assert verify["independent_checked"] == 281
         r = client.get(f"/p/{pid}")
-        assert r.status_code == 200
+        assert r.status_code == 200 and "App scope" in r.text
+
+        # the stash was one-shot: replaying the token fails cleanly
+        r = client.post("/projects/create-caddy",
+                        data={"token": token, "name": "x",
+                              "app_host": "vaultwarden.one4all.icu"},
+                        follow_redirects=False)
+        assert r.status_code == 410
 
         # cluster details (CRS rules; custom-rule clusters no longer exist)
         for rid in ("942420", "942431", "932236"):
@@ -281,6 +443,41 @@ class TestRealUploadEndToEnd:
         # hunt views
         for view in ("ips", "duplicates", "outliers"):
             assert client.get(f"/p/{pid}/hunt", params={"view": view}).status_code == 200
+
+    def test_single_app_upload_skips_the_picker(self):
+        from fastapi.testclient import TestClient
+
+        from app.main import app
+
+        with open(PLAIN, "rb") as f:
+            plain_bytes = f.read()
+        client = TestClient(app)
+        r = client.post("/projects/create",
+                        data={"name": "vw-only"},
+                        files=[("access_log", ("caddy.log", plain_bytes,
+                                               "application/json"))],
+                        follow_redirects=False)
+        assert r.status_code == 303          # one app: straight to the project
+
+    def test_gz_uploads_are_rejected_not_decompressed(self):
+        """Caddy JSON logs arrive as plain files: gzipped bytes are garbage,
+        not a format we silently unpack."""
+        import gzip
+
+        from fastapi.testclient import TestClient
+
+        from app.main import app
+
+        gz_bytes = gzip.compress(
+            ('{"level":"info","ts":1.0,"logger":"http.log.access","msg":"x"}\n'
+             ).encode())
+        client = TestClient(app)
+        r = client.post("/projects/create",
+                        data={"name": "gz"},
+                        files=[("access_log", ("caddy.log.gz", gz_bytes,
+                                                "application/gzip"))],
+                        follow_redirects=False)
+        assert r.status_code == 400 and "No requests could be parsed" in r.text
 
 
 def test_uri_pattern_collapses_endpoint_noise(pid):

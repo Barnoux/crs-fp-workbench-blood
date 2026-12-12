@@ -20,8 +20,14 @@ Two WAF setups are supported; the format is detected per uploaded file:
   log (with per-request anomaly scores) + the error log with ModSecurity
   alert lines. Verified against the tutorial-8 example logs.
 - **Caddy + Coraza** (CRS 4.x): Caddy's JSON logs — access entries and WAF
-  alerts (`http.handlers.waf`) live in the same file; upload several rotated
-  files (plain or `.gz`) and they are merged. Coraza deduplicates a rule's
+  alerts (`http.handlers.waf`) live in the same file; upload several files
+  (plain JSON) and they are merged. One Caddy file can carry several apps
+  (per-site loggers `http.log.access.<name>`): a project is scoped to
+  **one app** — you pick it at upload when several are present, other
+  apps' requests are excluded and their WAF transactions are attributed
+  away (via the `WAF rule violation detected` entry's `unique_id` ->
+  `hostname`, or the cross-app time-window join) and counted on the
+  dashboard. Coraza deduplicates a rule's
   multiple matches into one line with `[data_match_N]` pairs — every match
   scores, so every match becomes its own alert. The access log has no score
   column: per-request scores are taken from the rule 980170 correlation
@@ -53,7 +59,7 @@ Then click **"Load tutorial-8 demo"** on the home page. The demo dataset
 Run the tests:
 
 ```sh
-.venv/bin/python -m pytest tests/ -q     # 87 tests
+.venv/bin/python -m pytest tests/ -q     # 96 tests
 ```
 
 ## The workflow the app walks you through

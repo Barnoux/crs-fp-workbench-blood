@@ -6,3 +6,4 @@ workbench.db*
 .qa/
 .metrics/
 target/
+.staging/

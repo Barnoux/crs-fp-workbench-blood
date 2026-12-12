@@ -238,3 +238,29 @@ def test_migration_adds_missing_alert_uri_column(tmp_path, monkeypatch):
     pid = db.create_project("intermediate-project", res.verification_summary)
     db.insert_dataset(pid, res.requests, res.alerts)  # crashed before the fix
     assert db.crs_alerts_iter(pid) is not None
+
+
+def test_migration_adds_caddy_scoping_columns(tmp_path, monkeypatch):
+    """Databases created before Caddy app-scoping lack ingest_stats.app_host
+    / filtered_requests / filtered_waf — migration adds them in place."""
+    db_path = tmp_path / "pre-scoping.db"
+    import app.db as db
+    monkeypatch.setattr(db, "DB_PATH", str(db_path))
+    db.init_db()                      # fresh DB: has the columns
+    conn = sqlite3.connect(db_path)
+    for col in ("app_host", "filtered_requests", "filtered_waf"):
+        conn.execute(f"ALTER TABLE ingest_stats DROP COLUMN {col}")
+    conn.commit()
+    conn.close()
+    db.init_db()                      # migration restores them
+    conn = sqlite3.connect(db_path)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(ingest_stats)")]
+    conn.close()
+    assert {"app_host", "filtered_requests", "filtered_waf"} <= set(cols)
+    # and a scoped caddy project stores its stats through them
+    verify = {"requests": 1, "alerts": 1, "app_host": "vault.example",
+              "filtered_requests": 2, "filtered_waf": 3}
+    pid = db.create_project("scoped", verify)
+    stats = db.ingest_stats(pid)
+    assert stats["app_host"] == "vault.example"
+    assert stats["filtered_requests"] == 2 and stats["filtered_waf"] == 3

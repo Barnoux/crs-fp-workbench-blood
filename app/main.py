@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
+import time
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -14,10 +16,11 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from . import analysis, db, kb
-from .parsers import ingest
+from .parsers import caddy_apps, ingest, ingest_caddy, is_caddy_log
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DEMO_DIR = os.path.join(os.path.dirname(APP_DIR), "demo")
+STAGING_DIR = os.path.join(os.path.dirname(APP_DIR), ".staging")
 
 app = FastAPI(title="CRS False-Positive Workbench")
 
@@ -105,30 +108,100 @@ async def create_project(request: Request, name: str = Form(...),
     """Create a project from uploaded logs.
 
     Accepts the netnea pair (extended Apache access log + ModSecurity error
-    log) or Caddy JSON logs (Coraza WAF, one or more files, plain or .gz) —
-    the format is detected per file and Caddy files are merged."""
-    access_text = _decode_log(await access_log.read(), access_log.filename)
+    log) or Caddy JSON logs (Coraza WAF, one or more files) — the format is
+    detected per file and Caddy files are merged. A Caddy log serving
+    several apps goes to a host picker: one project, one app.
+    """
+    access_text = _decode_log(await access_log.read())
     error_text = ""
     if error_log is not None and error_log.filename:
-        error_text = _decode_log(await error_log.read(), error_log.filename)
+        error_text = _decode_log(await error_log.read())
+    texts = [t for t in (access_text, error_text) if t and t.strip()]
+    if any(is_caddy_log(t) for t in texts):
+        apps = caddy_apps(texts)
+        if len(apps) > 1:
+            token = _stash_upload(name, texts)
+            return templates.TemplateResponse(
+                request, "pick_app.html",
+                {"token": token, "name": name, "apps": apps})
+        host = apps[0][0] if apps else None
+        res = ingest_caddy(texts, host)
+        return _finish_create(request, name, res, host)
     res = ingest(access_text, error_text)
+    return _finish_create(request, name, res)
+
+
+def _finish_create(request: Request, name: str, res, app_host=None):
+    """Shared tail of every creation path: guard, persist, redirect."""
     if not res.requests:
         return HTMLResponse("No requests could be parsed. Supported formats: the "
                             "netnea extended Apache log pair, or Caddy JSON logs "
                             "(Coraza WAF). Is this one of them?", status_code=400)
     verify = res.verification_summary
     verify["mismatch_uids_sample"] = res.mismatch_uids[:20]
+    if app_host:
+        verify["app_host"] = app_host
     pid = db.create_project(name or "Untitled project", verify)
     db.insert_dataset(pid, res.requests, res.alerts)
     return RedirectResponse(f"/p/{pid}", status_code=303)
 
 
-def _decode_log(data: bytes, filename: str | None) -> str:
-    """Decode uploaded log bytes; .gz files are decompressed transparently."""
-    if filename and filename.lower().endswith(".gz"):
-        import gzip
-        return gzip.decompress(data).decode("utf-8", "replace")
+def _decode_log(data: bytes) -> str:
+    """Decode uploaded log bytes (plain text: Caddy JSON is never gzipped)."""
     return data.decode("utf-8", "replace")
+
+
+# A multi-app Caddy upload is too big to re-send through the picker form, so
+# the parsed texts wait in .staging under an unguessable token, once only.
+def _stash_upload(name: str, texts: list[str]) -> str:
+    os.makedirs(STAGING_DIR, exist_ok=True)
+    token = secrets.token_urlsafe(16)
+    with open(os.path.join(STAGING_DIR, token + ".json"), "w") as f:
+        json.dump({"name": name, "texts": texts}, f)
+    return token
+
+
+def _pop_stash(token: str) -> dict | None:
+    path = os.path.join(STAGING_DIR, token + ".json")
+    try:
+        with open(path) as f:
+            stash = json.load(f)
+    except (OSError, ValueError):
+        return None
+    os.unlink(path)                     # one-shot: the picker answers once
+    return stash
+
+
+def _sweep_staging(max_age_s: int = 24 * 3600):
+    """Drop stashes abandoned by a picker the user never answered."""
+    try:
+        entries = os.listdir(STAGING_DIR)
+    except OSError:
+        return
+    for e in entries:
+        path = os.path.join(STAGING_DIR, e)
+        try:
+            if time.time() - os.path.getmtime(path) > max_age_s:
+                os.unlink(path)
+        except OSError:
+            pass
+
+
+_sweep_staging()
+
+
+@app.post("/projects/create-caddy")
+async def create_project_caddy(request: Request, token: str = Form(...),
+                               app_host: str = Form(...),
+                               name: str = Form("")):
+    """Second step of a multi-app Caddy upload: ingest scoped to one app."""
+    stash = _pop_stash(token)
+    if stash is None:
+        return HTMLResponse("Unknown or expired upload — please start again "
+                            "from the <a href='/'>project list</a>.",
+                            status_code=410)
+    res = ingest_caddy(stash["texts"], app_host)
+    return _finish_create(request, name or stash["name"], res, app_host)
 
 
 @app.post("/projects/demo")

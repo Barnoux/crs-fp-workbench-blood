@@ -8,16 +8,18 @@
     <h2>Create a project</h2>
     <form action="/projects/create" method="post" enctype="multipart/form-data">
       <p><label>Name<br><input type="text" name="name" placeholder="e.g. drupal-prod baseline"></label></p>
-      <p><label>Log file(s) — netnea Apache pair or Caddy JSON, plain or .gz<br>
+      <p><label>Log file(s) — netnea Apache pair or Caddy JSON<br>
         <input type="file" name="access_log" required></label></p>
-      <p><label>Second log file (netnea error log, or the rotated Caddy log)<br>
+      <p><label>Second log file (netnea error log, or a second Caddy log)<br>
         <input type="file" name="error_log"></label></p>
       <button type="submit">Ingest &amp; verify</button>
     </form>
     <p class="small">The format is detected per file. netnea pair: the extended Apache
       access log (with anomaly scores) + the ModSecurity error log. Caddy: the JSON
-      logs of a Coraza WAF (access + WAF entries interleaved — upload several rotated
-      files and they are merged). Verification: the per-request anomaly score must
+      logs of a Coraza WAF (access + WAF entries interleaved — upload several
+      files and they are merged). A Caddy log serving several apps asks you to
+      pick one app — the project is scoped to it. Verification: the per-request
+      anomaly score must
       equal the sum of its alert contributions (CRITICAL=5, ERROR=4, WARNING=3,
       NOTICE=2; Coraza scores are checked against the rule 980170 correlation
       report; monitor-only rules with severity <i>emergency</i> contribute 0).</p>

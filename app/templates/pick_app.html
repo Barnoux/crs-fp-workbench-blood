@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Pick the app — CRS FP Workbench{% endblock %}
+{% block content %}
+<h1>Which app is this project about?</h1>
+
+<p class="small">The uploaded Caddy logs carry traffic for several apps. A
+project focuses on <b>one app</b>: other apps' requests and WAF transactions
+are excluded at ingest, so a false-positive verdict only ever relates to
+traffic of the app you pick.</p>
+
+<form action="/projects/create-caddy" method="post">
+  <input type="hidden" name="token" value="{{ token }}">
+  <input type="hidden" name="name" value="{{ name }}">
+  {% for host, n in apps %}
+  <p><label><input type="radio" name="app_host" value="{{ host }}"
+      {% if loop.first %}checked{% endif %}>
+    <code>{{ host }}</code> — {{ n }} requests in the log</label></p>
+  {% endfor %}
+  <button type="submit">Create project for this app</button>
+</form>
+{% endblock %}

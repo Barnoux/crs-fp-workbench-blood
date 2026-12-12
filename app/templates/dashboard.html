@@ -18,6 +18,11 @@ alert's own URI (+ time window), {{ verify.joined_by_time }} by time window only
 are the joins worth eyeballing — and {{ verify.unjoined }} without a matching access entry
 (kept as synthesized requests, never dropped).</p>
 {% endif %}
+{% if verify.app_host %}
+<p class="small"><b>App scope:</b> this project covers only <code>{{ verify.app_host }}</code>
+— {{ verify.filtered_requests }} requests and {{ verify.filtered_waf }} WAF transactions of
+other apps were excluded at ingest.</p>
+{% endif %}
 
 <div class="filterbar card">
   <form method="get" action="/p/{{ project.id }}">
