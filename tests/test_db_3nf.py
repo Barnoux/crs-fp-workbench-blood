@@ -193,3 +193,48 @@ def test_legacy_ip_verdicts_are_tombstoned(legacy_db):
     ip_v = next(v for v in tomb if v["kind"] == "ip")
     # withdrawn kinds match nothing live; the reason stays on the record
     assert ip_v["live_labels"] == 0 and ip_v["note"] == "trusted office nat"
+
+
+INTERMEDIATE_SCHEMA = """
+CREATE TABLE projects(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE requests(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL,
+  unique_id TEXT NOT NULL, client_ip TEXT, ts TEXT, method TEXT, uri TEXT,
+  protocol TEXT, status INTEGER, referer TEXT, user_agent TEXT,
+  content_type TEXT, score_in INTEGER, score_out INTEGER);
+CREATE TABLE alerts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL,
+  unique_id TEXT NOT NULL, rule_id INTEGER NOT NULL, severity TEXT,
+  target TEXT, matched_value TEXT, full_value TEXT, data TEXT,
+  label TEXT, label_note TEXT);
+CREATE TABLE verdicts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL,
+  kind TEXT NOT NULL, value TEXT, label TEXT NOT NULL,
+  note TEXT, created_at TEXT NOT NULL, deleted_at TEXT, uri TEXT, target TEXT);
+"""
+
+
+def test_migration_adds_missing_alert_uri_column(tmp_path, monkeypatch):
+    """An intermediate dev-build database (post-3NF alerts, but no uri column)
+    is not caught by the 'msg' pre-3NF trigger — migration must still
+    guarantee alerts.uri exists so ingest does not crash."""
+    db_path = tmp_path / "intermediate.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(INTERMEDIATE_SCHEMA)
+    conn.execute("INSERT INTO projects(name, created_at) VALUES ('mid', '2026-01-01')")
+    conn.commit()
+    conn.close()
+    import app.db as db
+    monkeypatch.setattr(db, "DB_PATH", str(db_path))
+    db.init_db()
+    conn = sqlite3.connect(db_path)
+    assert "uri" in [r[1] for r in conn.execute("PRAGMA table_info(alerts)")]
+    conn.close()
+    # and ingest into that DB works end to end
+    from app.parsers import ingest as run_ingest
+    access, error = demo_texts()
+    res = run_ingest(access, error)
+    pid = db.create_project("intermediate-project", res.verification_summary)
+    db.insert_dataset(pid, res.requests, res.alerts)  # crashed before the fix
+    assert db.crs_alerts_iter(pid) is not None

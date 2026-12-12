@@ -182,6 +182,9 @@ def _migrate(conn):
     acols = _columns(conn, "alerts")
     if "msg" in acols:                     # pre-3NF alerts table
         _migrate_alerts_3nf(conn)
+        acols = _columns(conn, "alerts")
+    if "uri" not in acols:  # intermediate dev builds: no [uri] evidence ever
+        conn.execute("ALTER TABLE alerts ADD COLUMN uri TEXT")  # recorded; joins fall back to time-fit
     rcols = _columns(conn, "requests")
     for col in ("label", "label_note", "labeled_at"):
         if col in rcols:

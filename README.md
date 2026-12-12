@@ -53,7 +53,7 @@ Then click **"Load tutorial-8 demo"** on the home page. The demo dataset
 Run the tests:
 
 ```sh
-.venv/bin/python -m pytest tests/ -q     # 86 tests
+.venv/bin/python -m pytest tests/ -q     # 87 tests
 ```
 
 ## The workflow the app walks you through
