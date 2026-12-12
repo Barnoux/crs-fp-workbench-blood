@@ -53,7 +53,7 @@ Then click **"Load tutorial-8 demo"** on the home page. The demo dataset
 Run the tests:
 
 ```sh
-.venv/bin/python -m pytest tests/ -q     # 82 tests
+.venv/bin/python -m pytest tests/ -q     # 87 tests
 ```
 
 ## The workflow the app walks you through
@@ -171,10 +171,27 @@ Run the tests:
 
 ## Data model
 
-SQLite (`workbench.db`, override with `FPWB_DB`):
-`projects`, `requests` (+label/note), `alerts` (rule, severity, target, matched
-and full values, tags, PL, attack class), `exclusions` (ref type id/tag/range,
-scope global/URI, target param/collection, placement runtime/startup, active).
+SQLite (`workbench.db`, override with `FPWB_DB`), in third normal form:
+
+- `projects` — one row per ingested log set; its `ingest_stats` row (atomic
+  scalars + `ingest_mismatch_sample` child rows) is the audit record of the
+  ingest verification.
+- `requests` — per-request evidence from the access log (URI as logged,
+  with query string; scores).
+- `rules(project_id, rule_id)` — the project's snapshot of the rule facts
+  (msg, PL, attack class): a *per-project* fact keyed by its determinant,
+  so regenerating the KB against a newer CRS never rewrites ingested history.
+- `alerts` — per-alert evidence only: rule ref, the alert line's own `[uri]`
+  (path only — a different fact from the request's URI, which carries the
+  query string), target, matched/full values, `[data]`, labels. Points are
+  computed from severity at read time (never stored); tags live in the
+  `alert_tags(alert_id, tag)` child table.
+- `verdicts` — generalizable judgment patterns; combos stored atomically
+  (`uri`, `target` columns), withdrawal is a tombstone (`deleted_at`) that
+  keeps the justification on the record.
+
+Legacy databases migrate in place at startup (schema evolution in
+`app/db.py:_migrate`).
 
 ## Honest limitations
 

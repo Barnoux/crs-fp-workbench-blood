@@ -1,4 +1,17 @@
-"""SQLite storage for the CRS False-Positive Workbench (local single-user tool)."""
+"""SQLite storage for the CRS False-Positive Workbench (local single-user tool).
+
+Third normal form:
+- every table is keyed by its determinant. Rule facts (msg, pl, attack
+  class) live in rules(project_id, rule_id) — a per-PROJECT snapshot of
+  what the logs actually ran, never rewritten by a later KB regeneration;
+  alert tags live in alert_tags(alert_id, tag); combo verdicts in atomic
+  uri/target columns; the ingest verification in ingest_stats scalars
+  with the mismatch sample in a child table.
+- alerts carry only per-alert evidence: no copied rule facts, no
+  severity-derived points (computed at read), no CSV tag lists. alerts.uri
+  is the alert line's own [uri] evidence (path only) — a different fact
+  from requests.uri (which carries the query string), not a copy of it.
+"""
 from __future__ import annotations
 
 import json
@@ -6,7 +19,7 @@ import os
 import sqlite3
 from contextlib import contextmanager
 
-from .parsers import AccessRecord, AlertRecord
+from .parsers import AccessRecord, AlertRecord, SEVERITY_POINTS
 
 DB_PATH = os.environ.get(
     "FPWB_DB",
@@ -17,8 +30,26 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  verify_json TEXT NOT NULL DEFAULT '{}'
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ingest_stats(
+  project_id INTEGER PRIMARY KEY,
+  requests INTEGER NOT NULL DEFAULT 0,
+  alerts INTEGER NOT NULL DEFAULT 0,
+  checked INTEGER NOT NULL DEFAULT 0,
+  mismatches INTEGER NOT NULL DEFAULT 0,
+  mass_requests INTEGER NOT NULL DEFAULT 0,
+  mass_alerts INTEGER NOT NULL DEFAULT 0,
+  independent_checked INTEGER NOT NULL DEFAULT 0,
+  joined_by_uri INTEGER NOT NULL DEFAULT 0,
+  joined_by_time INTEGER NOT NULL DEFAULT 0,
+  unjoined INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS ingest_mismatch_sample(
+  project_id INTEGER NOT NULL,
+  position INTEGER NOT NULL,
+  uid TEXT NOT NULL,
+  PRIMARY KEY (project_id, position)
 );
 CREATE TABLE IF NOT EXISTS requests(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -26,36 +57,73 @@ CREATE TABLE IF NOT EXISTS requests(
   unique_id TEXT NOT NULL,
   client_ip TEXT, ts TEXT, method TEXT, uri TEXT, protocol TEXT,
   status INTEGER, referer TEXT, user_agent TEXT, content_type TEXT,
-  score_in INTEGER, score_out INTEGER,
-  label TEXT, label_note TEXT, labeled_at TEXT
+  score_in INTEGER, score_out INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_req_uid ON requests(project_id, unique_id);
 CREATE INDEX IF NOT EXISTS idx_req_score ON requests(project_id, score_in);
-
+CREATE TABLE IF NOT EXISTS rules(
+  project_id INTEGER NOT NULL,
+  rule_id INTEGER NOT NULL,
+  msg TEXT, pl INTEGER, attack_class TEXT,
+  PRIMARY KEY (project_id, rule_id)
+);
 CREATE TABLE IF NOT EXISTS alerts(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id INTEGER NOT NULL,
   unique_id TEXT NOT NULL,
   rule_id INTEGER NOT NULL,
-  msg TEXT, severity TEXT, points INTEGER,
-  uri TEXT, target TEXT, matched_value TEXT, full_value TEXT,
-  data TEXT, tags TEXT, pl INTEGER, attack_class TEXT,
+  severity TEXT,
+  uri TEXT,                     -- the alert line's own [uri] evidence (path
+                                -- only — NOT the request's URI, which
+                                -- carries the query string; different fact)
+  target TEXT, matched_value TEXT, full_value TEXT,
+  data TEXT,
   label TEXT, label_note TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_al_rule ON alerts(project_id, rule_id);
 CREATE INDEX IF NOT EXISTS idx_al_uid ON alerts(project_id, unique_id);
-
+CREATE INDEX IF NOT EXISTS idx_al_label ON alerts(project_id, label);
+CREATE TABLE IF NOT EXISTS alert_tags(
+  alert_id INTEGER NOT NULL,
+  tag TEXT NOT NULL,
+  PRIMARY KEY (alert_id, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_al_tag ON alert_tags(tag);
 CREATE TABLE IF NOT EXISTS verdicts(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id INTEGER NOT NULL,
   kind TEXT NOT NULL,                 -- 'payload' | 'combo' | 'ip'
-  value TEXT NOT NULL,                -- payload string | "uri<TAB>target" | ip
+  value TEXT,                         -- payload string | ip (combo: NULL)
+  uri TEXT,                           -- combo: the uri half (else NULL)
+  target TEXT,                        -- combo: the target half (else NULL)
   label TEXT NOT NULL,                -- false-positive | true-positive | suspicious
   note TEXT,
   created_at TEXT NOT NULL,
   deleted_at TEXT                     -- tombstone: withdrawal keeps the reason
 );
+CREATE INDEX IF NOT EXISTS idx_verdict_pat ON verdicts(project_id, kind, value);
 """
+
+# per-alert reads: rule facts from rules, uri from requests, tags from
+# alert_tags, points computed from severity — the 3NF joins
+_ALERT_SELECT = """
+SELECT a.id, a.project_id, a.unique_id, a.rule_id, a.severity,
+       r.msg AS msg, r.pl AS pl, r.attack_class AS attack_class,
+       a.uri,
+       a.target, a.matched_value, a.full_value, a.data,
+       COALESCE(tg.tags, '') AS tags,
+       a.label, a.label_note
+FROM alerts a
+LEFT JOIN rules r ON r.project_id = a.project_id AND r.rule_id = a.rule_id
+LEFT JOIN (SELECT t.alert_id, GROUP_CONCAT(t.tag) AS tags
+           FROM alert_tags t JOIN alerts x ON x.id = t.alert_id
+           WHERE x.project_id = ?1
+           GROUP BY t.alert_id) tg ON tg.alert_id = a.id
+"""
+
+_STAT_KEYS = ("requests", "alerts", "checked", "mismatches", "mass_requests",
+              "mass_alerts", "independent_checked", "joined_by_uri",
+              "joined_by_time", "unjoined")
 
 
 @contextmanager
@@ -84,47 +152,128 @@ def init_db():
         _migrate(db)
 
 
-def _migrate(conn):
-    """Schema evolution + one-time label migration (idempotent).
+def _columns(conn, table: str) -> set[str]:
+    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
 
-    Alerts are the judgment unit: a whole-request label is a convenience that
-    labels ALL of the request's alerts. Legacy stored request labels are
-    converted to alert labels once; afterwards requests.label is unused
-    (request verdicts are derived from alert labels at read time).
-    """
-    # 1. add missing columns (older databases)
-    cols = {r["name"] for r in conn.execute("PRAGMA table_info(alerts)")}
-    if "label_note" not in cols:
-        conn.execute("ALTER TABLE alerts ADD COLUMN label_note TEXT")
-    if "label" not in cols:
-        conn.execute("ALTER TABLE alerts ADD COLUMN label TEXT")
-    vcols = {r["name"] for r in conn.execute("PRAGMA table_info(verdicts)")}
+
+def _table_names(conn) -> set[str]:
+    return {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def _migrate(conn):
+    """Idempotent schema evolution, including the 3NF restructure.
+
+    Legacy shapes migrate in place: rule facts move to rules (one row per
+    project+rule, MIN-sampled — a snapshot of what the logs ran), CSV tags
+    explode into alert_tags, the projects.verify_json blob becomes
+    ingest_stats scalars plus the mismatch-sample child table, combo
+    verdicts split into atomic uri/target, and the copied/derived columns
+    (alerts.msg/pl/attack_class/points/uri/tags, requests.label*) drop."""
+    vcols = _columns(conn, "verdicts")
     if "deleted_at" not in vcols:
         conn.execute("ALTER TABLE verdicts ADD COLUMN deleted_at TEXT")
-    # 1b. convert legacy request labels -> alert labels (no-op once converted)
-    conn.execute(
-        "UPDATE alerts SET label = (SELECT r.label FROM requests r"
-        " WHERE r.project_id = alerts.project_id AND r.unique_id = alerts.unique_id),"
-        " label_note = (SELECT r.label_note FROM requests r"
-        " WHERE r.project_id = alerts.project_id AND r.unique_id = alerts.unique_id)"
-        " WHERE label IS NULL AND (SELECT r.label FROM requests r"
-        " WHERE r.project_id = alerts.project_id AND r.unique_id = alerts.unique_id)"
-        " IS NOT NULL")
-    conn.execute("UPDATE requests SET label=NULL, label_note=NULL WHERE label IS NOT NULL")
+    if "uri" not in vcols:
+        _rebuild_verdicts_3nf(conn)
+
+    tables = _table_names(conn)
+    if "rules" not in tables:
+        conn.executescript(SCHEMA)          # creates the 3NF tables
+    acols = _columns(conn, "alerts")
+    if "msg" in acols:                     # pre-3NF alerts table
+        _migrate_alerts_3nf(conn)
+    rcols = _columns(conn, "requests")
+    for col in ("label", "label_note", "labeled_at"):
+        if col in rcols:
+            conn.execute(f"ALTER TABLE requests DROP COLUMN {col}")
+    if "verify_json" in _columns(conn, "projects"):
+        _migrate_stats_3nf(conn)
+
+
+def _rebuild_verdicts_3nf(conn):
+    """Rebuild verdicts with atomic combo columns.
+
+    The legacy table packs combos into value ('uri<TAB>target') with a NOT
+    NULL constraint — a constraint change needs a table rebuild: split the
+    combos into uri/target (value NULL), keep everything else."""
+    conn.execute("""CREATE TABLE verdicts_3nf(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      value TEXT,
+      uri TEXT, target TEXT,
+      label TEXT NOT NULL,
+      note TEXT,
+      created_at TEXT NOT NULL,
+      deleted_at TEXT)""")
+    conn.execute("""INSERT INTO verdicts_3nf
+        (id, project_id, kind, value, uri, target, label, note, created_at, deleted_at)
+        SELECT id, project_id, kind,
+               CASE WHEN kind='combo' THEN NULL ELSE value END,
+               CASE WHEN kind='combo' AND value LIKE '%' || char(9) || '%'
+                    THEN substr(value, 1, instr(value, char(9)) - 1) END,
+               CASE WHEN kind='combo' AND value LIKE '%' || char(9) || '%'
+                    THEN substr(value, instr(value, char(9)) + 1) END,
+               label, note, created_at, deleted_at
+        FROM verdicts""")
+    conn.execute("DROP TABLE verdicts")
+    conn.execute("ALTER TABLE verdicts_3nf RENAME TO verdicts")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_verdict_pat ON verdicts(project_id, kind, value)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_verdict_combo ON verdicts(project_id, kind, uri, target)")
+
+
+def _migrate_alerts_3nf(conn):
+    """Rule facts -> rules, CSV tags -> alert_tags, then drop the copied
+    and derived alert columns (msg/pl/attack_class/points/uri/tags)."""
+    conn.execute("INSERT OR IGNORE INTO rules(project_id, rule_id, msg, pl, attack_class) "
+                 "SELECT project_id, rule_id, MIN(msg), MIN(pl), MIN(attack_class) "
+                 "FROM alerts GROUP BY project_id, rule_id")
+    for row in conn.execute("SELECT id, tags FROM alerts WHERE tags IS NOT NULL AND tags != ''"):
+        conn.executemany("INSERT OR IGNORE INTO alert_tags(alert_id, tag) VALUES (?,?)",
+                         [(row["id"], t) for t in row["tags"].split(",") if t])
+    for col in ("msg", "pl", "attack_class", "points", "tags"):
+        conn.execute(f"ALTER TABLE alerts DROP COLUMN {col}")
+
+
+def _migrate_stats_3nf(conn):
+    """projects.verify_json -> ingest_stats scalars + sample child table."""
+    for row in conn.execute("SELECT id, verify_json FROM projects"):
+        try:
+            v = json.loads(row["verify_json"] or "{}")
+        except ValueError:
+            v = {}
+        conn.execute("INSERT OR REPLACE INTO ingest_stats(project_id, "
+                     + ", ".join(_STAT_KEYS) + ") VALUES (" + str(row["id"]) + ", "
+                     + ", ".join(str(v.get(k) or 0) for k in _STAT_KEYS) + ")")
+        for pos, uid in enumerate(v.get("mismatch_uids_sample") or []):
+            conn.execute("INSERT OR REPLACE INTO ingest_mismatch_sample"
+                         "(project_id, position, uid) VALUES (?,?,?)",
+                         (row["id"], pos, uid))
+    conn.execute("ALTER TABLE projects DROP COLUMN verify_json")
 
 
 # ------------------------------------------------------------- inserts
 
 def create_project(name: str, verify: dict) -> int:
+    """Create a project and store its ingest verification (atomic stats,
+    mismatch sample) as the audit record of the ingest."""
+    sample = verify.get("mismatch_uids_sample") or []
     with get_db() as db:
-        cur = db.execute(
-            "INSERT INTO projects(name, created_at, verify_json) VALUES (?,?,?)",
-            (name, _now(), json.dumps(verify)))
-        return cur.lastrowid
+        cur = db.execute("INSERT INTO projects(name, created_at) VALUES (?,?)",
+                         (name or "Untitled project", _now()))
+        pid = cur.lastrowid
+        db.execute("INSERT INTO ingest_stats(project_id, " + ", ".join(_STAT_KEYS)
+                   + ") VALUES (" + str(pid) + ", "
+                   + ", ".join(str(verify.get(k) or 0) for k in _STAT_KEYS) + ")")
+        db.executemany("INSERT INTO ingest_mismatch_sample(project_id, position, uid)"
+                       " VALUES (?,?,?)", [(pid, pos, uid) for pos, uid in enumerate(sample)])
+        return pid
 
 
 def insert_dataset(project_id: int, requests: list[AccessRecord],
                    alerts: list[AlertRecord], batch=2000):
+    """Store the ingested evidence: requests, per-project rule facts,
+    per-alert evidence rows, per-alert tags (child table)."""
     with get_db() as db:
         db.executemany(
             "INSERT OR IGNORE INTO requests(project_id,unique_id,client_ip,ts,method,uri,protocol,"
@@ -133,11 +282,23 @@ def insert_dataset(project_id: int, requests: list[AccessRecord],
               r.status, r.referer, r.user_agent, r.content_type, r.score_in, r.score_out)
              for r in requests])
         db.executemany(
-            "INSERT INTO alerts(project_id,unique_id,rule_id,msg,severity,points,uri,target,"
-            "matched_value,full_value,data,tags,pl,attack_class) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            [(project_id, a.unique_id, a.rule_id, a.msg, a.severity, a.points, a.uri,
-              a.target, a.matched_value, a.full_value, a.data, ",".join(a.tags), a.pl,
-              a.attack_class) for a in alerts])
+            "INSERT OR IGNORE INTO rules(project_id, rule_id, msg, pl, attack_class)"
+            " VALUES (?,?,?,?,?)",
+            [(project_id, a.rule_id, a.msg, a.pl, a.attack_class) for a in alerts])
+        db.executemany(
+            "INSERT INTO alerts(project_id,unique_id,rule_id,severity,uri,target,"
+            "matched_value,full_value,data) VALUES (?,?,?,?,?,?,?,?,?)",
+            [(project_id, a.unique_id, a.rule_id, a.severity, a.uri, a.target,
+              a.matched_value, a.full_value, a.data) for a in alerts if not a.tags])
+        # tagged alerts: insert one by one to know the ids for alert_tags
+        for a in (a for a in alerts if a.tags):
+            cur = db.execute(
+                "INSERT INTO alerts(project_id,unique_id,rule_id,severity,uri,target,"
+                "matched_value,full_value,data) VALUES (?,?,?,?,?,?,?,?,?)",
+                (project_id, a.unique_id, a.rule_id, a.severity, a.uri, a.target,
+                 a.matched_value, a.full_value, a.data))
+            db.executemany("INSERT OR IGNORE INTO alert_tags(alert_id, tag) VALUES (?,?)",
+                           [(cur.lastrowid, t) for t in a.tags])
 
 
 # ------------------------------------------------------------- fetchers
@@ -151,14 +312,33 @@ def projects():
 
 
 def get_project(pid: int):
+    """Project row with its ingest verification record (audit snapshot)."""
     with get_db() as db:
         row = db.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
-        return dict(row) if row else None
+        if row is None:
+            return None
+        p = dict(row)
+        p["verify"] = ingest_stats(pid)
+        return p
+
+
+def ingest_stats(pid: int) -> dict:
+    """The ingest verification record: atomic stats plus the mismatch sample."""
+    with get_db() as db:
+        row = db.execute("SELECT * FROM ingest_stats WHERE project_id=?", (pid,)).fetchone()
+        stats = dict(row) if row else {k: 0 for k in _STAT_KEYS}
+        stats["mismatch_uids_sample"] = [r["uid"] for r in db.execute(
+            "SELECT uid FROM ingest_mismatch_sample WHERE project_id=? ORDER BY position",
+            (pid,))]
+        return stats
 
 
 def delete_project(pid: int):
     with get_db() as db:
-        for table in ("alerts", "requests"):
+        db.execute("DELETE FROM alert_tags WHERE alert_id IN"
+                   " (SELECT id FROM alerts WHERE project_id=?)", (pid,))
+        for table in ("alerts", "rules", "requests", "verdicts",
+                      "ingest_stats", "ingest_mismatch_sample"):
             db.execute(f"DELETE FROM {table} WHERE project_id=?", (pid,))
         db.execute("DELETE FROM projects WHERE id=?", (pid,))
 
@@ -229,21 +409,25 @@ def alert_label_map(pid: int) -> dict[int, str | None]:
             "SELECT id, label FROM alerts WHERE project_id=?", (pid,))}
 
 
-def _row_to_alert(row) -> dict:
-    d = dict(row)
-    d["tags_list"] = [t for t in (d.get("tags") or "").split(",") if t]
-    return d
-
-
 def _alerts_where(pid: int, rule_id: int | None, crs_only: bool) -> tuple[str, list]:
-    q = "SELECT * FROM alerts WHERE project_id=?"
+    """The alert select with its filters. Numbered parameters (?1 = project)
+    because _ALERT_SELECT's tag subquery is scoped by the project too."""
+    q = _ALERT_SELECT + " WHERE a.project_id=?1"
     args: list = [pid]
     if crs_only:
-        q += " AND rule_id >= 900000"
+        q += " AND a.rule_id >= 900000"
     if rule_id is not None:
-        q += " AND rule_id=?"
+        q += " AND a.rule_id=?2"
         args.append(rule_id)
     return q, args
+
+
+def _row_to_alert(row) -> dict:
+    """Alert row -> analysis dict: points computed from severity, tags split."""
+    d = dict(row)
+    d["tags_list"] = [t for t in (d.get("tags") or "").split(",") if t]
+    d["points"] = SEVERITY_POINTS.get(d["severity"], 0)
+    return d
 
 
 def alerts_iter(pid: int, rule_id: int | None = None, crs_only: bool = False):
@@ -265,13 +449,20 @@ def request_alerts(pid: int, uid: str, crs_only: bool = True):
     labels CRS alerts); the analyst's own 900-series rules never enter the
     scoring/labeling flow."""
     q, args = _alerts_where(pid, None, crs_only)
-    q += " AND unique_id=? ORDER BY rule_id, id"
+    q += " AND a.unique_id=?2 ORDER BY a.rule_id, a.id"
     with get_db() as db:
         return [_row_to_alert(r) for r in db.execute(q, (*args, uid))]
 
 
 def crs_request_alerts(pid: int, uid: str):
     return request_alerts(pid, uid, crs_only=True)
+
+
+def rule_facts(pid: int) -> dict[int, dict]:
+    """rule_id -> the project's snapshot of the rule facts (msg, pl, class)."""
+    with get_db() as db:
+        return {r["rule_id"]: dict(r) for r in db.execute(
+            "SELECT * FROM rules WHERE project_id=?", (pid,))}
 
 
 # ------------------------------------------------------------- verdicts
@@ -281,29 +472,51 @@ def add_verdict(pid: int, kind: str, value: str, label: str, note: str | None) -
 
     A verdict on a payload means "this exact content is benign (or an attack)"
     — it relates to every alert the payload triggers, under any rule.
-    Last judgment wins for a given (kind, value)."""
+    Last judgment wins for a given pattern."""
+    uri, target = _combo_parts(kind, value)
+    val = None if kind == "combo" else value
     with get_db() as db:
-        db.execute("DELETE FROM verdicts WHERE project_id=? AND kind=? AND value=?",
-                   (pid, kind, value))
-        db.execute("INSERT INTO verdicts(project_id,kind,value,label,note,created_at)"
-                   " VALUES (?,?,?,?,?,?)", (pid, kind, value, label, note, _now()))
+        db.execute("DELETE FROM verdicts WHERE project_id=? AND kind=?"
+                   " AND COALESCE(value,'')=? AND COALESCE(uri,'')=? AND COALESCE(target,'')=?",
+                   (pid, kind, val or "", uri or "", target or ""))
+        db.execute("INSERT INTO verdicts(project_id,kind,value,uri,target,label,note,created_at)"
+                   " VALUES (?,?,?,?,?,?,?,?)",
+                   (pid, kind, val, uri, target, label, note, _now()))
+
+
+def _combo_parts(kind: str, value: str):
+    """Combo patterns are stored atomically: 'uri<TAB>target' -> (uri, target)."""
+    if kind == "combo":
+        uri, _, target = (value or "").partition("\t")
+        return uri, target
+    return None, None
+
+
+def _row_to_verdict(row) -> dict:
+    v = dict(row)
+    if v["kind"] == "combo":
+        v["value"] = f"{v['uri']}\t{v['target']}"
+    return v
+
+
+def _verdict_rows(pid: int, deleted: bool) -> list[dict]:
+    cond = "deleted_at IS NOT NULL" if deleted else "deleted_at IS NULL"
+    order = "deleted_at DESC, id DESC" if deleted else "id DESC"
+    with get_db() as db:
+        return [_row_to_verdict(r) for r in db.execute(
+            f"SELECT * FROM verdicts WHERE project_id=? AND {cond}"
+            f" ORDER BY {order}", (pid,))]
 
 
 def verdicts(pid: int) -> list[dict]:
     """Live verdict patterns only (withdrawn ones are tombstones)."""
-    with get_db() as db:
-        return [dict(r) for r in db.execute(
-            "SELECT * FROM verdicts WHERE project_id=? AND deleted_at IS NULL"
-            " ORDER BY id DESC", (pid,))]
+    return _verdict_rows(pid, deleted=False)
 
 
 def deleted_verdicts(pid: int) -> list[dict]:
     """Withdrawn verdict patterns: the recorded judgment and its reason,
     kept so labels they left behind are never orphaned."""
-    with get_db() as db:
-        return [dict(r) for r in db.execute(
-            "SELECT * FROM verdicts WHERE project_id=? AND deleted_at IS NOT NULL"
-            " ORDER BY deleted_at DESC, id DESC", (pid,))]
+    return _verdict_rows(pid, deleted=True)
 
 
 def delete_verdict(pid: int, vid: int):

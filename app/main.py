@@ -164,7 +164,7 @@ def dashboard(request: Request, pid: int, threshold: int = 5, label: str = "all"
         dist=dist, blocked=blocked, threshold=threshold, label=label,
         clusters=analysis.clusters(pid)[:12],
         dist_json=json.dumps(sorted(dist["freq"].items())),
-        verify=json.loads(db.get_project(pid)["verify_json"]),
+        verify=db.get_project(pid)["verify"],
     ))
 
 

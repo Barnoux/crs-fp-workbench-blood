@@ -715,7 +715,8 @@ def signature_siblings(pid: int, uid: str, rule_id: int, target: str, value: str
     with db.get_db() as conn:
         q = ("SELECT r.unique_id, r.score_in FROM requests r JOIN alerts a"
              " ON a.project_id=r.project_id AND a.unique_id=r.unique_id"
-             " WHERE r.project_id=? AND a.rule_id=? AND a.uri=(SELECT uri FROM alerts WHERE project_id=? AND unique_id=? AND rule_id=? LIMIT 1)"
+             " WHERE r.project_id=? AND a.rule_id=?"
+             " AND a.uri=(SELECT uri FROM alerts WHERE project_id=? AND unique_id=? AND rule_id=? LIMIT 1)"
              " AND a.target=?")
         rows = [dict(x) for x in conn.execute(q, (pid, rule_id, pid, uid, rule_id, target))]
     derived = request_stats(pid)

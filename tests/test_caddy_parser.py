@@ -258,7 +258,7 @@ class TestRealUploadEndToEnd:
         # dashboard renders with the verification summary stored on the project
         from app import db as adb
 
-        verify = json.loads(adb.get_project(pid)["verify_json"])
+        verify = adb.get_project(pid)["verify"]
         assert verify["requests"] == 12785
         assert verify["mismatches"] == 0
         assert verify["independent_checked"] == 292
