@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 workbench.db*
 .pytest_cache/
+.qa/
+.metrics/
+target/
