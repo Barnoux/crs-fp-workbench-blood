@@ -11,10 +11,11 @@
 {% if view == 'ips' %}
 <div class="card">
   <h2>Source IPs</h2>
-  <p class="small">Known-good IPs (office NAT, uptime monitors, the site owner) can be
-  labeled in one action. <b>Labels are per-request:</b> this affects every rule's alerts
-  from that IP. Tick "only unreviewed" to keep existing FP/TP/suspicious verdicts intact
-  — an IP you trust may still have carried an attack worth keeping flagged.</p>
+  <p class="small">Where the score mass comes from. There is deliberately <b>no
+  labeling by IP</b>: an IP is not an identity (one NAT address can be ten
+  laptops), and an IP-wide verdict is the broadest shortcut in the tool —
+  its alerts are judged the same way as everything else: per match group,
+  per payload, per sub-split.</p>
   <table>
     <tr><th>IP</th><th class="num">Requests</th><th class="num">Alerts</th>
         <th class="num">Score mass</th><th class="num">Blocked ≥ {{ threshold }}</th>
@@ -33,21 +34,6 @@
         {% if s.labels.get('suspicious') %}<span class="badge l-susp">susp {{ s.labels.get('suspicious') }}</span>{% endif %}
         {% if s.labels.get('unreviewed') %}<span class="badge l-unrev">unrev {{ s.labels.get('unreviewed') }}</span>{% endif %}
         {% if s.labels.get('no-alerts') %}<span class="badge l-unrev">no-alerts {{ s.labels.get('no-alerts') }}</span>{% endif %}
-      </td>
-      <td>
-        <form class="inline" method="post" action="/p/{{ project.id }}/label-ip" hx-post="/p/{{ project.id }}/label-ip" hx-target="#hunt-content" hx-swap="outerHTML" hx-disabled-elt="find button">
-          <input type="hidden" name="ip" value="{{ s.ip }}">
-          <input type="hidden" name="threshold" value="{{ threshold }}">
-          <select name="label">
-            <option value="false-positive">FP</option>
-            <option value="true-positive">TP</option>
-            <option value="suspicious">suspicious</option>
-            <option value="none">clear</option>
-          </select>
-          <input type="text" name="note" placeholder="note" style="width:100px">
-          <label class="small"><input type="checkbox" name="only_unreviewed" value="true"> only unreviewed</label>
-          <button type="submit">apply</button>
-        </form>
       </td>
     </tr>
     {% endfor %}

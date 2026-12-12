@@ -1,9 +1,9 @@
 {% extends "base.html" %}
 {% block title %}Verdict patterns — {{ project.name }}{% endblock %}
 {% block content %}
-<h1>Verdict patterns <span class="small">generalizable judgments: payload / combo / IP</span></h1>
+<h1>Verdict patterns <span class="small">generalizable judgments: payload / combo</span></h1>
 
-<p class="small">A verdict on a payload (or sub-split, or IP) is a judgment about the
+<p class="small">A verdict on a payload (or sub-split) is a judgment about the
 <b>pattern</b>, not just the requests you were looking at: "this exact content is benign"
 relates to every alert it triggers, under any rule. Coverage below is live — it shows
 what the pattern currently touches across the whole project.</p>
@@ -35,9 +35,8 @@ what the pattern currently touches across the whole project.</p>
   {% endfor %}
 </table>
 {% else %}
-<p>No verdict patterns recorded yet — label by payload value, sub-split or IP
-from a <a href="/p/{{ project.id }}/clusters">cluster page</a> or the
-<a href="/p/{{ project.id }}/hunt?view=ips">Source IPs hunt</a>.</p>
+<p>No verdict patterns recorded yet — label by payload value or sub-split
+from a <a href="/p/{{ project.id }}/clusters">cluster page</a> or a request page.</p>
 {% endif %}
 
 {% if deleted %}

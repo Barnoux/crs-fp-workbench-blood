@@ -338,8 +338,7 @@ def _pattern_matcher(kind: str, value: str):
     """Alert predicate for a generalizable verdict pattern.
 
     kind: 'payload' (value = payload string), 'combo' (value = "uri<TAB>target"),
-    'param' (value = parameter name: name echo + its values), 'ip' handled
-    by the callers (a request attribute, not an alert attribute)."""
+    'param' (value = parameter name: name echo + its values)."""
     if kind == "combo":
         uri, target = value.split("\t", 1)
         return lambda a: (a["uri"] == uri or uri_pattern(a["uri"]) == uri) \
@@ -362,25 +361,13 @@ def pattern_matches(pid: int, kind: str, value: str) -> dict:
     This is the "relate" engine: a payload verdict on one rule's cluster view
     also covers the same payload firing under other rules / on other requests.
     kind: 'payload' (value = payload string), 'combo' (value = "uri<TAB>target"),
-    'ip' (value = client ip).
+    'param' (value = parameter name).
     """
     uids: set = set()
     rules: collections.Counter = collections.Counter()
     uris: collections.Counter = collections.Counter()
     targets: collections.Counter = collections.Counter()
     n_alerts = 0
-
-    if kind == "ip":
-        ip_uids = set(ip_uids(pid, value))
-        uids = ip_uids
-        for a in db.crs_alerts_iter(pid):
-            if a["unique_id"] in ip_uids:
-                n_alerts += 1
-                rules[a["rule_id"]] += 1
-                uris[a["uri"]] += 1
-        return {"uids": sorted(uids), "rules": rules.most_common(),
-                "uris": uris.most_common(), "alerts": n_alerts,
-                "requests": len(uids)}
 
     match = _pattern_matcher(kind, value)
     for a in db.crs_alerts_iter(pid):
@@ -405,9 +392,11 @@ def verdicts_with_coverage(pid: int) -> list[dict]:
 
 
 def _matching_alerts(pid: int, kind: str, value: str) -> list[dict]:
-    """Alerts a pattern touches, across kinds (ip has no alert-target form)."""
-    if kind == "ip":
-        return alerts_for_ip(pid, value)
+    """Alerts a pattern touches. Withdrawn kinds (the removed IP-verdict
+    fast path) match nothing: the ledger shows their history, not live
+    coverage they can no longer define."""
+    if kind not in ("payload", "combo", "param"):
+        return []
     return alerts_for_pattern(pid, kind, value)
 
 
@@ -824,11 +813,6 @@ def alerts_for_combo(pid: int, rule_id: int, uri: str, target: str) -> list[dict
 
 def alerts_for_cluster(pid: int, rule_id: int) -> list[dict]:
     return list(db.crs_alerts_iter(pid, rule_id))
-
-
-def alerts_for_ip(pid: int, ip: str) -> list[dict]:
-    uids = set(ip_uids(pid, ip))
-    return [a for a in db.crs_alerts_iter(pid) if a["unique_id"] in uids]
 
 
 # -------------------------------------------------------------- hotspots

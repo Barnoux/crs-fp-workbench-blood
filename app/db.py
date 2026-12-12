@@ -92,7 +92,7 @@ CREATE INDEX IF NOT EXISTS idx_al_tag ON alert_tags(tag);
 CREATE TABLE IF NOT EXISTS verdicts(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id INTEGER NOT NULL,
-  kind TEXT NOT NULL,                 -- 'payload' | 'combo' | 'ip'
+  kind TEXT NOT NULL,                 -- 'payload' | 'combo' (legacy 'ip': tombstoned)
   value TEXT,                         -- payload string | ip (combo: NULL)
   uri TEXT,                           -- combo: the uri half (else NULL)
   target TEXT,                        -- combo: the target half (else NULL)
@@ -188,6 +188,10 @@ def _migrate(conn):
             conn.execute(f"ALTER TABLE requests DROP COLUMN {col}")
     if "verify_json" in _columns(conn, "projects"):
         _migrate_stats_3nf(conn)
+    # the known-good-IP fast path is withdrawn: its verdicts move to the
+    # Deleted-verdicts ledger (labels they applied stay operative)
+    conn.execute("UPDATE verdicts SET deleted_at=COALESCE(deleted_at, ?)"
+                 " WHERE kind='ip' AND deleted_at IS NULL", (_now(),))
 
 
 def _rebuild_verdicts_3nf(conn):

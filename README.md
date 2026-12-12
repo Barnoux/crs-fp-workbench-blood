@@ -53,7 +53,7 @@ Then click **"Load tutorial-8 demo"** on the home page. The demo dataset
 Run the tests:
 
 ```sh
-.venv/bin/python -m pytest tests/ -q     # 87 tests
+.venv/bin/python -m pytest tests/ -q     # 86 tests
 ```
 
 ## The workflow the app walks you through
@@ -104,16 +104,20 @@ Run the tests:
      `ARGS:<name>` + `ARGS_NAMES:<name>`, i.e. the name AND its values, so
      FPing `fields[]` confirms the whole `fields[]` parameter
    - *per (URI, parameter) sub-split* (one endpoint's usage is benign, another's isn't)
-   - *per source IP* — the known-good fast path, with an "only unreviewed" safety
-     option that never overwrites existing verdicts
    - *whole request* — the convenience button when the entire request is
      obviously legitimate (labels all its alerts)
+
+   There is deliberately **no labeling by source IP**: an IP is not an identity
+   (one NAT address can be ten laptops) and an IP-wide verdict is the broadest
+   shortcut in the tool. The Source IPs hunt view is analytics only — its alerts
+   are judged like everything else. (Legacy IP verdicts migrate to the
+   Deleted-verdicts ledger; the labels they had applied stay operative.)
    **Derived request verdicts** (computed, not inherited): `confirmed clean` —
    ALL alerts confirmed FP (unblocked-safe); `partial` — some confirmed, others
    open (shown as `n/m` in every list); `true-positive`/`suspicious` — any
    alert so labeled; `unreviewed` — nothing judged yet. The blocked-set
    threshold gate only releases on fully-clean requests.
-   **Verdict patterns**: a payload/combo/IP verdict records the judgment about the
+   **Verdict patterns**: a payload/combo verdict records the judgment about the
    *pattern* — "this exact content is benign" relates to every alert it triggers,
    under ANY rule. With "all occurrences" (default), labeling the search term from
    one SQLi cluster's view also confirms the other five SQLi rules' clusters —

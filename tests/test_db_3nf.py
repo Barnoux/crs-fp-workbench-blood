@@ -69,7 +69,8 @@ def legacy_db(tmp_path, monkeypatch):
                      NULL, 1, 'attack-sqli', NULL, NULL);
     INSERT INTO verdicts(project_id, kind, value, label, note, created_at) VALUES
       (1, 'combo', '/x\tARGS:a', 'false-positive', 'legit', '2026-01-01'),
-      (1, 'payload', 'union select', 'false-positive', 'probe', '2026-01-01');
+      (1, 'payload', 'union select', 'false-positive', 'probe', '2026-01-01'),
+      (1, 'ip', '1.1.1.1', 'false-positive', 'trusted office nat', '2026-01-01');
     """)
     conn.commit()
     conn.close()
@@ -179,3 +180,16 @@ def test_verdict_combo_split_round_trip(client_with_demo):
         row = c.execute("SELECT uri, target, value FROM verdicts WHERE id=?", (v["id"],)).fetchone()
         assert (row["uri"], row["target"], row["value"]) == (
             "/drupal/index.php/contextual/render", "ARGS:ids[]", None)
+
+
+def test_legacy_ip_verdicts_are_tombstoned(legacy_db):
+    """The known-good-IP fast path is withdrawn: legacy ip verdicts migrate
+    to the Deleted-verdicts ledger (their labels stay operative, the reason
+    stays on the record)."""
+    db, _ = legacy_db
+    from app import analysis
+    tomb = analysis.deleted_verdicts_with_coverage(1)
+    assert any(v["kind"] == "ip" for v in tomb)
+    ip_v = next(v for v in tomb if v["kind"] == "ip")
+    # withdrawn kinds match nothing live; the reason stays on the record
+    assert ip_v["live_labels"] == 0 and ip_v["note"] == "trusted office nat"

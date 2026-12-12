@@ -57,7 +57,8 @@ def test_inflight_feedback_present(client_with_demo):
     # every labeling form disables its button while its request is in flight
     assert body.count('hx-disabled-elt="find button"') >= 3
     r2 = client.get(f"/p/{pid}/hunt?view=ips")
-    assert 'hx-disabled-elt="find button"' in r2.text
+    assert "127.0.0.1" in r2.text
+    assert "label-ip" not in r2.text        # the IP shortcut is removed
     r3 = client.get(f"/p/{pid}/requests?score=ge:93")
     assert 'hx-disabled-elt="find button"' in r3.text or r3.status_code == 200
 

@@ -244,17 +244,6 @@ def _request_page(request: Request, pid: int, uid: str, sig_rule: int = 0,
                                       _request_ctx(request, pid, req, sig_rule, sig_target, sig_value))
 
 
-def _ip_context(pid: int, req: dict, derived: dict) -> tuple[int | None, int | None]:
-    """(requests from this IP, how many are still unreviewed) — None when the
-    IP is unknown."""
-    if not req["client_ip"]:
-        return None, None
-    ip_reqs = analysis.ip_uids(pid, req["client_ip"])
-    unreviewed = sum(1 for u in ip_reqs
-                     if derived.get(u, {}).get("verdict") == "unreviewed")
-    return len(ip_reqs), unreviewed
-
-
 def _request_values(evidence: dict) -> set:
     """The payload values this request carries: full and matched values of
     every alert group, plus the reconstructed parameter values."""
@@ -280,14 +269,12 @@ def _request_ctx(request: Request, pid: int, req: dict, sig_rule: int,
     stats = derived.get(req["unique_id"], {"verdict": "no-alerts", "total": 0,
                                            "tp": 0, "suspicious": 0, "fp": 0,
                                            "unreviewed": 0})
-    ip_count, ip_unreviewed = _ip_context(pid, req, derived)
     # known payload verdict patterns touching this request (the "relate" hints)
     values = _request_values(evidence)
     payload_verdicts = {v["value"]: v for v in db.verdicts(pid)
                         if v["kind"] == "payload" and v["value"] in values}
     return ctx(request, pid, req=req, evidence=evidence, siblings=siblings,
                sig_rule=sig_rule, sig_target=sig_target, sig_value=sig_value,
-               ip_count=ip_count, ip_unreviewed=ip_unreviewed,
                payload_verdicts=payload_verdicts, rstats=stats)
 
 
@@ -540,35 +527,6 @@ def hunt(request: Request, pid: int, dim: str = "target", q: str = "",
         ips=analysis.ip_overview(pid, threshold) if view == "ips" else [],
         threshold=threshold))
 
-
-@app.post("/p/{pid}/label-ip")
-def label_ip(pid: int, request: Request, ip: str = Form(...),
-             label: str = Form(...), note: str = Form(""),
-             only_unreviewed: bool = Form(False),
-             uid: str = Form(""), threshold: int = Form(5)):
-    """Label all alerts of the requests from a source IP (known-good fast path).
-
-    Records a generalizable IP verdict pattern. With only_unreviewed set,
-    existing alert verdicts are preserved. HTMX requests get the calling
-    page's partial re-rendered in place (request page if a uid is supplied,
-    hunt page otherwise)."""
-    lab = _clean_label(label)
-    ip_alerts = analysis.alerts_for_ip(pid, ip)
-    if not ip_alerts:
-        return HTMLResponse("No requests for this IP", status_code=404)
-    if lab:
-        db.add_verdict(pid, "ip", ip, lab, note or None)
-    ids = ([a["id"] for a in ip_alerts if a["label"] is None]
-           if only_unreviewed else [a["id"] for a in ip_alerts])
-    db.bulk_set_alert_label(pid, ids, lab, note or None)
-    if _is_htmx(request):
-        if uid:
-            return _request_respond(request, pid, uid)
-        return templates.TemplateResponse(request, "partials/hunt_content.html", ctx(
-            request, pid, dims=analysis.DIMENSIONS, dim="target", q="", view="ips",
-            pivot=[], outliers=[], dups=None,
-            ips=analysis.ip_overview(pid, threshold), threshold=threshold))
-    return _redirect_back(request, f"/p/{pid}/hunt?view=ips")
 
 
 @app.get("/p/{pid}/verdicts", response_class=HTMLResponse)

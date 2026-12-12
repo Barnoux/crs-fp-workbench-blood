@@ -51,27 +51,6 @@
       {% endif %}
       <button type="submit">Save whole-request verdict</button>
     </form>
-    {% if ip_count and ip_count > 1 %}
-    <hr>
-    <p class="small"><b>Known-good IP?</b> {{ req.client_ip }} sent
-      <b>{{ ip_count }}</b> requests ({{ ip_unreviewed }} still unreviewed).
-      Labeling the IP labels every request from it — across all rules.</p>
-    <form method="post" action="/p/{{ project.id }}/label-ip" hx-post="/p/{{ project.id }}/label-ip" hx-target="#request-content" hx-swap="outerHTML" hx-disabled-elt="find button">
-      <input type="hidden" name="uid" value="{{ req.unique_id }}">
-      <input type="hidden" name="ip" value="{{ req.client_ip }}">
-      <p class="filterbar">
-        <select name="label">
-          <option value="false-positive">FP</option>
-          <option value="true-positive">TP</option>
-          <option value="suspicious">suspicious</option>
-          <option value="none">clear</option>
-        </select>
-        <input type="text" name="note" placeholder="why is this IP trusted?" style="width:160px">
-        <label class="small"><input type="checkbox" name="only_unreviewed" value="true" checked> only unreviewed</label>
-        <button type="submit">Label all from {{ req.client_ip }}</button>
-      </p>
-    </form>
-    {% endif %}
   </div>
 </div>
 

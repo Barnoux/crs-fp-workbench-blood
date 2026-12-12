@@ -54,32 +54,6 @@ def test_htmx_request_verdict_returns_partial(client_with_demo):
     assert "CONFIRMED CLEAN" in r.text          # whole-request convenience labeled all alerts
 
 
-def test_htmx_label_ip_returns_hunt_partial(client_with_demo):
-    client, pid = client_with_demo
-    r = client.post(f"/p/{pid}/label-ip",
-                    data={"ip": "127.0.0.1", "label": "false-positive",
-                          "note": "local", "threshold": "5"},
-                    headers={"HX-Request": "true"})
-    assert r.status_code == 200
-    assert '<div id="hunt-content">' in r.text
-    assert "clean 4986" in r.text          # 4,986 alert-carrying requests confirmed
-    assert "no-alerts 5014" in r.text       # requests without alerts stay apart
-
-
-def test_htmx_label_ip_from_request_page(client_with_demo):
-    client, pid = client_with_demo
-    r = client.get(f"/p/{pid}/requests", params={"score": "ge:171"})
-    import re
-    uid = re.search(r'href="/p/%d/req/([A-Za-z0-9_-]+)"' % pid, r.text).group(1)
-    r = client.post(f"/p/{pid}/label-ip",
-                    data={"ip": "127.0.0.1", "label": "false-positive",
-                          "note": "trusted host", "uid": uid,
-                          "only_unreviewed": "true"},
-                    headers={"HX-Request": "true"})
-    assert r.status_code == 200
-    assert '<div id="request-content">' in r.text
-
-
 def test_label_request_propagates_to_signature_siblings(client_with_demo):
     """Whole-request label with propagate: the SAME (rule, target, value)
     group on each sibling request is confirmed — the sibling's other alerts
