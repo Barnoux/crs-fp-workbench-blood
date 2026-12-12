@@ -51,6 +51,10 @@ def test_full_demo_flow():
     r = client.post(f"/p/{pid}/cluster/942431/bulk-label",
                    data={"label": "false-positive", "note": "structural"}, follow_redirects=False)
     assert r.status_code == 303
+    # the justification is the audit trail: it lands on every alert labeled
+    # by this action (killed the mutant that silently dropped the note)
+    from app import db
+    assert all(a["label_note"] is not None for a in db.alerts_iter(pid, 942431))
 
     # the FP worklist shows the confirmed cluster
     r = client.get(f"/p/{pid}/clusters")

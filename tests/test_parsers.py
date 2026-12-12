@@ -101,6 +101,9 @@ def test_ingest_tutorial8_numbers():
     v = res.verification_summary
     assert v["mismatches"] == 0
     assert v["mass_requests"] == v["mass_alerts"] == 126065
+    # the 5,014 zero-score requests carry no alert: the reconstruction
+    # default for them must be 0, never a mismatch
+    assert res.mismatch_uids == []
 
     rules = collections.Counter(a.rule_id for a in res.alerts)
     assert rules == {

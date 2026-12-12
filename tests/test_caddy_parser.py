@@ -677,3 +677,52 @@ def test_custom_rule_covering_a_true_positive_is_red(client_with_demo):
     assert "Too narrow?" in page and "ARGS:json.notes" in page
     hs = client.get(f"/p/{pid}/hotspots").text
     assert "Your own rule covers what looks like a real attack" in hs
+
+
+def test_coverage_gap_order_and_crs_request_alerts(client_with_demo):
+    """The coverage-gap worklist is an ORDERED judgment: endpoints carrying a
+    TP (the live blind spot) come first, then by CRS mass descending. And a
+    request's CRS alerts never mix in the analyst's own rules."""
+    from app import analysis, db
+    from app.parsers import AccessRecord, AlertRecord
+
+    client, pid = client_with_demo
+
+    def rec(uid, uri, score):
+        return AccessRecord(unique_id=uid, client_ip="7.7.7.7",
+                            ts="2026-01-01 00:00:00", method="POST",
+                            uri=uri, protocol="HTTP/2.0", status=200, score_in=score)
+
+    def alert(uid, rule, uri, target):
+        return AlertRecord(unique_id=uid, rule_id=rule, msg="m", severity="critical",
+                           uri=uri, target=target, matched_value="x", full_value="x",
+                           data="d", tags=[], pl=None, attack_class=None)
+
+    uri_a = "/api/ciphers/2f0daa45-2b2c-4c06-9195-53b707de2240"
+    uri_b = "/vault/00000000-0000-0000-0000-00000000000a"
+    reqs = [rec("ord-a", uri_a, 10), rec("ord-b", uri_b, 50), rec("ord-c", "/healthz", 5)]
+    alerts = [
+        # endpoint A: a true positive — the blind spot, must rank first
+        alert("ord-a", 932240, uri_a, "ARGS:cmd"),
+        alert("ord-a", 942100, uri_a, "ARGS:keys"),
+        alert("ord-a", 1020, uri_a, ""),          # the analyst's own monitor
+        # endpoint B: clean but heavy CRS mass (10 x critical)
+        *[alert("ord-b", 942460, uri_b, f"ARGS:k{i}") for i in range(10)],
+        alert("ord-b", 1021, uri_b, ""),
+        # endpoint C: clean and light
+        alert("ord-c", 942460, "/healthz", "ARGS:k"),
+        alert("ord-c", 1022, "/healthz", ""),
+    ]
+    db.insert_dataset(pid, reqs, alerts)
+    tp_id = next(a["id"] for a in db.crs_alerts_iter(pid, 932240)
+                 if a["unique_id"] == "ord-a")
+    db.bulk_set_alert_label(pid, [tp_id], "true-positive", "real injection")
+
+    gaps = analysis.coverage_gaps(pid)
+    assert [g["endpoint"] for g in gaps] == ["/api/ciphers/{id}", "/vault/{id}", "/healthz"]
+    assert gaps[0]["tp_alerts"] == 1
+
+    # a request's CRS alerts exclude the analyst's own rules; the raw view keeps them
+    assert [a["rule_id"] for a in db.crs_request_alerts(pid, "ord-a")] == [932240, 942100]
+    assert [a["rule_id"] for a in db.request_alerts(pid, "ord-a", crs_only=False)] \
+        == [1020, 932240, 942100]
