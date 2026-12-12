@@ -35,6 +35,7 @@
       <dt>FP class</dt><dd>{{ kb.fp_class }}</dd>
       <dt>Known FPs</dt><dd>{{ kb.known_fp }}</dd>
       {% if kb.sibling_note %}<dt>Siblings</dt><dd>{{ kb.sibling_note }}</dd>{% endif %}
+      {% if kb.dependency_note %}<dt>Depends on</dt><dd class="warn">{{ kb.dependency_note }}</dd>{% endif %}
     </dl>
   </div>
 

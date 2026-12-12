@@ -80,3 +80,14 @@ def test_full_demo_flow():
     # partial
     r = client.get(f"/p/{pid}/partial/blocked", params={"threshold": 5})
     assert r.status_code == 200 and "blocked" in r.text
+
+
+def test_cluster_page_shows_rule_dependency_warning(client_with_demo):
+    """921180 fires only because 921170 (pass,nolog) counted the parameters.
+    The cluster page must say so: excluding 921170 by id would disarm 921180
+    silently, and 921170 never logs, so no log evidence would remain."""
+    client, pid = client_with_demo
+    r = client.get(f"/p/{pid}/cluster/921180")
+    assert r.status_code == 200
+    assert "Depends on" in r.text
+    assert "921170" in r.text and "silently disarms" in r.text

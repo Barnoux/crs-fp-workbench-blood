@@ -50,7 +50,7 @@ Then click **"Load tutorial-8 demo"** on the home page. The demo dataset
 Run the tests:
 
 ```sh
-.venv/bin/python -m pytest tests/ -q     # 63 tests
+.venv/bin/python -m pytest tests/ -q     # 77 tests
 ```
 
 ## The workflow the app walks you through
@@ -185,8 +185,22 @@ scope global/URI, target param/collection, placement runtime/startup, active).
 - The security-cost model is a heuristic measured from *your* baseline traffic.
   Its quality depends on the logs containing representative traffic — ideally
   including some real attack noise to measure collateral.
-- Severity→points mapping and rule-family knowledge (siblings) follow CRS 3.3.x;
-  both are configurable in `app/parsers.py` and `app/kb.py`.
+- Severity→points mapping is configurable in `app/parsers.py`.
+- **Rule knowledge base, two layers**: mechanical facts (names, PLs, attack
+  classes, sibling families) are generated from the CRS rules source into
+  `app/kb_generated.py` by `tools/generate_kb.py` — regenerate against the
+  ruleset your logs actually ran (`python tools/generate_kb.py
+  /path/to/coreruleset/rules`). Curated analyst judgment (known FP classes,
+  sibling notes, dependency warnings) lives in `app/kb.py`; a curated entry
+  naming a rule the generated layer no longer contains fails the drift test.
+- **Rules are not fully independent detectors** — verified against the CRS
+  source itself with `tools/verify_rule_independence.py`: 921170 (pass,nolog,
+  never logs) increments the HPP parameter counters that 921180 fires on —
+  exclude 921170 and 921180 silently disarms, with no log evidence (the
+  cluster page carries this warning). CRS 3.3.0 additionally chains the
+  http:bl reputation family (910140 → 910150/160/170/180). Everything else
+  the scanner finds is setup plumbing or scoring accumulators, which the
+  ingest already special-cases.
 - The export quotes the netnea tutorial's placement convention: runtime
   exclusions before the CRS include, startup exclusions after.
 
