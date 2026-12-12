@@ -90,6 +90,16 @@ def _int_or_none(tok: str) -> Optional[int]:
         return None
 
 
+def _quoted_fields(pieces: list[str]) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """(referer, user_agent, content_type) from the quote-piece layout
+    (5 quoted pairs = 10 quotes = 11 pieces):
+    [1]=request [3]=referer [5]=user-agent [7]=content-type [9]=cookie [10]=uid+tail"""
+    referer = pieces[3] if len(pieces) > 3 else None
+    user_agent = pieces[5] if len(pieces) > 5 else None
+    content_type = pieces[7] if len(pieces) > 7 else None
+    return referer, user_agent, content_type
+
+
 def parse_access_line(line: str) -> Optional[AccessRecord]:
     """Parse one access log line in netnea extended format.
 
@@ -110,12 +120,6 @@ def parse_access_line(line: str) -> Optional[AccessRecord]:
     status_tail = pieces[2].split()
     status = _int_or_none(status_tail[0]) if status_tail else None
 
-    # quote-piece layout (5 quoted pairs = 10 quotes = 11 pieces):
-    # [1]=request [3]=referer [5]=user-agent [7]=content-type [9]=cookie [10]=uid+tail
-    referer = pieces[3] if len(pieces) > 3 else None
-    user_agent = pieces[5] if len(pieces) > 5 else None
-    content_type = pieces[7] if len(pieces) > 7 else None
-
     tail = pieces[10].split()
     if not tail:
         return None
@@ -132,6 +136,7 @@ def parse_access_line(line: str) -> Optional[AccessRecord]:
     score_in = _int_or_none(scores[-2])
     score_out = _int_or_none(scores[-1])
 
+    referer, user_agent, content_type = _quoted_fields(pieces)
     return AccessRecord(
         unique_id=unique_id, client_ip=client_ip, ts=ts,
         method=method, uri=uri, protocol=protocol, status=status,
@@ -257,6 +262,30 @@ def _tag_metadata(tags: list[str]) -> tuple[Optional[int], Optional[str]]:
     return pl, attack_class
 
 
+def _recover_bare_match(matched_value: str, uri: str
+                        ) -> tuple[str, Optional[str], Optional[str]]:
+    """Bare "Matched Data: <frag>" without the "found within" clause.
+
+    If the fragment sits inside a query parameter's value we can recover the
+    target — the same join the engine itself makes in the verbose format.
+    [data] may be truncated mid-clause, so the fragment itself can carry a
+    partial "found within" tail that must be stripped first. Provenance stays
+    in `data`: the raw field keeps the truncated original.
+
+    Returns (target, full_value, matched_value); target empty when the
+    fragment cannot be located."""
+    loc = _locate_in_query(matched_value, uri)
+    if not loc:
+        stripped = _strip_truncated_clause(matched_value)
+        if stripped != matched_value:
+            loc = _locate_in_query(stripped, uri)
+            if loc:
+                matched_value = stripped
+    if loc:
+        return loc[0], loc[1], matched_value
+    return "", None, matched_value
+
+
 def _match_evidence(data: str, uri: str, target: str = ""
                     ) -> tuple[str, Optional[str], Optional[str]]:
     """A [data] field -> (target, matched_value, full_value).
@@ -264,9 +293,7 @@ def _match_evidence(data: str, uri: str, target: str = ""
     Three formats (all verified against the tutorial logs):
     - "Matched Data: <m> found within <t>: <full>"
     - bare "Matched Data: <frag>" without the clause: the target is recovered
-      from the query string when the fragment sits inside a parameter value —
-      the same join the engine makes in the verbose format. The raw truncated
-      field stays in `data` for provenance.
+      from the query string when the fragment sits inside a parameter value
     - "ARGS:x=<value>" key-value form
     A non-empty `target` (derived from the alert message text) wins over the
     data-derived one, except in the key-value form.
@@ -281,17 +308,8 @@ def _match_evidence(data: str, uri: str, target: str = ""
         else:
             matched_value = data[len("Matched Data: "):]
             if not target:
-                loc = _locate_in_query(matched_value, uri)
-                if not loc:
-                    # [data] may be truncated mid-clause — the fragment
-                    # itself then carries a partial "found within" tail
-                    stripped = _strip_truncated_clause(matched_value)
-                    if stripped != matched_value:
-                        loc = _locate_in_query(stripped, uri)
-                        if loc:
-                            matched_value = stripped
-                if loc:
-                    target, full_value = loc
+                target, full_value, matched_value = _recover_bare_match(
+                    matched_value, uri)
     else:
         km = _DATA_KV_RE.match(data)
         if km:
@@ -389,6 +407,41 @@ def _caddy_ts(epoch) -> Optional[str]:
         .strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _caddy_access_entry(d: dict) -> _CaddyAccess:
+    # "handled request" normally; "NOP" for health-check style entries —
+    # both carry the same request structure
+    req = d.get("request") or {}
+    hdrs = req.get("headers") or {}
+    return _CaddyAccess(
+        ts=float(d.get("ts") or 0.0), duration=float(d.get("duration") or 0.0),
+        rec=AccessRecord(
+            unique_id="", client_ip=req.get("client_ip"),
+            ts=_caddy_ts(d.get("ts")),
+            method=req.get("method"), uri=req.get("uri"),
+            protocol=req.get("proto"), status=d.get("status"),
+            referer=_hdr(hdrs, "Referer"), user_agent=_hdr(hdrs, "User-Agent"),
+            content_type=_hdr(hdrs, "Content-Type"),
+        ))
+
+
+def _caddy_waf_entry(d: dict) -> Optional[_CaddyAlert]:
+    text = d.get("msg") or ""
+    cm = _CORAZA_CLIENT_RE.match(text)
+    fields: dict = {}
+    tags: list[str] = []
+    for k, v in _CORAZA_PAIR_RE.findall(text):
+        if k == "tag":
+            tags.append(v)
+        else:
+            fields[k] = v
+    if not fields.get("unique_id") or not fields.get("id"):
+        return None
+    return _CaddyAlert(ts=float(d.get("ts") or 0.0),
+                       client=cm.group(1) if cm else "",
+                       fields=fields, tags=tags,
+                       level=cm.group(2) if cm else "")
+
+
 def _parse_caddy_line(line: str):
     """One Caddy JSON log line -> _CaddyAccess | _CaddyAlert | None."""
     if not line.startswith("{"):
@@ -399,36 +452,9 @@ def _parse_caddy_line(line: str):
         return None
     lg = d.get("logger")
     if lg == "http.log.access":
-        # "handled request" normally; "NOP" for health-check style entries —
-        # both carry the same request structure
-        req = d.get("request") or {}
-        hdrs = req.get("headers") or {}
-        return _CaddyAccess(
-            ts=float(d.get("ts") or 0.0), duration=float(d.get("duration") or 0.0),
-            rec=AccessRecord(
-                unique_id="", client_ip=req.get("client_ip"),
-                ts=_caddy_ts(d.get("ts")),
-                method=req.get("method"), uri=req.get("uri"),
-                protocol=req.get("proto"), status=d.get("status"),
-                referer=_hdr(hdrs, "Referer"), user_agent=_hdr(hdrs, "User-Agent"),
-                content_type=_hdr(hdrs, "Content-Type"),
-            ))
+        return _caddy_access_entry(d)
     if lg == "http.handlers.waf":
-        text = d.get("msg") or ""
-        cm = _CORAZA_CLIENT_RE.match(text)
-        fields: dict = {}
-        tags: list[str] = []
-        for k, v in _CORAZA_PAIR_RE.findall(text):
-            if k == "tag":
-                tags.append(v)
-            else:
-                fields[k] = v
-        if not fields.get("unique_id") or not fields.get("id"):
-            return None
-        return _CaddyAlert(ts=float(d.get("ts") or 0.0),
-                           client=cm.group(1) if cm else "",
-                           fields=fields, tags=tags,
-                           level=cm.group(2) if cm else "")
+        return _caddy_waf_entry(d)
     return None
 
 
@@ -673,9 +699,7 @@ def ingest_caddy(texts: list[str]) -> "IngestResult":
         if a.unique_id in group_uid_of:
             a.unique_id = group_uid_of[a.unique_id]
 
-    points_by_uid: dict[str, int] = {}
-    for a in alerts:
-        points_by_uid[a.unique_id] = points_by_uid.get(a.unique_id, 0) + a.points
+    points_by_uid = _alert_points_by_uid(alerts)
 
     requests, seen_uids, verified, mismatch_uids = _joined_requests(
         accesses, idx_to_uids, corr_of_request, points_by_uid)
@@ -724,6 +748,37 @@ class IngestResult:
         }
 
 
+def _alert_points_by_uid(alerts: list[AlertRecord]) -> dict[str, int]:
+    by_uid: dict[str, int] = {}
+    for a in alerts:
+        by_uid[a.unique_id] = by_uid.get(a.unique_id, 0) + a.points
+    return by_uid
+
+
+def _parse_access_log(text: str) -> tuple[list[AccessRecord], int]:
+    requests, skipped = [], 0
+    for line in text.splitlines():
+        rec = parse_access_line(line)
+        if rec is None:
+            if line.strip():
+                skipped += 1
+            continue
+        requests.append(rec)
+    return requests, skipped
+
+
+def _parse_error_log(text: str) -> tuple[list[AlertRecord], int]:
+    alerts, skipped = [], 0
+    for line in text.splitlines():
+        rec = parse_error_line(line)
+        if rec is None:
+            if "ModSecurity: Warning" in line:
+                skipped += 1
+            continue
+        alerts.append(rec)
+    return alerts, skipped
+
+
 def ingest(access_text: str, error_text: str) -> IngestResult:
     """Ingest a log pair. Dispatches on format:
 
@@ -735,30 +790,13 @@ def ingest(access_text: str, error_text: str) -> IngestResult:
     if any(is_caddy_log(t) for t in texts):
         return ingest_caddy(texts)
 
-    requests, alerts = [], []
-    skipped_a = skipped_e = 0
-    for line in access_text.splitlines():
-        rec = parse_access_line(line)
-        if rec is None:
-            if line.strip():
-                skipped_a += 1
-            continue
-        requests.append(rec)
-    for line in error_text.splitlines():
-        rec = parse_error_line(line)
-        if rec is None:
-            if "ModSecurity: Warning" in line:
-                skipped_e += 1
-            continue
-        alerts.append(rec)
-
+    requests, skipped_a = _parse_access_log(access_text)
+    alerts, skipped_e = _parse_error_log(error_text)
     res = IngestResult(requests=requests, alerts=alerts,
                        skipped_access=skipped_a, skipped_error=skipped_e)
 
     # verify reconstruction: per-request score == sum of alert points
-    by_uid: dict[str, int] = {}
-    for a in alerts:
-        by_uid[a.unique_id] = by_uid.get(a.unique_id, 0) + a.points
+    by_uid = _alert_points_by_uid(alerts)
     for r in requests:
         if r.score_in is not None and by_uid.get(r.unique_id, 0) != r.score_in:
             res.mismatch_uids.append(r.unique_id)
