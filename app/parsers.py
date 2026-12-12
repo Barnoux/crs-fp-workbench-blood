@@ -18,6 +18,7 @@ reconstructs exactly).
 """
 from __future__ import annotations
 
+import bisect
 import json
 import re
 from dataclasses import dataclass, field
@@ -235,20 +236,41 @@ class AlertRecord:
         return self.target
 
 
-def parse_error_line(line: str) -> Optional[AlertRecord]:
-    line = line.rstrip("\n")
-    if "ModSecurity: Warning" not in line:
-        return None
-    m = _ALERT_RE.search(line)
-    if not m:
-        return None
-    msgtext, rid, msg, data, sev, uri, uid = m.groups()
-    data = data or ""
-
+def _target_from_msg(msgtext: str, data: str) -> str:
+    """Target from the alert message text, in order of preference."""
     tm = (_TARGET_AT_RE.search(msgtext) or _TARGET_IN_RE.search(msgtext)
           or _TARGET_DATA_RE.search(data))
-    target = tm.group(1) if tm else ""
+    return tm.group(1) if tm else ""
 
+
+def _tag_metadata(tags: list[str]) -> tuple[Optional[int], Optional[str]]:
+    """[tag] values -> (paranoia level, attack class)."""
+    pl = attack_class = None
+    for t in tags:
+        if t.startswith("paranoia-level/"):
+            try:
+                pl = int(t.split("/", 1)[1])
+            except ValueError:
+                pass
+        elif t.startswith("attack-"):
+            attack_class = t
+    return pl, attack_class
+
+
+def _match_evidence(data: str, uri: str, target: str = ""
+                    ) -> tuple[str, Optional[str], Optional[str]]:
+    """A [data] field -> (target, matched_value, full_value).
+
+    Three formats (all verified against the tutorial logs):
+    - "Matched Data: <m> found within <t>: <full>"
+    - bare "Matched Data: <frag>" without the clause: the target is recovered
+      from the query string when the fragment sits inside a parameter value —
+      the same join the engine makes in the verbose format. The raw truncated
+      field stays in `data` for provenance.
+    - "ARGS:x=<value>" key-value form
+    A non-empty `target` (derived from the alert message text) wins over the
+    data-derived one, except in the key-value form.
+    """
     matched_value = full_value = None
     if data.startswith("Matched Data: "):
         dm = _DATA_MATCHED_RE.match(data[len("Matched Data: "):])
@@ -257,11 +279,6 @@ def parse_error_line(line: str) -> Optional[AlertRecord]:
             if not target:
                 target = dtgt
         else:
-            # Coraza sometimes logs a bare "Matched Data: <frag>" without the
-            # "found within <var>: <value>" clause. If the fragment sits inside
-            # a query parameter's value we can recover the target — the same
-            # join the engine itself makes in the verbose format. Provenance
-            # stays in `data`: the raw field keeps the truncated original.
             matched_value = data[len("Matched Data: "):]
             if not target:
                 loc = _locate_in_query(matched_value, uri)
@@ -278,24 +295,28 @@ def parse_error_line(line: str) -> Optional[AlertRecord]:
     else:
         km = _DATA_KV_RE.match(data)
         if km:
-            target = km.group(1)
-            full_value = km.group(2)
+            target, full_value = km.groups()
         elif data:
             # raw logdata (rule's %{MATCHED_VAR}) in no recognized format —
             # keep it as the match evidence; the raw field is in `data`.
             matched_value = data
+    return target, matched_value, full_value
 
+
+def parse_error_line(line: str) -> Optional[AlertRecord]:
+    line = line.rstrip("\n")
+    if "ModSecurity: Warning" not in line:
+        return None
+    m = _ALERT_RE.search(line)
+    if not m:
+        return None
+    msgtext, rid, msg, data, sev, uri, uid = m.groups()
+    data = data or ""
+
+    target, matched_value, full_value = _match_evidence(
+        data, uri, _target_from_msg(msgtext, data))
     tags = _TAG_RE.findall(line)
-    pl = None
-    attack_class = None
-    for t in tags:
-        if t.startswith("paranoia-level/"):
-            try:
-                pl = int(t.split("/", 1)[1])
-            except ValueError:
-                pass
-        elif t.startswith("attack-"):
-            attack_class = t
+    pl, attack_class = _tag_metadata(tags)
 
     return AlertRecord(
         unique_id=uid, rule_id=int(rid), msg=msg, severity=sev, uri=uri,
@@ -428,55 +449,15 @@ def _expand_coraza_alert(ca: _CaddyAlert) -> list[AlertRecord]:
         datas.append(f[f"data_match_{i}"])
         i += 1
 
-    pl = attack_class = None
-    for t in ca.tags:
-        if t.startswith("paranoia-level/"):
-            try:
-                pl = int(t.split("/", 1)[1])
-            except ValueError:
-                pass
-        elif t.startswith("attack-"):
-            attack_class = t
-
+    pl, attack_class = _tag_metadata(ca.tags)
+    uri = f.get("uri") or ""
     out = []
     for data in datas:
-        target, matched_value, full_value = "", None, None
-        if data.startswith("Matched Data: "):
-            dm = _DATA_MATCHED_RE.match(data[len("Matched Data: "):])
-            if dm:
-                matched_value, target, full_value = dm.groups()
-            else:
-                # bare "Matched Data: <frag>" without the "found within"
-                # clause (seen on 942430/942431, CRS 4.x). If the fragment
-                # sits inside a query param's value, recover the target —
-                # the same join the engine makes in the verbose format.
-                # The raw truncated field stays in `data` for provenance.
-                matched_value = data[len("Matched Data: "):]
-                loc = _locate_in_query(matched_value, f.get("uri") or "")
-                if not loc:
-                    # [data] may be truncated mid-clause — the fragment
-                    # itself then carries a partial "found within" tail
-                    stripped = _strip_truncated_clause(matched_value)
-                    if stripped != matched_value:
-                        loc = _locate_in_query(stripped, f.get("uri") or "")
-                        if loc:
-                            matched_value = stripped
-                if loc:
-                    target, full_value = loc
-        else:
-            km = _DATA_KV_RE.match(data)
-            if km:
-                target, full_value = km.groups()
-            elif data:
-                # raw logdata (rule's %{MATCHED_VAR} etc.) in no recognized
-                # format — e.g. 920230 logs the decoded value directly:
-                # [data "%Y-%m-%d %H:%M:%S.%3f"]. Keep it as the match
-                # evidence; the raw field is already in `data`.
-                matched_value = data
+        target, matched_value, full_value = _match_evidence(data, uri)
         out.append(AlertRecord(
             unique_id=f["unique_id"], rule_id=rid,
             msg=f.get("msg") or "", severity=f.get("severity") or "",
-            uri=f.get("uri") or "", target=target,
+            uri=uri, target=target,
             matched_value=matched_value, full_value=full_value, data=data,
             tags=ca.tags, pl=pl, attack_class=attack_class,
         ))
@@ -506,18 +487,8 @@ def is_caddy_log(text: str) -> bool:
     return False
 
 
-def ingest_caddy(texts: list[str]) -> "IngestResult":
-    """Ingest one or more Caddy JSON logs (access + WAF entries interleaved).
-
-    Caddy access entries carry no request id, so each WAF transaction
-    (unique_id) is joined to its request by time window + client IP: the WAF
-    entry timestamp must fall inside the request's [start, end] window
-    (end = access ts, start = end - duration). The 980170 correlation
-    entries provide the per-request anomaly score used for verification;
-    requests without one get the score reconstructed from their alerts.
-    """
-    import bisect
-
+def _caddy_entries(texts: list[str]) -> tuple[list[_CaddyAccess], list[_CaddyAlert], int]:
+    """Parse all lines -> (access entries, WAF entries, skipped JSON lines)."""
     accesses: list[_CaddyAccess] = []
     waf: list[_CaddyAlert] = []
     skipped = 0
@@ -531,44 +502,51 @@ def ingest_caddy(texts: list[str]) -> "IngestResult":
                     skipped += 1      # other caddy loggers (tls, layer4, ...)
                 continue
             (accesses if isinstance(rec, _CaddyAccess) else waf).append(rec)
+    return accesses, waf, skipped
 
+
+def _claim_window(windows, ends, t: float, client: str, claimed: set[int]):
+    """The unclaimed request window containing `t` (from this client), or None.
+
+    HTTP/2 concurrent requests overlap, so several windows can contain one
+    alert timestamp: prefer the request that completed soonest after the
+    alert — the tightest fit."""
+    i = bisect.bisect_left(ends, t)
+    best = None
+    for j in range(max(0, i - 4), min(len(windows), i + 5)):
+        s0, s1, c, k = windows[j]
+        if c == client and s0 <= t <= s1 and k not in claimed:
+            if best is None or s1 < windows[best][1]:
+                best = j
+    return best
+
+
+def _join_transactions(accesses, by_uid) -> dict[str, int]:
+    """Join each WAF transaction to a request by time window + client IP.
+
+    Each window is claimed at most once (greedy, transactions in time
+    order). No fallback on a missed join: a mis-joined alert corrupts the
+    score verification. Unjoined transactions (their access entry is
+    missing from the log, e.g. a rotation gap) become synthesized requests."""
     windows = sorted((a.ts - a.duration, a.ts, a.rec.client_ip or "", i)
                      for i, a in enumerate(accesses))
     ends = [w[1] for w in windows]
-
-    by_uid: dict[str, list[_CaddyAlert]] = {}
-    for ca in waf:
-        by_uid.setdefault(ca.fields["unique_id"], []).append(ca)
-    # custom-rule-only transactions are real activity too: they join (or
-    # synthesize) like any other, so the coverage views can see what the
-    # analyst's own rules catch
-
-    # join transactions to requests. HTTP/2 concurrent requests overlap, so
-    # several windows can contain one alert timestamp: claim each window at
-    # most once (greedy, transactions in time order) and prefer the request
-    # that completed soonest after the alert — the tightest fit.
     claimed: set[int] = set()
     uid_to_idx: dict[str, int] = {}
     for uid, cas in sorted(by_uid.items(),
                            key=lambda kv: min(c.ts for c in kv[1])):
         t = min(ca.ts for ca in cas)
-        client = cas[0].client
-        i = bisect.bisect_left(ends, t)
-        best = None
-        for j in range(max(0, i - 4), min(len(windows), i + 5)):
-            s0, s1, c, k = windows[j]
-            if c == client and s0 <= t <= s1 and k not in claimed:
-                if best is None or s1 < windows[best][1]:
-                    best = j
+        best = _claim_window(windows, ends, t, cas[0].client, claimed)
         if best is not None:
             uid_to_idx[uid] = windows[best][3]
             claimed.add(windows[best][3])
-        # no fallback: a mis-joined alert corrupts the score verification.
-        # Unjoined transactions (their access entry is missing from the log,
-        # e.g. a rotation gap) become synthesized requests below.
+    return uid_to_idx
 
+
+def _caddy_alerts(by_uid) -> tuple[list[AlertRecord], dict[str, tuple[int, int]]]:
+    """Expand WAF entries -> (alerts, uid -> (inbound, outbound) from 980170)."""
     alerts: list[AlertRecord] = []
-    corr_by_uid: dict[str, tuple[int, int]] = {}   # uid -> (inbound, outbound)
+    corr_by_uid: dict[str, tuple[int, int]] = {}
     for uid, cas in by_uid.items():
         for ca in cas:
             if int(ca.fields["id"]) == CORRELATION_RULE:
@@ -577,10 +555,17 @@ def ingest_caddy(texts: list[str]) -> "IngestResult":
                     corr_by_uid[uid] = (int(m.group(2)), int(m.group(4)))
                 continue
             alerts.extend(_expand_coraza_alert(ca))
+    return alerts, corr_by_uid
 
-    # group the transactions that joined the same request (a Coraza
-    # transaction per handling attempt): all their alerts belong to that
-    # one request, under one id
+
+def _group_transactions(uid_to_idx, corr_by_uid):
+    """Transactions that joined the same request (a Coraza transaction per
+    handling attempt) share one request uid — all their alerts belong to that
+    one request, under one id.
+
+    Returns (idx_to_uids, alert_uid -> request_uid, request_uid -> scores).
+    A transaction may carry its own correlation entry; the request keeps the
+    first reported score of its group."""
     idx_to_uids: dict[int, list[str]] = {}
     for uid, idx in uid_to_idx.items():
         idx_to_uids.setdefault(idx, []).append(uid)
@@ -591,64 +576,113 @@ def ingest_caddy(texts: list[str]) -> "IngestResult":
         head = uids[0]
         for u in uids:
             group_uid_of[u] = head
-    for a in alerts:
-        if a.unique_id in group_uid_of:
-            a.unique_id = group_uid_of[a.unique_id]
-    # a transaction may carry its own correlation entry; the request keeps
-    # the first reported score of its group
     corr_of_request: dict[str, tuple[int, int]] = {}
     for u, group_uid in group_uid_of.items():
         if u in corr_by_uid and group_uid not in corr_of_request:
             corr_of_request[group_uid] = corr_by_uid[u]
     for u, sc in corr_by_uid.items():
         corr_of_request.setdefault(u, sc)   # synthesized requests keep theirs
+    return idx_to_uids, group_uid_of, corr_of_request
 
-    points_by_uid: dict[str, int] = {}
-    for a in alerts:
-        points_by_uid[a.unique_id] = points_by_uid.get(a.unique_id, 0) + a.points
 
+def _assign_scores(rec: AccessRecord, uid: str, points_by_uid, corr
+                   ) -> tuple[bool, bool]:
+    """Attach scores to a request record: the 980170 correlation report when
+    present (the independent score), else the alert reconstruction.
+
+    Returns (independently_scored, reconstruction_mismatch)."""
+    reconstructed = points_by_uid.get(uid, 0)
+    if uid in corr:
+        rec.score_in, rec.score_out = corr[uid]
+        return True, reconstructed != rec.score_in
+    rec.score_in, rec.score_out = reconstructed, 0
+    return False, False
+
+
+def _joined_requests(accesses, idx_to_uids, corr_of_request, points_by_uid):
+    """Requests from the access entries, under the uid of their joined group."""
     requests: list[AccessRecord] = []
-    mismatch_uids: list[str] = []
-    verified = 0
     seen_uids: set[str] = set()
+    verified = 0
+    mismatch_uids: list[str] = []
     for i, a in enumerate(accesses):
         uids = idx_to_uids.get(i, [])
         uid = uids[0] if uids else f"cdy-{i:06d}"
         rec = a.rec
         rec.unique_id = uid
-        reconstructed = points_by_uid.get(uid, 0)
-        if uid in corr_of_request:
-            rec.score_in, rec.score_out = corr_of_request[uid]
+        scored, mismatch = _assign_scores(rec, uid, points_by_uid, corr_of_request)
+        if scored:
             verified += 1
-            if reconstructed != rec.score_in:
-                mismatch_uids.append(uid)
-        else:
-            rec.score_in, rec.score_out = reconstructed, 0
+        if mismatch:
+            mismatch_uids.append(uid)
         requests.append(rec)
         seen_uids.update(uids)     # every transaction of the group is covered
+    return requests, seen_uids, verified, mismatch_uids
 
-    # transactions whose WAF entry fell outside every request window: keep
-    # them as synthesized requests so no alert is silently dropped
-    import datetime as _dt
+
+def _synthesized_requests(by_uid, seen_uids, corr_by_uid, points_by_uid,
+                          mismatch_uids) -> tuple[list[AccessRecord], int]:
+    """Transactions whose WAF entry fell outside every request window: keep
+    them as synthesized requests so no alert is silently dropped."""
+    requests: list[AccessRecord] = []
+    verified = 0
     for uid, cas in sorted(by_uid.items()):
         if uid in seen_uids:
             continue
         ca = cas[0]
-        reconstructed = points_by_uid.get(uid, 0)
         rec = AccessRecord(
             unique_id=uid, client_ip=ca.client,
             ts=_caddy_ts(ca.ts),
             method=None, uri=ca.fields.get("uri"), protocol=None,
             status=None,
         )
-        if uid in corr_by_uid:
-            rec.score_in, rec.score_out = corr_by_uid[uid]
+        scored, mismatch = _assign_scores(rec, uid, points_by_uid, corr_by_uid)
+        if scored:
             verified += 1
-            if reconstructed != rec.score_in:
-                mismatch_uids.append(uid)
-        else:
-            rec.score_in, rec.score_out = reconstructed, 0
+        if mismatch:
+            mismatch_uids.append(uid)
         requests.append(rec)
+    return requests, verified
+
+
+def ingest_caddy(texts: list[str]) -> "IngestResult":
+    """Ingest one or more Caddy JSON logs (access + WAF entries interleaved).
+
+    Caddy access entries carry no request id, so each WAF transaction
+    (unique_id) is joined to its request by time window + client IP: the WAF
+    entry timestamp must fall inside the request's [start, end] window
+    (end = access ts, start = end - duration). The 980170 correlation
+    entries provide the per-request anomaly score used for verification;
+    requests without one get the score reconstructed from their alerts.
+    """
+    accesses, waf, skipped = _caddy_entries(texts)
+
+    by_uid: dict[str, list[_CaddyAlert]] = {}
+    for ca in waf:
+        by_uid.setdefault(ca.fields["unique_id"], []).append(ca)
+    # custom-rule-only transactions are real activity too: they join (or
+    # synthesize) like any other, so the coverage views can see what the
+    # analyst's own rules catch
+
+    alerts, corr_by_uid = _caddy_alerts(by_uid)
+    uid_to_idx = _join_transactions(accesses, by_uid)
+    idx_to_uids, group_uid_of, corr_of_request = _group_transactions(
+        uid_to_idx, corr_by_uid)
+
+    for a in alerts:
+        if a.unique_id in group_uid_of:
+            a.unique_id = group_uid_of[a.unique_id]
+
+    points_by_uid: dict[str, int] = {}
+    for a in alerts:
+        points_by_uid[a.unique_id] = points_by_uid.get(a.unique_id, 0) + a.points
+
+    requests, seen_uids, verified, mismatch_uids = _joined_requests(
+        accesses, idx_to_uids, corr_of_request, points_by_uid)
+    syn_requests, syn_verified = _synthesized_requests(
+        by_uid, seen_uids, corr_by_uid, points_by_uid, mismatch_uids)
+    requests.extend(syn_requests)
+    verified += syn_verified
 
     res = IngestResult(requests=requests, alerts=alerts,
                        skipped_access=skipped, skipped_error=0,
