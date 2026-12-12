@@ -177,29 +177,25 @@ def get_request(pid: int, uid: str):
 
 def set_request_label(pid: int, uid: str, label: str | None, note: str | None):
     """Whole-request convenience: label ALL alerts of the request."""
-    with get_db() as db:
-        db.execute(
-            "UPDATE alerts SET label=?, label_note=? WHERE project_id=? AND unique_id=?",
-            (label, note, pid, uid))
+    bulk_set_label(pid, [uid], label, note)
 
 
-def bulk_set_label(pid: int, uids: list[str], label: str, note: str | None):
-    """Whole-request convenience for a set of requests: labels all their alerts."""
+def bulk_set_label(pid: int, uids: list[str], label: str, note: str | None,
+                   only_unreviewed: bool = False) -> int:
+    """Whole-request convenience for a set of requests: labels all their alerts.
+
+    With `only_unreviewed`, never overwrite an existing FP/TP/suspicious
+    judgment (e.g. when labeling a known-good IP). Returns rows updated."""
+    q = "UPDATE alerts SET label=?, label_note=? WHERE project_id=? AND unique_id=?"
+    if only_unreviewed:
+        q += " AND label IS NULL"
     with get_db() as db:
-        db.executemany(
-            "UPDATE alerts SET label=?, label_note=? WHERE project_id=? AND unique_id=?",
-            [(label, note, pid, u) for u in uids])
+        cur = db.executemany(q, [(label, note, pid, u) for u in uids])
+        return cur.rowcount
 
 
 def bulk_set_label_if_unreviewed(pid: int, uids: list[str], label: str, note: str | None) -> int:
-    """Label only alerts that have no verdict yet — never overwrite an existing
-    FP/TP/suspicious judgment (e.g. when labeling a known-good IP)."""
-    with get_db() as db:
-        cur = db.executemany(
-            "UPDATE alerts SET label=?, label_note=? "
-            "WHERE project_id=? AND unique_id=? AND label IS NULL",
-            [(label, note, pid, u) for u in uids])
-        return cur.rowcount
+    return bulk_set_label(pid, uids, label, note, only_unreviewed=True)
 
 
 def bulk_set_alert_label(pid: int, alert_ids: list[int], label: str | None, note: str | None):
@@ -229,49 +225,45 @@ def alert_label_map(pid: int) -> dict[int, str | None]:
             "SELECT id, label FROM alerts WHERE project_id=?", (pid,))}
 
 
-def alerts_iter(pid: int, rule_id: int | None = None):
+def _row_to_alert(row) -> dict:
+    d = dict(row)
+    d["tags_list"] = [t for t in (d.get("tags") or "").split(",") if t]
+    return d
+
+
+def _alerts_where(pid: int, rule_id: int | None, crs_only: bool) -> tuple[str, list]:
     q = "SELECT * FROM alerts WHERE project_id=?"
     args: list = [pid]
+    if crs_only:
+        q += " AND rule_id >= 900000"
     if rule_id is not None:
         q += " AND rule_id=?"
         args.append(rule_id)
+    return q, args
+
+
+def alerts_iter(pid: int, rule_id: int | None = None, crs_only: bool = False):
+    """Yield alert rows as dicts. With `crs_only`, CRS alerts only (rule_id >=
+    900000): the analyst's own 900-series rules are kept in the dataset but
+    never mix into CRS analysis."""
+    q, args = _alerts_where(pid, rule_id, crs_only)
     with get_db() as db:
         for row in db.execute(q, args):
-            d = dict(row)
-            d["tags_list"] = [t for t in (d.get("tags") or "").split(",") if t]
-            yield d
+            yield _row_to_alert(row)
 
 
 def crs_alerts_iter(pid: int, rule_id: int | None = None):
-    """CRS alerts only (rule_id >= 900000): the analyst's own 900-series rules
-    are kept in the dataset but never mix into CRS analysis."""
-    q = "SELECT * FROM alerts WHERE project_id=? AND rule_id >= 900000"
-    args: list = [pid]
-    if rule_id is not None:
-        q += " AND rule_id=?"
-        args.append(rule_id)
-    with get_db() as db:
-        for row in db.execute(q, args):
-            d = dict(row)
-            d["tags_list"] = [t for t in (d.get("tags") or "").split(",") if t]
-            yield d
+    return alerts_iter(pid, rule_id, crs_only=True)
 
 
 def request_alerts(pid: int, uid: str, crs_only: bool = True):
     """Alerts of one request. CRS only by default (the request page scores and
     labels CRS alerts); the analyst's own 900-series rules never enter the
     scoring/labeling flow."""
-    q = ("SELECT * FROM alerts WHERE project_id=? AND unique_id=?"
-         + (" AND rule_id >= 900000" if crs_only else "")
-         + " ORDER BY rule_id, id")
+    q, args = _alerts_where(pid, None, crs_only)
+    q += " AND unique_id=? ORDER BY rule_id, id"
     with get_db() as db:
-        rows = db.execute(q, (pid, uid)).fetchall()
-        out = []
-        for r in rows:
-            d = dict(r)
-            d["tags_list"] = [t for t in (d.get("tags") or "").split(",") if t]
-            out.append(d)
-        return out
+        return [_row_to_alert(r) for r in db.execute(q, (*args, uid))]
 
 
 def crs_request_alerts(pid: int, uid: str):
