@@ -78,3 +78,44 @@ def test_htmx_label_ip_from_request_page(client_with_demo):
                     headers={"HX-Request": "true"})
     assert r.status_code == 200
     assert '<div id="request-content">' in r.text
+
+
+def test_label_request_propagates_to_signature_siblings(client_with_demo):
+    """Whole-request label with propagate: the SAME (rule, target, value)
+    group on each sibling request is confirmed — the sibling's other alerts
+    are never touched by the propagation."""
+    from app import analysis, db
+
+    client, pid = client_with_demo
+    # the search/node SQLi probe: 152 requests share the exact signature
+    alerts = list(db.crs_alerts_iter(pid, 942100))
+    anchor = next(a for a in alerts
+                  if a["uri"] == "/drupal/index.php/search/node"
+                  and a["target"] == "ARGS:keys"
+                  and a["full_value"] == "union select from users")
+    siblings = analysis.signature_siblings(pid, anchor["unique_id"], 942100,
+                                           "ARGS:keys", "union select from users")
+    r = client.post(f"/p/{pid}/req/{anchor['unique_id']}/label",
+                    data={"label": "false-positive", "note": "owner search",
+                          "propagate": "true", "sig_rule": "942100",
+                          "sig_target": "ARGS:keys",
+                          "sig_value": "union select from users"},
+                    headers={"HX-Request": "true"})
+    assert r.status_code == 200
+    # every sibling's matching alert group now carries the FP label
+    for s in siblings[:10]:
+        sal = [a for a in db.request_alerts(pid, s["unique_id"])
+               if a["rule_id"] == 942100 and a["target"] == "ARGS:keys"]
+        assert sal and all(a["label"] == "false-positive" for a in sal)
+
+
+def test_form_validation_answers_in_app_voice(client_with_demo):
+    """A 422 from a missing form field answers in HTML with the field name
+    and the 'second log is optional' hint — not raw FastAPI JSON."""
+    client, pid = client_with_demo
+    r = client.post("/projects/create", data={"name": "incomplete"})
+    assert r.status_code == 422
+    assert "text/html" in r.headers["content-type"]
+    assert "access_log" in r.text
+    assert "restart the app" in r.text
+    assert "Go back" in r.text

@@ -59,6 +59,11 @@ def ctx(request: Request, pid: int | None = None, **extra):
     return base
 
 
+def _clean_label(label: str) -> str | None:
+    """Form label -> stored label ('' / 'unreviewed' / 'none' mean: clear)."""
+    return None if label in ("", "unreviewed", "none") else label
+
+
 def _redirect_back(request: Request, fallback: str):
     ref = request.headers.get("referer") or fallback
     return RedirectResponse(ref, status_code=303)
@@ -185,24 +190,19 @@ def partial_blocked(request: Request, pid: int, threshold: int = 5, label: str =
 
 # ------------------------------------------------------------ requests
 
-@app.get("/p/{pid}/requests", response_class=HTMLResponse)
-def requests_list(request: Request, pid: int, score: str = "", label: str = "",
-                  q: str = "", limit: int = 100):
-    derived = analysis.request_stats(pid)
-    rows = list(db.requests_iter(pid))
-    if score:
-        if score.startswith("ge:"):
-            want = int(score[3:])
-            rows = [r for r in rows if (r["score_in"] or 0) >= want]
-        else:
-            want = int(score)
-            rows = [r for r in rows if r["score_in"] == want]
-    rows = _filter_by_verdict(rows, derived, label)
-    if q:
-        ql = q.lower()
-        rows = [r for r in rows if ql in (r["uri"] or "").lower() or ql in (r["unique_id"] or "").lower()]
-    total = len(rows)
-    rows = rows[:limit]
+def _score_filter(rows: list[dict], score: str) -> list[dict]:
+    """'' = all; 'ge:N' = score at least N; 'N' = exact score."""
+    if not score:
+        return rows
+    if score.startswith("ge:"):
+        want = int(score[3:])
+        return [r for r in rows if (r["score_in"] or 0) >= want]
+    want = int(score)
+    return [r for r in rows if r["score_in"] == want]
+
+
+def _enrich_verdicts(rows: list[dict], derived: dict) -> list[dict]:
+    """Attach each request's derived verdict and alert stats, in place."""
     for r in rows:
         st = derived.get(r["unique_id"], {"verdict": "no-alerts", "total": 0,
                                           "fp": 0, "unreviewed": 0})
@@ -210,6 +210,20 @@ def requests_list(request: Request, pid: int, score: str = "", label: str = "",
         r["alert_total"] = st["total"]
         r["alert_fp"] = st.get("fp", 0)
         r["alert_unreviewed"] = st.get("unreviewed", 0)
+    return rows
+
+
+@app.get("/p/{pid}/requests", response_class=HTMLResponse)
+def requests_list(request: Request, pid: int, score: str = "", label: str = "",
+                  q: str = "", limit: int = 100):
+    derived = analysis.request_stats(pid)
+    rows = _score_filter(list(db.requests_iter(pid)), score)
+    rows = _filter_by_verdict(rows, derived, label)
+    if q:
+        ql = q.lower()
+        rows = [r for r in rows if ql in (r["uri"] or "").lower() or ql in (r["unique_id"] or "").lower()]
+    total = len(rows)
+    rows = _enrich_verdicts(rows[:limit], derived)
     return templates.TemplateResponse(request, "requests.html", ctx(
         request, pid, rows=rows, total=total, score=score, label=label, q=q, limit=limit))
 
@@ -230,6 +244,31 @@ def _request_page(request: Request, pid: int, uid: str, sig_rule: int = 0,
                                       _request_ctx(request, pid, req, sig_rule, sig_target, sig_value))
 
 
+def _ip_context(pid: int, req: dict, derived: dict) -> tuple[int | None, int | None]:
+    """(requests from this IP, how many are still unreviewed) — None when the
+    IP is unknown."""
+    if not req["client_ip"]:
+        return None, None
+    ip_reqs = analysis.ip_uids(pid, req["client_ip"])
+    unreviewed = sum(1 for u in ip_reqs
+                     if derived.get(u, {}).get("verdict") == "unreviewed")
+    return len(ip_reqs), unreviewed
+
+
+def _request_values(evidence: dict) -> set:
+    """The payload values this request carries: full and matched values of
+    every alert group, plus the reconstructed parameter values."""
+    values = set()
+    for a in evidence["score_breakdown"]:
+        if a["full_value"]:
+            values.add(a["full_value"])
+        if a["matched_value"]:
+            values.add(a["matched_value"])
+    for p in evidence["params"]:
+        values.update(p["values"])
+    return values
+
+
 def _request_ctx(request: Request, pid: int, req: dict, sig_rule: int,
                  sig_target: str, sig_value: str) -> dict:
     evidence = analysis.request_evidence(pid, req["unique_id"])
@@ -241,21 +280,9 @@ def _request_ctx(request: Request, pid: int, req: dict, sig_rule: int,
     stats = derived.get(req["unique_id"], {"verdict": "no-alerts", "total": 0,
                                            "tp": 0, "suspicious": 0, "fp": 0,
                                            "unreviewed": 0})
-    ip_count = ip_unreviewed = None
-    if req["client_ip"]:
-        ip_reqs = analysis.ip_uids(pid, req["client_ip"])
-        ip_count = len(ip_reqs)
-        ip_unreviewed = sum(1 for u in ip_reqs
-                            if derived.get(u, {}).get("verdict") == "unreviewed")
+    ip_count, ip_unreviewed = _ip_context(pid, req, derived)
     # known payload verdict patterns touching this request (the "relate" hints)
-    values = set()
-    for a in evidence["score_breakdown"]:
-        if a["full_value"]:
-            values.add(a["full_value"])
-        if a["matched_value"]:
-            values.add(a["matched_value"])
-    for p in evidence["params"]:
-        values.update(p["values"])
+    values = _request_values(evidence)
     payload_verdicts = {v["value"]: v for v in db.verdicts(pid)
                         if v["kind"] == "payload" and v["value"] in values}
     return ctx(request, pid, req=req, evidence=evidence, siblings=siblings,
@@ -285,15 +312,30 @@ def label_request(pid: int, uid: str, request: Request,
 
     For finer judgment use the per-match-group forms in the score breakdown —
     labeling one parameter does NOT confirm the others."""
-    lab = None if label in ("", "unreviewed", "none") else label
+    lab = _clean_label(label)
     db.set_request_label(pid, uid, lab, note or None)
     if propagate and lab and sig_rule and sig_target:
-        sibs = analysis.signature_siblings(pid, uid, sig_rule, sig_target, sig_value or None)
-        for s in sibs:
-            # propagate precisely: same (rule, target, value) group on each sibling
-            db.label_alert_group(pid, s["unique_id"], sig_rule, sig_target,
-                                 None, sig_value or None, lab, note or None)
+        _propagate_signature_label(pid, uid, sig_rule, sig_target,
+                                   sig_value, lab, note or None)
     return _request_respond(request, pid, uid)
+
+
+def _propagate_signature_label(pid: int, uid: str, sig_rule: int,
+                                sig_target: str, sig_value: str,
+                                lab: str, note: str | None) -> None:
+    """Propagate a signature verdict precisely: the same (rule, target, value)
+    alert group on each sibling request — never the sibling's other alerts."""
+    sibs = analysis.signature_siblings(pid, uid, sig_rule, sig_target,
+                                        sig_value or None)
+    want = sig_value or None
+    for s in sibs:
+        alerts = [a for a in db.request_alerts(pid, s["unique_id"])
+                  if a["rule_id"] == sig_rule and a["target"] == sig_target]
+        if want is not None:
+            alerts = [a for a in alerts
+                      if (a["full_value"] if a["full_value"] is not None
+                          else a["matched_value"]) == want]
+        db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note)
 
 
 @app.post("/p/{pid}/req/{uid}/label-group")
@@ -304,7 +346,7 @@ def label_alert_group_route(pid: int, uid: str, request: Request,
                              label: str = Form(...), note: str = Form("")):
     """Per-match-group verdict: label only this (rule, target, value) alert group
     on this request — the precise, parameter-scoped judgment unit."""
-    lab = None if label in ("", "unreviewed", "none") else label
+    lab = _clean_label(label)
     mv = None if matched_value == "" or matched_value == "None" else matched_value
     fv = None if full_value == "" or full_value == "None" else full_value
     db.label_alert_group(pid, uid, rule_id, target, mv, fv, lab, note or None)
@@ -368,10 +410,40 @@ def combo_alerts(request: Request, pid: int, rid: int, uri: str, target: str):
 def cluster_bulk_label(pid: int, rid: int, request: Request,
                        label: str = Form(...), note: str = Form("")):
     """Labels ALL alerts of the cluster (the whole-rule convenience)."""
-    lab = None if label in ("", "unreviewed", "none") else label
+    lab = _clean_label(label)
     alerts = analysis.alerts_for_cluster(pid, rid)
     db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note or None)
     return _cluster_respond(request, pid, rid)
+
+
+def _pattern_row_alerts(pid: int, alerts: list[dict], pattern: str,
+                        lab: str | None) -> list[dict]:
+    """A pattern row is a broad brush: it only fills UNREVIEWED alerts — a
+    judgment already made on an individual request (a TP hiding in the group)
+    is never silently overwritten. Clearing the brush only undoes what it
+    filled: the alerts still carrying the pattern's recorded label. Anything
+    judged differently survives the clear."""
+    if lab:
+        return [a for a in alerts if a["label"] is None]
+    prev = next((v for v in db.verdicts(pid)
+                 if v["kind"] == "combo" and v["value"] == pattern), None)
+    want = prev["label"] if prev else None
+    return [a for a in alerts if a["label"] == want]
+
+
+def _combo_alerts_to_label(pid: int, rid: int, uri: str, target: str,
+                           pattern: str, lab: str | None,
+                           apply_matches: bool) -> list[dict]:
+    """Which alerts a combo verdict touches.
+
+    A literal row is precise: it labels what it shows. With apply_matches the
+    verdict propagates to every alert with this (URI, target) under ANY rule."""
+    if apply_matches and lab:
+        return analysis.alerts_for_pattern(pid, "combo", pattern)
+    alerts = analysis.alerts_for_combo(pid, rid, uri, target)
+    if "{" not in uri:
+        return alerts
+    return _pattern_row_alerts(pid, alerts, pattern, lab)
 
 
 @app.post("/p/{pid}/cluster/{rid}/label-combo")
@@ -386,31 +458,25 @@ def cluster_label_combo(pid: int, rid: int, request: Request,
     Pattern rows ({id}-collapsed, query-stripped) are a broad brush: they only
     fill UNREVIEWED alerts — a judgment already made on an individual request
     (a TP hiding in the group) is never silently overwritten."""
-    lab = None if label in ("", "unreviewed", "none") else label
-    is_pattern = "{" in uri
+    lab = _clean_label(label)
     pattern = f"{uri}\t{target}"
     if lab:
         db.add_verdict(pid, "combo", pattern, lab, note or None)
-    if apply_matches and lab:
-        alerts = analysis.alerts_for_pattern(pid, "combo", pattern)
-    else:
-        alerts = analysis.alerts_for_combo(pid, rid, uri, target)
-    if is_pattern:
-        if lab:
-            # a broad brush: fill only UNREVIEWED alerts — a judgment already
-            # made on an individual request (a TP hiding in the group) is
-            # never silently overwritten
-            alerts = [a for a in alerts if a["label"] is None]
-        else:
-            # clearing the brush only undoes what it filled: the alerts still
-            # carrying the pattern's recorded label. Anything judged
-            # differently — a TP, a suspicious — survives the clear.
-            prev = next((v for v in db.verdicts(pid)
-                         if v["kind"] == "combo" and v["value"] == pattern), None)
-            want = prev["label"] if prev else None
-            alerts = [a for a in alerts if a["label"] == want]
+    alerts = _combo_alerts_to_label(pid, rid, uri, target, pattern, lab, apply_matches)
     db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note or None)
     return _cluster_respond(request, pid, rid)
+
+
+def _value_alerts_to_label(pid: int, rid: int, value: str, kind: str,
+                           lab: str | None, apply_matches: bool) -> list[dict]:
+    """Which alerts a payload/param verdict touches: the cluster's alerts, or
+    with apply_matches every occurrence under ANY rule."""
+    if apply_matches and lab:
+        return analysis.alerts_for_pattern(pid, kind, value)
+    if kind == "param":
+        wanted = (f"ARGS:{value}", f"ARGS_NAMES:{value}")
+        return [a for a in db.alerts_iter(pid, rid) if a["target"] in wanted]
+    return analysis.alerts_for_value(pid, rid, value)
 
 
 @app.post("/p/{pid}/cluster/{rid}/label-value")
@@ -428,21 +494,11 @@ def cluster_label_value(pid: int, rid: int, request: Request,
       'fields[]' means 'this parameter is benign', which must cover its value
       alerts too, not just the name echo.
     With apply_matches, either scope propagates across ALL rules."""
-    lab = None if label in ("", "unreviewed", "none") else label
+    lab = _clean_label(label)
     kind = "param" if as_param else "payload"
     if lab:
         db.add_verdict(pid, kind, value, lab, note or None)
-    if as_param:
-        if apply_matches and lab:
-            alerts = analysis.alerts_for_pattern(pid, "param", value)
-        else:
-            wanted = (f"ARGS:{value}", f"ARGS_NAMES:{value}")
-            alerts = [a for a in db.alerts_iter(pid, rid) if a["target"] in wanted]
-    else:
-        if apply_matches and lab:
-            alerts = analysis.alerts_for_pattern(pid, "payload", value)
-        else:
-            alerts = analysis.alerts_for_value(pid, rid, value)
+    alerts = _value_alerts_to_label(pid, rid, value, kind, lab, apply_matches)
     db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note or None)
     return _cluster_respond(request, pid, rid)
 
@@ -496,16 +552,14 @@ def label_ip(pid: int, request: Request, ip: str = Form(...),
     existing alert verdicts are preserved. HTMX requests get the calling
     page's partial re-rendered in place (request page if a uid is supplied,
     hunt page otherwise)."""
-    lab = None if label in ("", "unreviewed", "none") else label
+    lab = _clean_label(label)
     ip_alerts = analysis.alerts_for_ip(pid, ip)
     if not ip_alerts:
         return HTMLResponse("No requests for this IP", status_code=404)
     if lab:
         db.add_verdict(pid, "ip", ip, lab, note or None)
-    if only_unreviewed:
-        ids = [a["id"] for a in ip_alerts if a["label"] is None]
-    else:
-        ids = [a["id"] for a in ip_alerts]
+    ids = ([a["id"] for a in ip_alerts if a["label"] is None]
+           if only_unreviewed else [a["id"] for a in ip_alerts])
     db.bulk_set_alert_label(pid, ids, lab, note or None)
     if _is_htmx(request):
         if uid:
