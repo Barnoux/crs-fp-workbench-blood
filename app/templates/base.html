@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}CRS False-Positive Workbench{% endblock %}</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/htmx.min.js"></script>
+  <script src="/static/chart.umd.min.js"></script>
+  <script>
+    // Scroll-keeper: a full-page POST→redirect (the no-htmx fallback and the
+    // forms that navigate) restores the scroll position instead of jumping to
+    // the top. htmx-intercepted forms never reload, so they are skipped.
+    // Stored positions expire: a POST that navigates away (e.g. "create
+    // exclusion & simulate") must not leave a stale position that drags a
+    // later visit of that URL to the bottom.
+    (function () {
+      var KEY = "fpwb-scroll:", TTL = 10000;
+      function k() { return KEY + location.pathname + location.search; }
+      window.addEventListener("submit", function (ev) {
+        var f = ev.target;
+        if (!f || !f.method || f.method.toLowerCase() !== "post") return;
+        if (window.htmx && f.getAttribute("hx-post")) return; // in-place swap
+        try { sessionStorage.setItem(k(), JSON.stringify({ y: window.scrollY, t: Date.now() })); } catch (e) {}
+      });
+      window.addEventListener("DOMContentLoaded", function () {
+        try {
+          var raw = sessionStorage.getItem(k());
+          if (raw !== null) {
+            sessionStorage.removeItem(k());
+            var v = JSON.parse(raw);
+            // Restore only when this load is the result of the POST redirect
+            // (redirectCount > 0) — never on a later plain link visit, which
+            // would drag the page to a stale position. If the Navigation
+            // Timing API is missing, fall back to a short freshness window.
+            var nav = performance.getEntriesByType &&
+                      performance.getEntriesByType("navigation")[0];
+            var fromRedirect = !!(nav && nav.redirectCount > 0);
+            if (v && (fromRedirect || (!nav && Date.now() - v.t < TTL))) {
+              window.scrollTo(0, v.y);
+            }
+          }
+        } catch (e) {}
+        // Pin the viewport across htmx in-place swaps: whatever the swap (or
+        // browser anchoring/focus) does to the scroll, the page stays put.
+        var pinned = null;
+        document.body.addEventListener("htmx:beforeSwap", function () { pinned = window.scrollY; });
+        document.body.addEventListener("htmx:afterSwap", function () {
+          if (pinned !== null) { window.scrollTo(0, pinned); pinned = null; }
+        });
+        // In-flight feedback: a thin top progress bar while any htmx request
+        // runs, so applying a verdict answers immediately.
+        var busy = 0;
+        var bar = document.getElementById("fpwb-busy");
+        document.body.addEventListener("htmx:beforeRequest", function () {
+          busy += 1; bar.classList.add("on");
+        });
+        document.body.addEventListener("htmx:afterRequest", function () {
+          busy = Math.max(0, busy - 1);
+          if (busy === 0) bar.classList.remove("on");
+        });
+      });
+    })();
+  </script>
+</head>
+<body>
+<div id="fpwb-busy" aria-hidden="true"></div>
+<nav class="topnav">
+  <a class="brand" href="/">CRS&nbsp;FP&nbsp;Workbench</a>
+  {% if project %}
+    <span class="proj" title="{{ project.name }}">{{ project.name }}</span>
+    <a href="/p/{{ project.id }}">Dashboard</a>
+    <a href="/p/{{ project.id }}/requests">Requests</a>
+    <a href="/p/{{ project.id }}/clusters">Clusters</a>
+    <a href="/p/{{ project.id }}/hotspots">Hotspots</a>
+    <a href="/p/{{ project.id }}/hunt">Hunt</a>
+    <a href="/p/{{ project.id }}/custom-rules">Your rules</a>
+    <a href="/p/{{ project.id }}/verdicts">Verdicts</a>
+    <span class="labels">
+      clean {{ label_summary['false-positive'] }} · partial {{ label_summary['partial'] }} ·
+      TP {{ label_summary['true-positive'] }} · susp {{ label_summary['suspicious'] }} ·
+      unrev {{ label_summary['unreviewed'] }} · no-alerts {{ label_summary['no-alerts'] }}
+    </span>
+  {% endif %}
+</nav>
+<main>
+{% block content %}{% endblock %}
+</main>
+{% block scripts %}{% endblock %}
+</body>
+</html>

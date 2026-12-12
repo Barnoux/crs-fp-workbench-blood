@@ -1,0 +1,172 @@
+<div id="request-content">
+<h1 class="mono" style="font-size:18px">{{ req.method }} {{ req.uri }}</h1>
+
+<div class="grid">
+  <div class="card">
+    <h2>Request</h2>
+    <dl class="kv">
+      <dt>Unique ID</dt><dd class="mono">{{ req.unique_id }}</dd>
+      <dt>Score in / out</dt><dd><b>{{ req.score_in }}</b> / {{ req.score_out }}</dd>
+      <dt>Status</dt><dd>{{ req.status }}</dd>
+      <dt>Time</dt><dd>{{ req.ts }}</dd>
+      <dt>Client</dt><dd class="mono">{{ req.client_ip }}</dd>
+      <dt>Referer</dt><dd class="mono">{{ req.referer }}</dd>
+      <dt>User agent</dt><dd class="mono">{{ req.user_agent }}</dd>
+      <dt>Content type</dt><dd class="mono">{{ req.content_type }}</dd>
+    </dl>
+  </div>
+
+  <div class="card">
+    <h2>Analyst verdict</h2>
+    {% if rstats.verdict == 'false-positive' %}<p><span class="badge l-fp">CONFIRMED CLEAN</span>
+      <span class="small">{{ rstats.total }}/{{ rstats.total }} alerts confirmed FP</span></p>
+    {% elif rstats.verdict == 'partial' %}<p><span class="badge v-yellow">PARTIAL</span>
+      <span class="small">{{ rstats.fp }}/{{ rstats.total }} alerts confirmed FP,
+      {{ rstats.unreviewed }} unreviewed — label the remaining match groups below</span></p>
+    {% elif rstats.verdict == 'true-positive' %}<p><span class="badge l-tp">TRUE POSITIVE</span></p>
+    {% elif rstats.verdict == 'suspicious' %}<p><span class="badge l-susp">SUSPICIOUS</span></p>
+    {% elif rstats.verdict == 'no-alerts' %}<p><span class="badge l-unrev">NO ALERTS</span></p>
+    {% else %}<p><span class="badge l-unrev">UNREVIEWED</span>
+      <span class="small">{{ rstats.total }} alerts to judge</span></p>{% endif %}
+    <p class="small"><b>Alerts are the judgment unit:</b> label one match group at a time in the
+    score breakdown below — labeling one parameter does <u>not</u> confirm the others.
+    The form here is the whole-request convenience (labels ALL of this request's alerts).</p>
+    <form method="post" action="/p/{{ project.id }}/req/{{ req.unique_id }}/label" hx-post="/p/{{ project.id }}/req/{{ req.unique_id }}/label" hx-target="#request-content" hx-swap="outerHTML" hx-disabled-elt="find button">
+      <input type="hidden" name="sig_rule" value="{{ sig_rule }}">
+      <input type="hidden" name="sig_target" value="{{ sig_target }}">
+      <input type="hidden" name="sig_value" value="{{ sig_value }}">
+      <p>
+        <label><input type="radio" name="label" value="false-positive" checked> false positive (all alerts)</label><br>
+        <label><input type="radio" name="label" value="true-positive"> true positive (all alerts)</label><br>
+        <label><input type="radio" name="label" value="suspicious"> suspicious (all alerts)</label><br>
+        <label><input type="radio" name="label" value="none"> clear labels</label>
+      </p>
+      <p><label>Justification / note<br><textarea name="note" placeholder="Why is this a false positive (or an attack)?"></textarea></label></p>
+      {% if siblings %}
+      <p>
+        <label><input type="checkbox" name="propagate" value="true" checked>
+        Apply the same label to the <b>{{ siblings|length }}</b> sibling request(s) with the same
+        signature (rule {{ sig_rule }}, {{ sig_target }})</label>
+      </p>
+      {% endif %}
+      <button type="submit">Save whole-request verdict</button>
+    </form>
+    {% if ip_count and ip_count > 1 %}
+    <hr>
+    <p class="small"><b>Known-good IP?</b> {{ req.client_ip }} sent
+      <b>{{ ip_count }}</b> requests ({{ ip_unreviewed }} still unreviewed).
+      Labeling the IP labels every request from it — across all rules.</p>
+    <form method="post" action="/p/{{ project.id }}/label-ip" hx-post="/p/{{ project.id }}/label-ip" hx-target="#request-content" hx-swap="outerHTML" hx-disabled-elt="find button">
+      <input type="hidden" name="uid" value="{{ req.unique_id }}">
+      <input type="hidden" name="ip" value="{{ req.client_ip }}">
+      <p class="filterbar">
+        <select name="label">
+          <option value="false-positive">FP</option>
+          <option value="true-positive">TP</option>
+          <option value="suspicious">suspicious</option>
+          <option value="none">clear</option>
+        </select>
+        <input type="text" name="note" placeholder="why is this IP trusted?" style="width:160px">
+        <label class="small"><input type="checkbox" name="only_unreviewed" value="true" checked> only unreviewed</label>
+        <button type="submit">Label all from {{ req.client_ip }}</button>
+      </p>
+    </form>
+    {% endif %}
+  </div>
+</div>
+
+<div class="card">
+  <h2>Score breakdown — where {{ req.score_in }} points come from
+    <span class="small">{{ evidence.n_alerts }} alerts, collapsed into {{ evidence.score_breakdown|length }} match groups</span></h2>
+  <p class="small">Identical alerts are grouped: they are one alert per <b>parameter instance</b>
+  (e.g. a request submitting <span class="mono">ids[]</span> 9× produces 9 identical alerts —
+  each one scores). ×N shows the instance count.</p>
+  <table>
+    <tr><th>Rule</th><th>Message</th><th>Severity</th><th class="num">Points</th>
+        <th>Target</th><th>Match in context</th><th>Group verdict</th></tr>
+    {% for a in evidence.score_breakdown %}
+    <tr>
+      <td><a href="/p/{{ project.id }}/cluster/{{ a.rule_id }}"><b>{{ a.rule_id }}</b></a>{% if a.count > 1 %} <span class="badge pl">×{{ a.count }}</span>{% endif %}</td>
+      <td>{{ a.msg[:80] }}</td>
+      <td>{{ a.severity }}</td>
+      <td class="num">{% if a.count > 1 %}{{ a.total_points }} <span class="small">({{ a.points }}×{{ a.count }})</span>{% else %}{{ a.points }}{% endif %}</td>
+      <td class="mono"><a href="/p/{{ project.id }}/req/{{ req.unique_id }}?sig_rule={{ a.rule_id }}&sig_target={{ a.target | urlencode }}&sig_value={{ (a.full_value or a.matched_value or '') | urlencode }}">{{ a.target }}</a></td>
+      <td class="mono">
+        {% if a.full_value and a.matched_value and a.matched_value|length > 0 and a.matched_value in a.full_value %}
+          {{ a.full_value | replace(a.matched_value, '<mark>' ~ a.matched_value ~ '</mark>') | safe }}
+        {% elif a.full_value %}{{ a.full_value }}
+        {% elif a.matched_value %}matched: <mark>{{ a.matched_value }}</mark>{% endif %}
+      </td>
+      <td>
+        {% if a.label %}<span class="badge {{ 'l-fp' if a.label == 'false-positive' else 'l-tp' if a.label == 'true-positive' else 'l-susp' }}">{{ a.label }}</span>{% endif %}
+        <form class="inline" method="post" action="/p/{{ project.id }}/req/{{ req.unique_id }}/label-group"
+              hx-post="/p/{{ project.id }}/req/{{ req.unique_id }}/label-group" hx-target="#request-content" hx-swap="outerHTML" hx-disabled-elt="find button">
+          <input type="hidden" name="rule_id" value="{{ a.rule_id }}">
+          <input type="hidden" name="target" value="{{ a.target }}">
+          <input type="hidden" name="matched_value" value="{{ a.matched_value or '' }}">
+          <input type="hidden" name="full_value" value="{{ a.full_value or '' }}">
+          <select name="label">
+            <option value="false-positive">FP</option>
+            <option value="true-positive">TP</option>
+            <option value="suspicious">suspicious</option>
+            <option value="none">clear</option>
+          </select>
+          <button type="submit" title="Label only this match group — other groups stay as they are">label</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+
+{% if evidence.params %}
+<div class="card">
+  <h2>Reconstructed parameters <span class="small">(from alert evidence)</span></h2>
+  <table>
+    <tr><th>Parameter</th><th class="num">Instances</th><th>Value(s)</th><th>Rules that fired</th></tr>
+    {% for p in evidence.params %}
+    <tr>
+      <td class="mono">{{ p.name }}</td>
+      <td class="num">{% if p.instances > 1 %}<span class="badge v-yellow">×{{ p.instances }}</span>{% else %}1{% endif %}</td>
+      <td class="mono">{{ p['values'] | join(' | ') }}
+        {% for val in p['values'] %}{% if payload_verdicts.get(val) %}
+          <span class="badge {{ 'l-fp' if payload_verdicts[val].label == 'false-positive' else 'l-tp' if payload_verdicts[val].label == 'true-positive' else 'l-susp' }}"
+                title="payload verdict pattern: {{ payload_verdicts[val].label }}{% if payload_verdicts[val].note %} — {{ payload_verdicts[val].note }}{% endif %}">
+            {{ 'FP payload' if payload_verdicts[val].label == 'false-positive' else 'TP payload' if payload_verdicts[val].label == 'true-positive' else 'suspicious payload' }}</span>
+        {% endif %}{% endfor %}</td>
+      <td>{% for r in p.rules %}<a href="/p/{{ project.id }}/cluster/{{ r }}"><span class="badge pl">{{ r }}</span></a> {% endfor %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% if evidence.params | selectattr('instances', 'gt', 1) | list %}
+  <p class="small">⚠ Parameters with ×N instances were submitted several times in the same
+  request (array syntax or query string + body). If the instances carry <i>different</i>
+  values, this is parameter pollution — see the
+  <a href="/p/{{ project.id }}/hunt?view=duplicates">Duplicates hunt</a>.</p>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if evidence.body %}
+<div class="card">
+  <h2>Request body (urlencoded)</h2>
+  <pre class="config">{{ evidence.body }}</pre>
+</div>
+{% endif %}
+
+{% if siblings %}
+<div class="card">
+  <h2>Same-signature requests <span class="small">(rule {{ sig_rule }}, {{ sig_target }})</span></h2>
+  <table>
+    <tr><th class="num">Score</th><th>Label</th><th>Unique ID</th></tr>
+    {% for s in siblings %}
+    <tr>
+      <td class="num">{{ s.score_in }}</td>
+      <td>{{ s.label or 'unreviewed' }}</td>
+      <td class="mono"><a href="/p/{{ project.id }}/req/{{ s.unique_id }}">{{ s.unique_id }}</a></td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+{% endif %}
+</div>

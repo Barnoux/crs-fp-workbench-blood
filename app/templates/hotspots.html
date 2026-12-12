@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}Hotspots — {{ project.name }}{% endblock %}
+{% block content %}
+<h1>Tuning hotspots <span class="small">(endpoint, target) tuples by CRS alert mass</span></h1>
+
+{% set bad = gaps | selectattr('tp_alerts') | list %}
+{% if bad %}
+<div class="warn">
+  <b>⚠ Your own rule covers what looks like a real attack.</b>
+  {% for g in bad %}
+  On <span class="mono">{{ g.endpoint }}</span>, your custom rule fires on requests
+  carrying <b>{{ g.tp_alerts }} TP/suspicious-labeled CRS alert(s)</b> — if that rule
+  excludes anything, it is a live blind spot. See
+  <a href="/p/{{ project.id }}/custom-rules">Your rules</a>.{{ "<br>" if not loop.last }}
+  {% endfor %}
+</div>
+{% endif %}
+
+<p class="small">The worklist, heaviest first: these tuples generate the most alert
+mass. Work top-down — confirm the tuples that are pure noise, and fix them in your
+WAF tuning conf. <b>Covered</b> means one of your own 900-series rules already fires
+on that endpoint (see <a href="/p/{{ project.id }}/custom-rules">Your rules</a>) —
+if CRS still alerts there, your rule monitors the traffic but silences nothing.</p>
+
+<div class="card">
+  <table>
+    <tr><th>Endpoint</th><th>Target</th><th class="num">Alerts</th>
+        <th class="num">Mass</th><th class="num">FP mass</th><th class="num">Requests</th>
+        <th>Rules</th><th>Labels</th><th>Your coverage</th></tr>
+    {% for r in rows[:40] %}
+    <tr>
+      <td class="mono">{% if r.target %}<a href="/p/{{ project.id }}/cluster/{{ r.rules[0][0] }}/combo?uri={{ r.uri | urlencode }}&amp;target={{ r.target | urlencode }}">{{ r.uri }}</a>{% else %}<a href="/p/{{ project.id }}/cluster/{{ r.rules[0][0] }}/combo?uri={{ r.uri | urlencode }}&amp;target=">{{ r.uri }}</a>{% endif %}</td>
+      <td class="mono">{% if r.target %}{{ r.target }}{% else %}<i>(no variable)</i>{% endif %}</td>
+      <td class="num">{{ r.alerts }}</td>
+      <td class="num">{{ r.mass }}</td>
+      <td class="num">{% if r.mass_fp %}<span class="badge l-fp">{{ r.mass_fp }}</span>{% else %}0{% endif %}</td>
+      <td class="num">{{ r.reqs }}</td>
+      <td class="small">{% for rid, n in r.rules[:6] %}<a href="/p/{{ project.id }}/cluster/{{ rid }}">{{ rid }}</a>{% if n > 1 %} <span class="badge pl">×{{ n }}</span>{% endif %}{{ ", " if not loop.last }}{% endfor %}{% if r.rules | length > 6 %} +{{ r.rules | length - 6 }} more{% endif %}</td>
+      <td>
+        {% if r.labels.false_positive %}<span class="badge l-fp">FP {{ r.labels.false_positive }}</span>{% endif %}
+        {% if r.labels['true-positive'] %}<span class="badge l-tp">TP {{ r.labels['true-positive'] }}</span>{% endif %}
+        {% if r.labels.suspicious %}<span class="badge l-susp">susp {{ r.labels.suspicious }}</span>{% endif %}
+        {% if r.labels.unreviewed %}<span class="badge l-unrev">unrev {{ r.labels.unreviewed }}</span>{% endif %}
+      </td>
+      <td>
+        {% if r.covered_by %}
+        <span class="badge v-green" title="Your rule(s) {{ r.covered_by | join(', ') }} fire on this endpoint">covered: {{ r.covered_by | join(', ') }}</span>
+        {% else %}
+        <span class="badge v-red" title="No custom rule fires on this endpoint — new tuning would start here">not covered</span>
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% if rows | length > 40 %}
+  <p class="small">+ {{ rows | length - 40 }} lighter tuples not shown.</p>
+  {% endif %}
+</div>
+{% endblock %}

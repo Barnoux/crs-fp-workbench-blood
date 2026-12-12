@@ -1,0 +1,186 @@
+<div id="cluster-content">
+<h1>Cluster {{ rid }}: {{ detail.msg }}</h1>
+
+<div class="grid">
+  <div class="card">
+    <h2>Facts</h2>
+    <dl class="kv">
+      <dt>Alerts</dt><dd><b>{{ detail.n }}</b> ({{ detail.severity }}, {{ detail.mass }} score points)
+          {% if detail.n_duplicate_alerts > 0 %}<br><span class="small">{{ detail.n_unique_matches }}
+          unique (request, target) matches — {{ detail.n_duplicate_alerts }} alerts come from
+          parameters submitted several times per request</span>{% endif %}</dd>
+      <dt>Affected requests</dt><dd>{{ detail.reqs }}</dd>
+      <dt>Diagnosed</dt>
+      <dd>{% if detail.n_fp %}
+          <b>{{ detail.n_fp }}</b> of {{ detail.n }} alert(s) labeled false-positive
+          ({{ detail.mass_fp }} of {{ detail.mass }} score points)
+          {% else %}no FP labels yet — the judgment is still owed
+          {% endif %}
+          {% if detail.n_tp or detail.n_susp %}<br>{{ detail.n_tp }} TP,
+          {{ detail.n_susp }} suspicious{% endif %}</dd>
+      <dt>Paranoia level</dt><dd><span class="badge pl">PL{{ detail.pl }}</span></dd>
+      <dt>Attack class</dt><dd class="mono">{{ detail.attack_class }}</dd>
+      <dt>URIs</dt><dd>{{ detail.uris | length }} distinct</dd>
+      <dt>Targets</dt><dd>{{ detail.targets | length }} distinct</dd>
+      {% if group_rules %}
+      <dt>Rule group</dt><dd>same param also hit by rules {{ group_rules | join(', ') }}</dd>
+      {% endif %}
+    </dl>
+  </div>
+
+  <div class="card">
+    <h2>Rule knowledge</h2>
+    <dl class="kv">
+      <dt>Detects</dt><dd>{{ kb.detects }}</dd>
+      <dt>FP class</dt><dd>{{ kb.fp_class }}</dd>
+      <dt>Known FPs</dt><dd>{{ kb.known_fp }}</dd>
+      {% if kb.sibling_note %}<dt>Siblings</dt><dd>{{ kb.sibling_note }}</dd>{% endif %}
+    </dl>
+  </div>
+
+  <div class="card">
+    <h2>Bulk label</h2>
+    <p class="small">Label all {{ detail.reqs }} affected requests at once —
+    the honest fast path when every alert of this cluster is the same noise.
+    Prefer the finer tools above when in doubt.</p>
+    <form method="post" action="/p/{{ project.id }}/cluster/{{ rid }}/bulk-label" hx-post="/p/{{ project.id }}/cluster/{{ rid }}/bulk-label" hx-target="#cluster-content" hx-swap="outerHTML" hx-disabled-elt="find button">
+      <p>
+        <label><input type="radio" name="label" value="false-positive" checked> false positive</label><br>
+        <label><input type="radio" name="label" value="true-positive"> true positive</label><br>
+        <label><input type="radio" name="label" value="suspicious"> suspicious</label>
+      </p>
+      <p><textarea name="note" placeholder="Justification (recorded in the audit trail)"></textarea></p>
+      <button type="submit">Apply to all {{ detail.reqs }} requests</button>
+    </form>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Payload hunt — distinct values</h2>
+  {% if detail.payloads %}
+  <p class="small">Label per value when one payload is a legitimate use and another is a
+  probe — constant values across thousands of alerts ⇒ structural FP;
+  genuine attack strings ⇒ content FP, judgment required.</p>
+  <table>
+    <tr><th>Value</th><th class="num">Alerts</th><th class="num">Requests</th>
+        <th class="num">% of cluster</th><th>Labels</th>
+        <th>Carried by / elsewhere</th><th>Verdict &amp; label</th></tr>
+    {% for p in detail.payloads[:15] %}
+    <tr>
+      <td class="mono">{{ p.value[:160] }}</td>
+      <td class="num">{{ p.count }}</td>
+      <td class="num">{{ p.reqs }}</td>
+      <td class="num">{{ '%.1f'|format(100 * p.count / detail.n) }}%</td>
+      <td>
+        {% if p.labels.get('false-positive') %}<span class="badge l-fp">FP {{ p.labels.get('false-positive') }}</span>{% endif %}
+        {% if p.labels.get('true-positive') %}<span class="badge l-tp">TP {{ p.labels.get('true-positive') }}</span>{% endif %}
+        {% if p.labels.get('suspicious') %}<span class="badge l-susp">susp {{ p.labels.get('suspicious') }}</span>{% endif %}
+        {% if p.labels.get('unreviewed') %}<span class="badge l-unrev">unrev {{ p.labels.get('unreviewed') }}</span>{% endif %}
+      </td>
+      <td class="small">
+        {% if p.is_param %}parameter name — the ARGS_NAMES echo of <span class="mono">{{ p.value }}</span>
+        {% elif p.params %}value of: <span class="mono">{{ p.params | join(', ') }}</span>
+        {% endif %}
+        {% if p.x_rules %}{% if p.is_param or p.params %}<br>{% endif %}also fires on {{ p.x_reqs }} reqs via rules {{ p.x_rules | join(', ') }}
+        {% elif not p.params and not p.is_param %}<i>this rule only</i>{% endif %}
+      </td>
+      <td>
+        {% if p.verdict %}<span class="badge {{ 'l-fp' if p.verdict.label == 'false-positive' else 'l-tp' if p.verdict.label == 'true-positive' else 'l-susp' }}" title="{{ p.verdict.note or '' }}">pattern: {{ p.verdict.label }}</span>
+        {% endif %}
+        {% if p.is_param %}<span class="badge pl" title="This value is a parameter name (ARGS_NAMES echo) — parameter scope covers ARGS:{{ p.value }} and ARGS_NAMES:{{ p.value }} alerts, i.e. the name AND its values">parameter name</span>{% endif %}
+        <form class="inline" method="post" action="/p/{{ project.id }}/cluster/{{ rid }}/label-value" hx-post="/p/{{ project.id }}/cluster/{{ rid }}/label-value" hx-target="#cluster-content" hx-swap="outerHTML" hx-disabled-elt="find button">
+          <input type="hidden" name="value" value="{{ p.value }}">
+          <select name="label">
+            <option value="false-positive">FP</option>
+            <option value="true-positive">TP</option>
+            <option value="suspicious">suspicious</option>
+            <option value="none">clear</option>
+          </select>
+          <input type="text" name="note" placeholder="note" style="width:90px">
+          <label class="small" title="Apply the verdict to every alert this exact payload triggers, under ANY rule"><input type="checkbox" name="apply_matches" value="true" checked> all occurrences</label>
+          {% if p.is_param %}<label class="small" title="Scope the verdict to the whole parameter: ARGS:{{ p.value }} + ARGS_NAMES:{{ p.value }} — the name echo AND the value alerts"><input type="checkbox" name="as_param" value="true" checked> as parameter</label>{% endif %}
+          <button type="submit">apply</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}<p class="small">No values in alert evidence.</p>{% endif %}
+</div>
+
+<div class="card">
+  <h2>Sub-splits — (URI, target) combos</h2>
+  <p class="small">URIs are grouped by endpoint pattern: query strings are stripped and
+  unique id / token path segments collapse to <span class="mono">{id}</span> — so
+  <span class="mono">/api/ciphers/&lt;uuid&gt;</span> is one row, not one per request.
+  A pattern row shows how many literal URIs it covers (hover for examples).
+  Labeling a pattern row fills only <b>unreviewed</b> alerts — a TP/suspicious judgment
+  made on an individual request of the group is never overwritten, so nothing hides
+  in the <span class="mono">{id}</span>. Clearing a pattern row only removes the alerts
+  still carrying its label — individual TP/suspicious judgments survive that too.
+  Click any URI to drill into the row: every alert with its literal URI and payload.</p>
+  <table>
+    <tr><th>URI</th><th>Target</th><th class="num">Alerts</th><th class="num">Requests</th>
+        <th>Label breakdown</th><th>Same combo elsewhere</th><th>Verdict &amp; label</th></tr>
+    {% for c in detail.combos[:20] %}
+    <tr>
+      <td class="mono"><a href="/p/{{ project.id }}/cluster/{{ rid }}/combo?uri={{ c.uri | urlencode }}&amp;target={{ c.target | urlencode }}" title="See every alert and payload behind this row">{{ c.uri }}</a>{% if '{' in c.uri %}
+        <span class="small" title="{{ c.uri_examples | join('&#10;') }}{% if c.n_uris > 3 %}&#10;…{% endif %}"> · {{ c.n_uris }} URI{{ 's' if c.n_uris > 1 }}</span>{% endif %}</td>
+      <td class="mono">{% if c.target %}{{ c.target }}{% else %}<i title="The rule matched without inspecting a specific variable (chain/anomaly rule) — the verdict covers the whole request for this rule">(no variable)</i>{% endif %}</td>
+      <td class="num">{{ c.count }}</td>
+      <td class="num">{{ c.reqs }}</td>
+      <td>
+        {% if c.labels.get('false-positive') %}<span class="badge l-fp">FP {{ c.labels.get('false-positive') }}</span>{% endif %}
+        {% if c.labels.get('true-positive') %}<span class="badge l-tp">TP {{ c.labels.get('true-positive') }}</span>{% endif %}
+        {% if c.labels.get('suspicious') %}<span class="badge l-susp">susp {{ c.labels.get('suspicious') }}</span>{% endif %}
+        {% if c.labels.get('unreviewed') or not c.labels %}<span class="badge l-unrev">unrev {{ c.labels.get('unreviewed', c.count) }}</span>{% endif %}
+      </td>
+      <td class="small">
+        {% if c.x_rules %}also fires on {{ c.x_reqs }} reqs via rules {{ c.x_rules | join(', ') }}
+        {% else %}<i>this rule only</i>{% endif %}
+      </td>
+      <td>
+        {% if c.verdict %}<span class="badge {{ 'l-fp' if c.verdict.label == 'false-positive' else 'l-tp' if c.verdict.label == 'true-positive' else 'l-susp' }}" title="{{ c.verdict.note or '' }}">pattern: {{ c.verdict.label }}</span>
+        {% endif %}
+        <form class="inline" method="post" action="/p/{{ project.id }}/cluster/{{ rid }}/label-combo" hx-post="/p/{{ project.id }}/cluster/{{ rid }}/label-combo" hx-target="#cluster-content" hx-swap="outerHTML" hx-disabled-elt="find button">
+          <input type="hidden" name="uri" value="{{ c.uri }}">
+          <input type="hidden" name="target" value="{{ c.target }}">
+          <select name="label">
+            <option value="false-positive">FP</option>
+            <option value="true-positive">TP</option>
+            <option value="suspicious">suspicious</option>
+            <option value="none">clear</option>
+          </select>
+          <input type="text" name="note" placeholder="note" style="width:90px">
+          <label class="small" title="Apply the verdict to every alert with this (URI, parameter) under ANY rule"><input type="checkbox" name="apply_matches" value="true" checked> all occurrences</label>
+          <button type="submit">apply</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% if detail.combos | length > 20 %}
+  <p class="small">+ {{ detail.combos | length - 20 }} more combos not shown — the pattern
+  grouping above already collapses unique-id URIs; use the pivot explorer to go deeper.</p>
+  {% endif %}
+  {% if detail.outliers %}
+  <h2>Outliers in this cluster <span class="small">(≤5 hits — where the nitty-gritty hides)</span></h2>
+  <table>
+    <tr><th>Target</th><th class="num">Alerts</th></tr>
+    {% for t, c in detail.outliers %}
+    <tr><td class="mono">{{ t }}</td><td class="num">{{ c }}</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+  {% if detail.residual_rules %}
+  <h2>Other rules on the same requests (residual detection evidence)</h2>
+  <table>
+    <tr><th>Rule</th><th class="num">Alerts</th></tr>
+    {% for r, c in detail.residual_rules[:12] %}
+    <tr><td><a href="/p/{{ project.id }}/cluster/{{ r }}">{{ r }}</a></td><td class="num">{{ c }}</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+</div>
+
+</div>

@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}Verdict patterns — {{ project.name }}{% endblock %}
+{% block content %}
+<h1>Verdict patterns <span class="small">generalizable judgments: payload / combo / IP</span></h1>
+
+<p class="small">A verdict on a payload (or sub-split, or IP) is a judgment about the
+<b>pattern</b>, not just the requests you were looking at: "this exact content is benign"
+relates to every alert it triggers, under any rule. Coverage below is live — it shows
+what the pattern currently touches across the whole project.</p>
+
+{% if verdicts %}
+<table>
+  <tr><th>Kind</th><th>Pattern</th><th>Verdict</th><th>Justification</th>
+      <th class="num">Requests</th><th class="num">Alerts</th><th>Rules covered</th><th></th></tr>
+  {% for v in verdicts %}
+  <tr>
+    <td>{{ v.kind }}</td>
+    <td class="mono">{% if v.kind == 'combo' %}{{ v.value.split('\t')[0] }} · {{ v.value.split('\t')[1] }}{% else %}{{ v.value[:80] }}{% endif %}</td>
+    <td>
+      {% if v.label == 'false-positive' %}<span class="badge l-fp">FP</span>
+      {% elif v.label == 'true-positive' %}<span class="badge l-tp">TP</span>
+      {% else %}<span class="badge l-susp">suspicious</span>{% endif %}
+    </td>
+    <td class="small">{{ v.note or '' }}</td>
+    <td class="num">{{ v.coverage.requests }}</td>
+    <td class="num">{{ v.coverage.alerts }}</td>
+    <td class="small">{{ v.coverage.rules | map(attribute='0') | join(', ') }}</td>
+    <td>
+      <form class="inline" method="post" action="/p/{{ project.id }}/verdicts/{{ v.id }}/delete"
+            onsubmit="return confirm('Delete the verdict pattern? Request labels already applied stay.')">
+        <button class="btn-danger" type="submit">delete</button>
+      </form>
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p>No verdict patterns recorded yet — label by payload value, sub-split or IP
+from a <a href="/p/{{ project.id }}/clusters">cluster page</a> or the
+<a href="/p/{{ project.id }}/hunt?view=ips">Source IPs hunt</a>.</p>
+{% endif %}
+{% endblock %}

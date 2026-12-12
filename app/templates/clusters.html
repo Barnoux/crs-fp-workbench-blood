@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}Clusters — {{ project.name }}{% endblock %}
+{% block content %}
+<h1>False-positive clusters <span class="small">one per rule, ranked by score mass</span></h1>
+
+{% if next_up %}
+<div class="warn">
+  <b>Next up — confirmed FP clusters ({{ next_up | length }}):</b>
+  rules with FP-labeled alert mass, the tuning worklist, FP score mass first:
+  {% for c in next_up %}
+  <a href="/p/{{ project.id }}/cluster/{{ c.rule_id }}"><b>{{ c.rule_id }}</b></a>
+  <span class="small">({{ c.n_fp }} FP-labeled alerts, {{ c.mass_fp }} pts){{ "," if not loop.last }}</span>
+  {% endfor %}
+</div>
+{% endif %}
+
+<table>
+  <tr>
+    <th>Rule</th><th>Message</th><th class="num">PL</th><th>Class</th>
+    <th class="num">Alerts</th><th class="num">Mass</th><th class="num">Mass %</th>
+    <th class="num">Requests</th><th class="num">URIs</th><th class="num">Targets</th>
+    <th>Labels (FP / TP+susp / unrev)</th>
+  </tr>
+  {% set total_mass = clusters | map(attribute='mass') | sum %}
+  {% for c in clusters %}
+  <tr>
+    <td><a href="/p/{{ project.id }}/cluster/{{ c.rule_id }}"><b>{{ c.rule_id }}</b></a></td>
+    <td><a href="/p/{{ project.id }}/cluster/{{ c.rule_id }}">{{ c.msg[:70] }}</a></td>
+    <td class="num">{% if c.pl %}<span class="badge pl">PL{{ c.pl }}</span>{% endif %}</td>
+    <td class="mono">{{ c.attack_class }}</td>
+    <td class="num">{{ c.n }}</td>
+    <td class="num">{{ c.mass }}</td>
+    <td class="num">{{ '%.1f'|format(100 * c.mass / total_mass) }}%</td>
+    <td class="num">{{ c.reqs }}</td>
+    <td class="num">{{ c.n_uris }}</td>
+    <td class="num">{{ c.n_targets }}</td>
+    <td>
+      <span class="badge l-fp">{{ c.n_fp }}</span>
+      {% if c.n_tp or c.n_susp %}<span class="badge l-tp">{{ c.n_tp + c.n_susp }}</span>{% endif %}
+      <span class="badge l-unrev">{{ c.n_unreviewed }}</span>
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% endblock %}

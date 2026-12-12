@@ -1,0 +1,8 @@
+Wrote /home/barnoux/01_Projets/test-false-positive-crs/crs-fp-workbench/.metrics/dry.edn
+DUPLICATE score=0.94
+  app/db.py:186-191
+  app/db.py:205-210
+
+DUPLICATE score=0.88
+  app/db.py:232-242
+  app/db.py:245-257

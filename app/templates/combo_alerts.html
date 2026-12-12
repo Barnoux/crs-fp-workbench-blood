@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}Combo {{ uri }} — cluster {{ rid }} — {{ project.name }}{% endblock %}
+{% block content %}
+<h1>Cluster {{ rid }} — combo drill-down</h1>
+<p class="small">
+  <a href="/p/{{ project.id }}/cluster/{{ rid }}">&larr; back to cluster {{ rid }}</a>
+</p>
+<div class="card">
+  <h2 class="mono">{{ uri }} × {{ target }}</h2>
+  <p class="small">{{ alerts | length }} alert(s) on {{ n_requests }} request(s)
+    {% if is_pattern %}— pattern row: the literal URIs below are what the
+    <span class="mono">{id}</span> collapse grouped together. Inspect any payload
+    before judging the whole group.{% endif %}</p>
+  <table>
+    <tr><th>Request</th><th>URI (literal)</th><th>Match in context</th>
+        <th>Label</th></tr>
+    {% for a in alerts %}
+    <tr>
+      <td class="mono"><a href="/p/{{ project.id }}/req/{{ a.unique_id }}">{{ a.unique_id }}</a></td>
+      <td class="mono">{{ a.uri }}</td>
+      <td class="mono">
+        {% if a.full_value and a.matched_value and a.matched_value|length > 0 and a.matched_value in a.full_value %}
+          {{ a.full_value | replace(a.matched_value, '<mark>' ~ a.matched_value ~ '</mark>') | safe }}
+        {% elif a.full_value %}{{ a.full_value }}
+        {% elif a.matched_value %}matched: <mark>{{ a.matched_value }}</mark>
+        {% else %}<i>no payload captured</i>{% endif %}
+      </td>
+      <td>
+        {% if a.label %}<span class="badge {{ 'l-fp' if a.label == 'false-positive' else 'l-tp' if a.label == 'true-positive' else 'l-susp' }}">{{ a.label }}</span>
+        {% else %}<span class="badge l-unrev">unreviewed</span>{% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+{% endblock %}

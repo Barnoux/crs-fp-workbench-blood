@@ -1,0 +1,14 @@
+{:candidates [
+ {:score 0.936507936508
+  :language "python"
+  :left {:file "app/db.py", :start-line 186, :end-line 191}
+  :right {:file "app/db.py", :start-line 205, :end-line 210}
+  :left-nodes 95
+  :right-nodes 101}
+ {:score 0.884615384615
+  :language "python"
+  :left {:file "app/db.py", :start-line 232, :end-line 242}
+  :right {:file "app/db.py", :start-line 245, :end-line 257}
+  :left-nodes 173
+  :right-nodes 181}
+]}

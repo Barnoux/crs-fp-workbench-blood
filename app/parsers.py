@@ -1,0 +1,731 @@
+"""Log parsers for the CRS False-Positive Workbench.
+
+Parses the netnea extended Apache access log (with ModSecurity anomaly scores)
+and the Apache error log with ModSecurity alert lines.
+
+Also parses Caddy JSON logs produced by a Coraza WAF (CRS 4.x): access
+entries (logger "http.log.access") and alert entries (logger
+"http.handlers.waf"). Coraza deduplicates multiple matches of one rule into
+a single log line with [data_match_N] pairs — these are expanded back into
+one alert per match (every match contributes to the anomaly score), and the
+per-request 980170 correlation entries provide the independent score used
+for verification, since the Caddy access log has no score column.
+
+All extraction logic was validated byte-for-byte against the tutorial-8
+example logs (10,000 requests / 28,313 alerts, CRS 3.3.0 at PL 4) and against
+real Coraza/Caddy logs (CRS 4.18.0: every correlation-verified request
+reconstructs exactly).
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Optional
+
+# ---------------------------------------------------------------- constants
+
+# CRS anomaly scoring defaults (tx.critical_anomaly_score etc.). Uppercase =
+# ModSecurity 2.9 (CRS 3.x); lowercase = Coraza severity names (CRS 4.x).
+# Coraza 'emergency' (custom monitor rules, blocking/correlation evaluation)
+# contributes 0 to the anomaly score — verified against the 980170 entries.
+SEVERITY_POINTS = {"CRITICAL": 5, "ERROR": 4, "WARNING": 3, "NOTICE": 2,
+                   "critical": 5, "error": 4, "warning": 3, "notice": 2}
+
+# Coraza meta rules: evaluation artefacts, not attack rules — never stored
+CORRELATION_RULE = 980170     # per-request anomaly score report
+BLOCKING_RULE = 949110         # blocking evaluation event
+# Custom/local rules live below the CRS id range (CRS: 900000-999999) — e.g.
+# the analyst's own 900-series tuning conf ("User is modifying a element in
+# the vault"). They are KEPT at ingest and flagged by is_custom_rule(): the
+# workbench never mixes them into CRS clusters, but the coverage views show
+# what the analyst's own rules already handle. 'emergency' severity
+# contributes 0 score points, so they never affect blocking.
+CUSTOM_RULE_MAX = 900000
+
+
+def is_custom_rule(rule_id: int) -> bool:
+    return rule_id < CUSTOM_RULE_MAX
+
+MISSING = object()  # sentinel for "-" values
+
+# ------------------------------------------------------------- access log
+
+# netnea extended format; unique_id is the 11th "-delimited piece,
+# incoming/outgoing scores are the last two whitespace tokens.
+_ACCESS_TS = re.compile(r"\[([^\]]+)\]")
+
+
+@dataclass
+class AccessRecord:
+    unique_id: str
+    client_ip: Optional[str] = None
+    ts: Optional[str] = None
+    method: Optional[str] = None
+    uri: Optional[str] = None          # path + query as logged
+    protocol: Optional[str] = None
+    status: Optional[int] = None
+    referer: Optional[str] = None
+    user_agent: Optional[str] = None
+    content_type: Optional[str] = None
+    score_in: Optional[int] = None    # None if "-" (missing)
+    score_out: Optional[int] = None
+
+    @property
+    def path(self) -> str:
+        return (self.uri or "").split("?", 1)[0]
+
+    @property
+    def raw(self) -> str:
+        return f"{self.method} {self.uri} {self.protocol}"
+
+
+def _int_or_none(tok: str) -> Optional[int]:
+    if tok == "-" or tok == "":
+        return None
+    try:
+        return int(tok)
+    except ValueError:
+        return None
+
+
+def parse_access_line(line: str) -> Optional[AccessRecord]:
+    """Parse one access log line in netnea extended format.
+
+    Returns None for lines that do not match the expected structure.
+    """
+    line = line.rstrip("\n")
+    if not line.strip():
+        return None
+    pieces = line.split('"')
+    if len(pieces) < 11:
+        return None
+    reqline = pieces[1]
+    rp = reqline.split()
+    if len(rp) < 3:
+        return None
+    method, uri, protocol = rp[0], rp[1], rp[-1]
+
+    status_tail = pieces[2].split()
+    status = _int_or_none(status_tail[0]) if status_tail else None
+
+    # quote-piece layout (5 quoted pairs = 10 quotes = 11 pieces):
+    # [1]=request [3]=referer [5]=user-agent [7]=content-type [9]=cookie [10]=uid+tail
+    referer = pieces[3] if len(pieces) > 3 else None
+    user_agent = pieces[5] if len(pieces) > 5 else None
+    content_type = pieces[7] if len(pieces) > 7 else None
+
+    tail = pieces[10].split()
+    if not tail:
+        return None
+    unique_id = tail[0]
+
+    head = pieces[0]
+    client_ip = head.split()[0] if head.split() else None
+    ts_m = _ACCESS_TS.search(head)
+    ts = ts_m.group(1) if ts_m else None
+
+    scores = line.rsplit(None, 2)
+    if len(scores) < 3:
+        return None
+    score_in = _int_or_none(scores[-2])
+    score_out = _int_or_none(scores[-1])
+
+    return AccessRecord(
+        unique_id=unique_id, client_ip=client_ip, ts=ts,
+        method=method, uri=uri, protocol=protocol, status=status,
+        referer=referer, user_agent=user_agent, content_type=content_type,
+        score_in=score_in, score_out=score_out,
+    )
+
+
+# -------------------------------------------------------------- error log
+
+# Alert line structure (ModSecurity 2.9 / CRS 3.x):
+# ... ModSecurity: Warning. <message>. [file ".."] [line ".."] [id ".."]
+#   [msg ".."] [data ".."] [severity ".."] [ver ".."] [tag ".."]... [hostname ".."]
+#   [uri ".."] [unique_id ".."]
+
+_ALERT_RE = re.compile(
+    r'ModSecurity: Warning\. (.*) '
+    r'\[file "[^"]*"\] \[line "[0-9]+"\] \[id "(\d+)"\] \[msg "((?:[^"\\]|\\.)*)"\]'
+    r'(?: \[data "((?:[^"\\]|\\.)*)"\])? '
+    r'\[severity "([A-Z]+)"\].*?'
+    r'\[uri "([^"]*)"\] \[unique_id "([^"]*)"\]'
+)
+_TAG_RE = re.compile(r'\[tag "([^"]+)"\]')
+
+# target extraction, in order of preference (all three formats verified
+# against the tutorial logs):
+_TARGET_AT_RE = re.compile(r' at ([A-Z_]+(?::[^.\s]+)?)\.(?: \[|$)')      # Pattern match ".." at ARGS:x.
+_TARGET_IN_RE = re.compile(r' in ([A-Z_]+(?::[^.\s]+)?) outside range')   # Found N byte(s) in ARGS:x outside range
+_TARGET_DATA_RE = re.compile(r'found within (.+?): ')                      # Matched Data: .. found within ARGS:keys: ..
+# [data] payload formats:
+_DATA_MATCHED_RE = re.compile(r'^(.*?) found within (.+?): (.*)$', re.S)   # "Matched Data: <m> found within <t>: <full>"
+_DATA_KV_RE = re.compile(r'^([A-Z_]+(?::[^\s=]+)?)=(.*)$', re.S)            # "ARGS:op=Save and continue"
+
+
+def _locate_in_query(frag: str, uri: str):
+    """Find the parameter whose raw query value contains `frag`.
+
+    Used when Coraza logs "Matched Data: <frag>" without the
+    "found within <var>: <value>" clause: if the fragment is literally inside
+    a query param's value, the match was on that param — recover
+    ("ARGS:<name>", raw value). Returns None when it cannot be located."""
+    if not frag or not uri or "?" not in uri:
+        return None
+    for pair in uri.split("?", 1)[1].split("&"):
+        if "=" in pair:
+            k, v = pair.split("=", 1)
+            if frag in v:
+                return f"ARGS:{k}", v
+    return None
+
+
+_VERBOSE_CLAUSE = " found within "
+
+
+def _strip_truncated_clause(mv: str) -> str:
+    """Coraza truncates [data] at a fixed byte limit (280 here), cutting the
+    verbose "found within <var>: <value>" clause mid-sentence — observed
+    tails: "... found withi", "... found wi", "... found ", even
+    "... found within ARGS:acces". Detect such a partial clause at the tail
+    and return the true matched fragment. A tail that doesn't look like a
+    prefix of the clause (e.g. a payload that genuinely contains " found y")
+    is left untouched."""
+    cut = mv.find(" found")
+    if cut <= 0:
+        return mv
+    tail = mv[cut:]
+    if (len(tail) <= len(_VERBOSE_CLAUSE) and
+            _VERBOSE_CLAUSE[:len(tail)] == tail) or tail.startswith(_VERBOSE_CLAUSE):
+        return mv[:cut]
+    return mv
+
+
+@dataclass
+class AlertRecord:
+    unique_id: str
+    rule_id: int
+    msg: str
+    severity: str
+    uri: str
+    target: str                    # e.g. "ARGS:keys", "REQUEST_COOKIES:SESS..", "ARGS:ids[]"
+    matched_value: Optional[str]   # what the rule matched
+    full_value: Optional[str]      # the full value of target
+    data: str                      # raw [data] field
+    tags: list[str] = field(default_factory=list)
+    pl: Optional[int] = None       # paranoia level
+    attack_class: Optional[str] = None  # e.g. attack-sqli
+
+    @property
+    def points(self) -> int:
+        return SEVERITY_POINTS.get(self.severity, 0)
+
+    @property
+    def collection(self) -> str:
+        """ARGS:keys -> ARGS ; ARGS_NAMES:x -> ARGS_NAMES"""
+        return self.target.split(":", 1)[0] if self.target else ""
+
+    @property
+    def param_name(self) -> str:
+        """ARGS:keys -> keys ; ARGS:account[pass][pass1] -> account[pass][pass1]"""
+        if ":" in self.target:
+            return self.target.split(":", 1)[1]
+        return self.target
+
+
+def parse_error_line(line: str) -> Optional[AlertRecord]:
+    line = line.rstrip("\n")
+    if "ModSecurity: Warning" not in line:
+        return None
+    m = _ALERT_RE.search(line)
+    if not m:
+        return None
+    msgtext, rid, msg, data, sev, uri, uid = m.groups()
+    data = data or ""
+
+    tm = (_TARGET_AT_RE.search(msgtext) or _TARGET_IN_RE.search(msgtext)
+          or _TARGET_DATA_RE.search(data))
+    target = tm.group(1) if tm else ""
+
+    matched_value = full_value = None
+    if data.startswith("Matched Data: "):
+        dm = _DATA_MATCHED_RE.match(data[len("Matched Data: "):])
+        if dm:
+            matched_value, dtgt, full_value = dm.groups()
+            if not target:
+                target = dtgt
+        else:
+            # Coraza sometimes logs a bare "Matched Data: <frag>" without the
+            # "found within <var>: <value>" clause. If the fragment sits inside
+            # a query parameter's value we can recover the target — the same
+            # join the engine itself makes in the verbose format. Provenance
+            # stays in `data`: the raw field keeps the truncated original.
+            matched_value = data[len("Matched Data: "):]
+            if not target:
+                loc = _locate_in_query(matched_value, uri)
+                if not loc:
+                    # [data] may be truncated mid-clause — the fragment
+                    # itself then carries a partial "found within" tail
+                    stripped = _strip_truncated_clause(matched_value)
+                    if stripped != matched_value:
+                        loc = _locate_in_query(stripped, uri)
+                        if loc:
+                            matched_value = stripped
+                if loc:
+                    target, full_value = loc
+    else:
+        km = _DATA_KV_RE.match(data)
+        if km:
+            target = km.group(1)
+            full_value = km.group(2)
+        elif data:
+            # raw logdata (rule's %{MATCHED_VAR}) in no recognized format —
+            # keep it as the match evidence; the raw field is in `data`.
+            matched_value = data
+
+    tags = _TAG_RE.findall(line)
+    pl = None
+    attack_class = None
+    for t in tags:
+        if t.startswith("paranoia-level/"):
+            try:
+                pl = int(t.split("/", 1)[1])
+            except ValueError:
+                pass
+        elif t.startswith("attack-"):
+            attack_class = t
+
+    return AlertRecord(
+        unique_id=uid, rule_id=int(rid), msg=msg, severity=sev, uri=uri,
+        target=target, matched_value=matched_value, full_value=full_value,
+        data=data, tags=tags, pl=pl, attack_class=attack_class,
+    )
+
+
+# ------------------------------------------------------- param reconstruction
+
+def parse_urlencoded(body: str) -> list[tuple[str, str]]:
+    """Parse an application/x-www-form-urlencoded body into (name, value) pairs.
+
+    Uses urllib.parse but preserves order and repeated names.
+    """
+    from urllib.parse import parse_qsl
+    try:
+        return parse_qsl(body, keep_blank_values=True, errors="replace")
+    except Exception:
+        return []
+
+
+def body_from_data(data: str) -> Optional[str]:
+    """Extract the raw urlencoded body from a 920273 REQUEST_BODY data field."""
+    if data.startswith("REQUEST_BODY="):
+        return data[len("REQUEST_BODY="):]
+    return None
+
+
+# ------------------------------------------------------------ caddy / coraza
+
+# Caddy JSON logs: one JSON object per line. Relevant loggers:
+#   http.log.access   -> "handled request" entries (the access log)
+#   http.handlers.waf -> Coraza alerts: '[client ".."] Coraza: Warning. .. [id "..]'
+_CORAZA_PAIR_RE = re.compile(r'\[(\w+) "((?:[^"\\]|\\.)*)"\]')
+_CORAZA_CLIENT_RE = re.compile(r'^\[client "([^"]*)"\] Coraza: ([A-Za-z ]+?)\. ')
+_SCORES_RE = re.compile(
+    r'Inbound Scores: blocking=(\d+), detection=(\d+).*?'
+    r'Outbound Scores: blocking=(\d+), detection=(\d+)')
+
+
+@dataclass
+class _CaddyAccess:
+    ts: float                # completion time (caddy logs at the end)
+    duration: float
+    rec: AccessRecord        # unique_id empty until the join assigns it
+
+
+@dataclass
+class _CaddyAlert:
+    ts: float
+    client: str
+    fields: dict             # [key "value"] pairs; repeated keys keep the last
+    tags: list[str]          # all [tag "x"] values (keys repeat, keep them all)
+    level: str               # "Warning" / "Access denied"
+
+
+def _hdr(hdrs: dict, name: str) -> Optional[str]:
+    v = hdrs.get(name) or hdrs.get(name.lower())
+    if isinstance(v, list) and v:
+        return v[0]
+    return v if isinstance(v, str) else None
+
+
+def _caddy_ts(epoch) -> Optional[str]:
+    if not epoch:
+        return None
+    import datetime
+    return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc) \
+        .strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _parse_caddy_line(line: str):
+    """One Caddy JSON log line -> _CaddyAccess | _CaddyAlert | None."""
+    if not line.startswith("{"):
+        return None
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return None
+    lg = d.get("logger")
+    if lg == "http.log.access":
+        # "handled request" normally; "NOP" for health-check style entries —
+        # both carry the same request structure
+        req = d.get("request") or {}
+        hdrs = req.get("headers") or {}
+        return _CaddyAccess(
+            ts=float(d.get("ts") or 0.0), duration=float(d.get("duration") or 0.0),
+            rec=AccessRecord(
+                unique_id="", client_ip=req.get("client_ip"),
+                ts=_caddy_ts(d.get("ts")),
+                method=req.get("method"), uri=req.get("uri"),
+                protocol=req.get("proto"), status=d.get("status"),
+                referer=_hdr(hdrs, "Referer"), user_agent=_hdr(hdrs, "User-Agent"),
+                content_type=_hdr(hdrs, "Content-Type"),
+            ))
+    if lg == "http.handlers.waf":
+        text = d.get("msg") or ""
+        cm = _CORAZA_CLIENT_RE.match(text)
+        fields: dict = {}
+        tags: list[str] = []
+        for k, v in _CORAZA_PAIR_RE.findall(text):
+            if k == "tag":
+                tags.append(v)
+            else:
+                fields[k] = v
+        if not fields.get("unique_id") or not fields.get("id"):
+            return None
+        return _CaddyAlert(ts=float(d.get("ts") or 0.0),
+                           client=cm.group(1) if cm else "",
+                           fields=fields, tags=tags,
+                           level=cm.group(2) if cm else "")
+    return None
+
+
+def _expand_coraza_alert(ca: _CaddyAlert) -> list[AlertRecord]:
+    """One Coraza log line -> one AlertRecord per match.
+
+    Coraza deduplicates multiple matches of a rule into a single line with
+    [data_match_N] pairs, and every match contributes to the anomaly score
+    (verified: 932236 with 3 matches scores 3x5=15 per its 980170 report).
+    Expanding keeps the reconstruction and the duplicates model honest."""
+    f = ca.fields
+    rid = int(f["id"])
+    if rid in (CORRELATION_RULE, BLOCKING_RULE):
+        return []                          # evaluation artefacts, not alerts
+    datas = [f.get("data") or ""]
+    i = 1
+    while f"data_match_{i}" in f:
+        datas.append(f[f"data_match_{i}"])
+        i += 1
+
+    pl = attack_class = None
+    for t in ca.tags:
+        if t.startswith("paranoia-level/"):
+            try:
+                pl = int(t.split("/", 1)[1])
+            except ValueError:
+                pass
+        elif t.startswith("attack-"):
+            attack_class = t
+
+    out = []
+    for data in datas:
+        target, matched_value, full_value = "", None, None
+        if data.startswith("Matched Data: "):
+            dm = _DATA_MATCHED_RE.match(data[len("Matched Data: "):])
+            if dm:
+                matched_value, target, full_value = dm.groups()
+            else:
+                # bare "Matched Data: <frag>" without the "found within"
+                # clause (seen on 942430/942431, CRS 4.x). If the fragment
+                # sits inside a query param's value, recover the target —
+                # the same join the engine makes in the verbose format.
+                # The raw truncated field stays in `data` for provenance.
+                matched_value = data[len("Matched Data: "):]
+                loc = _locate_in_query(matched_value, f.get("uri") or "")
+                if not loc:
+                    # [data] may be truncated mid-clause — the fragment
+                    # itself then carries a partial "found within" tail
+                    stripped = _strip_truncated_clause(matched_value)
+                    if stripped != matched_value:
+                        loc = _locate_in_query(stripped, f.get("uri") or "")
+                        if loc:
+                            matched_value = stripped
+                if loc:
+                    target, full_value = loc
+        else:
+            km = _DATA_KV_RE.match(data)
+            if km:
+                target, full_value = km.groups()
+            elif data:
+                # raw logdata (rule's %{MATCHED_VAR} etc.) in no recognized
+                # format — e.g. 920230 logs the decoded value directly:
+                # [data "%Y-%m-%d %H:%M:%S.%3f"]. Keep it as the match
+                # evidence; the raw field is already in `data`.
+                matched_value = data
+        out.append(AlertRecord(
+            unique_id=f["unique_id"], rule_id=rid,
+            msg=f.get("msg") or "", severity=f.get("severity") or "",
+            uri=f.get("uri") or "", target=target,
+            matched_value=matched_value, full_value=full_value, data=data,
+            tags=ca.tags, pl=pl, attack_class=attack_class,
+        ))
+    return out
+
+
+def is_caddy_log(text: str) -> bool:
+    """True when the text looks like a Caddy JSON log.
+
+    Every Caddy log line (any logger: http, tls, layer4, ...) is JSON with a
+    "logger" field — netnea Apache logs and ModSecurity error logs are never
+    JSON. Rotated files can start with long tls/system stretches, so the
+    check keys on any logger, not just the access/WAF ones.
+    """
+    seen = 0
+    for line in text.splitlines():
+        if not line.startswith("{"):
+            continue
+        seen += 1
+        if seen > 50:
+            return False
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        return "logger" in d
+    return False
+
+
+def ingest_caddy(texts: list[str]) -> "IngestResult":
+    """Ingest one or more Caddy JSON logs (access + WAF entries interleaved).
+
+    Caddy access entries carry no request id, so each WAF transaction
+    (unique_id) is joined to its request by time window + client IP: the WAF
+    entry timestamp must fall inside the request's [start, end] window
+    (end = access ts, start = end - duration). The 980170 correlation
+    entries provide the per-request anomaly score used for verification;
+    requests without one get the score reconstructed from their alerts.
+    """
+    import bisect
+
+    accesses: list[_CaddyAccess] = []
+    waf: list[_CaddyAlert] = []
+    skipped = 0
+    for text in texts:
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            rec = _parse_caddy_line(line)
+            if rec is None:
+                if line.strip().startswith("{"):
+                    skipped += 1      # other caddy loggers (tls, layer4, ...)
+                continue
+            (accesses if isinstance(rec, _CaddyAccess) else waf).append(rec)
+
+    windows = sorted((a.ts - a.duration, a.ts, a.rec.client_ip or "", i)
+                     for i, a in enumerate(accesses))
+    ends = [w[1] for w in windows]
+
+    by_uid: dict[str, list[_CaddyAlert]] = {}
+    for ca in waf:
+        by_uid.setdefault(ca.fields["unique_id"], []).append(ca)
+    # custom-rule-only transactions are real activity too: they join (or
+    # synthesize) like any other, so the coverage views can see what the
+    # analyst's own rules catch
+
+    # join transactions to requests. HTTP/2 concurrent requests overlap, so
+    # several windows can contain one alert timestamp: claim each window at
+    # most once (greedy, transactions in time order) and prefer the request
+    # that completed soonest after the alert — the tightest fit.
+    claimed: set[int] = set()
+    uid_to_idx: dict[str, int] = {}
+    for uid, cas in sorted(by_uid.items(),
+                           key=lambda kv: min(c.ts for c in kv[1])):
+        t = min(ca.ts for ca in cas)
+        client = cas[0].client
+        i = bisect.bisect_left(ends, t)
+        best = None
+        for j in range(max(0, i - 4), min(len(windows), i + 5)):
+            s0, s1, c, k = windows[j]
+            if c == client and s0 <= t <= s1 and k not in claimed:
+                if best is None or s1 < windows[best][1]:
+                    best = j
+        if best is not None:
+            uid_to_idx[uid] = windows[best][3]
+            claimed.add(windows[best][3])
+        # no fallback: a mis-joined alert corrupts the score verification.
+        # Unjoined transactions (their access entry is missing from the log,
+        # e.g. a rotation gap) become synthesized requests below.
+
+    alerts: list[AlertRecord] = []
+    corr_by_uid: dict[str, tuple[int, int]] = {}   # uid -> (inbound, outbound)
+    for uid, cas in by_uid.items():
+        for ca in cas:
+            if int(ca.fields["id"]) == CORRELATION_RULE:
+                m = _SCORES_RE.search(ca.fields.get("msg") or "")
+                if m:
+                    corr_by_uid[uid] = (int(m.group(2)), int(m.group(4)))
+                continue
+            alerts.extend(_expand_coraza_alert(ca))
+
+    # group the transactions that joined the same request (a Coraza
+    # transaction per handling attempt): all their alerts belong to that
+    # one request, under one id
+    idx_to_uids: dict[int, list[str]] = {}
+    for uid, idx in uid_to_idx.items():
+        idx_to_uids.setdefault(idx, []).append(uid)
+    for idx in idx_to_uids:
+        idx_to_uids[idx].sort()
+    group_uid_of: dict[str, str] = {}      # alert uid -> request uid
+    for idx, uids in idx_to_uids.items():
+        head = uids[0]
+        for u in uids:
+            group_uid_of[u] = head
+    for a in alerts:
+        if a.unique_id in group_uid_of:
+            a.unique_id = group_uid_of[a.unique_id]
+    # a transaction may carry its own correlation entry; the request keeps
+    # the first reported score of its group
+    corr_of_request: dict[str, tuple[int, int]] = {}
+    for u, group_uid in group_uid_of.items():
+        if u in corr_by_uid and group_uid not in corr_of_request:
+            corr_of_request[group_uid] = corr_by_uid[u]
+    for u, sc in corr_by_uid.items():
+        corr_of_request.setdefault(u, sc)   # synthesized requests keep theirs
+
+    points_by_uid: dict[str, int] = {}
+    for a in alerts:
+        points_by_uid[a.unique_id] = points_by_uid.get(a.unique_id, 0) + a.points
+
+    requests: list[AccessRecord] = []
+    mismatch_uids: list[str] = []
+    verified = 0
+    seen_uids: set[str] = set()
+    for i, a in enumerate(accesses):
+        uids = idx_to_uids.get(i, [])
+        uid = uids[0] if uids else f"cdy-{i:06d}"
+        rec = a.rec
+        rec.unique_id = uid
+        reconstructed = points_by_uid.get(uid, 0)
+        if uid in corr_of_request:
+            rec.score_in, rec.score_out = corr_of_request[uid]
+            verified += 1
+            if reconstructed != rec.score_in:
+                mismatch_uids.append(uid)
+        else:
+            rec.score_in, rec.score_out = reconstructed, 0
+        requests.append(rec)
+        seen_uids.update(uids)     # every transaction of the group is covered
+
+    # transactions whose WAF entry fell outside every request window: keep
+    # them as synthesized requests so no alert is silently dropped
+    import datetime as _dt
+    for uid, cas in sorted(by_uid.items()):
+        if uid in seen_uids:
+            continue
+        ca = cas[0]
+        reconstructed = points_by_uid.get(uid, 0)
+        rec = AccessRecord(
+            unique_id=uid, client_ip=ca.client,
+            ts=_caddy_ts(ca.ts),
+            method=None, uri=ca.fields.get("uri"), protocol=None,
+            status=None,
+        )
+        if uid in corr_by_uid:
+            rec.score_in, rec.score_out = corr_by_uid[uid]
+            verified += 1
+            if reconstructed != rec.score_in:
+                mismatch_uids.append(uid)
+        else:
+            rec.score_in, rec.score_out = reconstructed, 0
+        requests.append(rec)
+
+    res = IngestResult(requests=requests, alerts=alerts,
+                       skipped_access=skipped, skipped_error=0,
+                       mismatch_uids=mismatch_uids)
+    res.verified_requests = verified
+    return res
+
+
+# ------------------------------------------------------------------ ingest
+
+@dataclass
+class IngestResult:
+    requests: list[AccessRecord]
+    alerts: list[AlertRecord]
+    skipped_access: int = 0
+    skipped_error: int = 0
+    mismatch_uids: list[str] = field(default_factory=list)  # score != sum(alerts)
+    verified_requests: int = 0   # caddy: requests with an independent 980170 score
+
+    @property
+    def verification_summary(self) -> dict:
+        alerts_by_uid: dict[str, int] = {}
+        for a in self.alerts:
+            alerts_by_uid[a.unique_id] = alerts_by_uid.get(a.unique_id, 0) + a.points
+        checked = mismatches = 0
+        for r in self.requests:
+            if r.score_in is None:
+                continue
+            checked += 1
+            if alerts_by_uid.get(r.unique_id, 0) != r.score_in:
+                mismatches += 1
+        mass_req = sum(r.score_in for r in self.requests if r.score_in is not None)
+        mass_alert = sum(a.points for a in self.alerts)
+        return {
+            "requests": len(self.requests), "alerts": len(self.alerts),
+            "checked": checked, "mismatches": mismatches,
+            "mass_requests": mass_req, "mass_alerts": mass_alert,
+            "independent_checked": self.verified_requests,
+        }
+
+
+def ingest(access_text: str, error_text: str) -> IngestResult:
+    """Ingest a log pair. Dispatches on format:
+
+    - netnea extended Apache access log + ModSecurity error log (tutorial-8)
+    - Caddy JSON logs (Coraza WAF): one or both arguments may be Caddy logs
+      (access + WAF entries are interleaved in the same file); they are merged.
+    """
+    texts = [t for t in (access_text, error_text) if t and t.strip()]
+    if any(is_caddy_log(t) for t in texts):
+        return ingest_caddy(texts)
+
+    requests, alerts = [], []
+    skipped_a = skipped_e = 0
+    for line in access_text.splitlines():
+        rec = parse_access_line(line)
+        if rec is None:
+            if line.strip():
+                skipped_a += 1
+            continue
+        requests.append(rec)
+    for line in error_text.splitlines():
+        rec = parse_error_line(line)
+        if rec is None:
+            if "ModSecurity: Warning" in line:
+                skipped_e += 1
+            continue
+        alerts.append(rec)
+
+    res = IngestResult(requests=requests, alerts=alerts,
+                       skipped_access=skipped_a, skipped_error=skipped_e)
+
+    # verify reconstruction: per-request score == sum of alert points
+    by_uid: dict[str, int] = {}
+    for a in alerts:
+        by_uid[a.unique_id] = by_uid.get(a.unique_id, 0) + a.points
+    for r in requests:
+        if r.score_in is not None and by_uid.get(r.unique_id, 0) != r.score_in:
+            res.mismatch_uids.append(r.unique_id)
+    return res

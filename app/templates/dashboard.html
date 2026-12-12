@@ -1,0 +1,120 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — {{ project.name }}{% endblock %}
+{% block content %}
+<h1>Dashboard</h1>
+
+{% if verify.mismatches == 0 %}
+<div class="ok"><b>Data quality:</b> score reconstruction verified — every request's anomaly
+score equals the sum of its alert points ({{ verify.checked }} requests, mass
+{{ verify.mass_requests }} = {{ verify.mass_alerts }}).</div>
+{% else %}
+<div class="warn"><b>Warning:</b> {{ verify.mismatches }} of {{ verify.checked }} requests do
+not reconstruct from their alerts. Analysis may be unreliable — check the log format.</div>
+{% endif %}
+
+<div class="filterbar card">
+  <form method="get" action="/p/{{ project.id }}">
+    <label>Blocking threshold
+      <input type="number" name="threshold" value="{{ threshold }}" min="1" style="width:80px">
+    </label>
+    <label>Verdict filter
+      <select name="label" id="label-filter">
+        <option value="all" {% if label == 'all' %}selected{% endif %}>all requests</option>
+        <option value="label:false-positive" {% if label == 'label:false-positive' %}selected{% endif %}>confirmed clean (all alerts FP)</option>
+        <option value="label:partial" {% if label == 'label:partial' %}selected{% endif %}>partial (some alerts confirmed)</option>
+        <option value="label:true-positive" {% if label == 'label:true-positive' %}selected{% endif %}>true positives</option>
+        <option value="label:suspicious" {% if label == 'label:suspicious' %}selected{% endif %}>suspicious</option>
+        <option value="label:unreviewed" {% if label == 'label:unreviewed' %}selected{% endif %}>unreviewed</option>
+      </select>
+    </label>
+    <button type="submit">Apply</button>
+  </form>
+</div>
+
+<div class="grid">
+  <div class="stat"><div class="num">{{ dist.total }}</div><div class="lbl">Requests (filtered)</div></div>
+  <div class="stat"><div class="num">{{ blocked }}</div><div class="lbl">Blocked at threshold {{ threshold }}</div></div>
+  <div class="stat"><div class="num">{{ dist.sum }}</div><div class="lbl">Total inbound score mass</div></div>
+  <div class="stat"><div class="num">{{ '%.2f'|format(dist.avg|default(0)) }}</div><div class="lbl">Average · median {{ '%.2f'|format(dist.median|default(0)) }} · σ {{ '%.2f'|format(dist.stddev|default(0)) }}</div></div>
+</div>
+
+<div class="card">
+  <h2>Score distribution</h2>
+  <div class="chart-wrap"><canvas id="distChart"></canvas></div>
+  <p class="small">The x-axis is linear — bars sit at their true score positions.</p>
+</div>
+
+<div class="card">
+  <h2>Distribution table</h2>
+  <table>
+    <tr><th>Incoming score</th><th class="num">Requests</th><th class="num">% of req.</th><th class="num">Sum %</th><th></th></tr>
+    {% set total_req = dist.total %}
+    {% set ns = namespace(sum=0.0) %}
+    {% if dist.missing %}
+    <tr><td>missing / empty</td><td class="num">{{ dist.missing }}</td><td class="num">{{ '%.4f'|format(100 * dist.missing / total_req) }}</td><td class="num"></td><td></td></tr>
+    {% endif %}
+    {% for score, count in dist.freq.items() %}
+      {% set ns.sum = ns.sum + 100 * count / total_req %}
+      <tr>
+        <td class="num"><b>{{ score }}</b></td>
+        <td class="num">{{ count }}</td>
+        <td class="num">{{ '%.4f'|format(100 * count / total_req) }}</td>
+        <td class="num">{{ '%.4f'|format(ns.sum) }}</td>
+        <td><a href="/p/{{ project.id }}/requests?score=ge:{{ score }}">requests ≥ {{ score }}</a>
+            · <a href="/p/{{ project.id }}/requests?score={{ score }}">exactly {{ score }}</a>
+            {% if score >= threshold %}<span class="badge v-red">blocked</span>{% endif %}</td>
+      </tr>
+    {% endfor %}
+  </table>
+</div>
+
+<div class="card">
+  <h2>Top FP clusters by score mass</h2>
+  <table>
+    <tr><th>Rule</th><th>Message</th><th class="num">PL</th><th>Class</th>
+        <th class="num">Alerts</th><th class="num">Mass</th><th class="num">Requests</th>
+        <th class="num">URIs</th><th class="num">Targets</th><th>Confirmed FP</th></tr>
+    {% for c in clusters %}
+    <tr>
+      <td><a href="/p/{{ project.id }}/cluster/{{ c.rule_id }}"><b>{{ c.rule_id }}</b></a></td>
+      <td><a href="/p/{{ project.id }}/cluster/{{ c.rule_id }}">{{ c.msg[:70] }}</a></td>
+      <td class="num">{{ c.pl }}</td>
+      <td class="mono">{{ c.attack_class }}</td>
+      <td class="num">{{ c.n }}</td>
+      <td class="num">{{ c.mass }}</td>
+      <td class="num">{{ c.reqs }}</td>
+      <td class="num">{{ c.n_uris }}</td>
+      <td class="num">{{ c.n_targets }}</td>
+      <td>{% if c.mass %}{{ '%.0f'|format(100 * c.mass_fp / c.mass) }}%{% else %}–{% endif %}
+          {% if c.n_tp or c.n_susp %}<span class="badge v-red">TP {{ c.n_tp + c.n_susp }}</span>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const baseline = {{ dist_json }};
+const toXY = arr => arr.map(([x, y]) => ({x, y}));
+const datasets = [{
+  label: 'baseline', data: toXY(baseline),
+  backgroundColor: 'rgba(126, 166, 217, 0.95)', barThickness: 34, borderRadius: 2
+}];
+new Chart(document.getElementById('distChart'), {
+  type: 'bar',
+  data: { datasets },
+  options: {
+    maintainAspectRatio: false,
+    grouped: false,
+    scales: {
+      x: { type: 'linear', min: 0,
+           title: { display: true, text: 'incoming anomaly score' },
+           ticks: { maxTicksLimit: 24 } },
+      y: { beginAtZero: true, title: { display: true, text: 'requests' } }
+    },
+    plugins: { tooltip: { callbacks: { title: (items) => 'score ' + items[0].parsed.x } } }
+  }
+});
+</script>
+{% endblock %}

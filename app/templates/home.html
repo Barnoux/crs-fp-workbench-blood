@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}Projects — CRS FP Workbench{% endblock %}
+{% block content %}
+<h1>Projects</h1>
+
+<div class="grid">
+  <div class="card">
+    <h2>Create a project</h2>
+    <form action="/projects/create" method="post" enctype="multipart/form-data">
+      <p><label>Name<br><input type="text" name="name" placeholder="e.g. drupal-prod baseline"></label></p>
+      <p><label>Log file(s) — netnea Apache pair or Caddy JSON, plain or .gz<br>
+        <input type="file" name="access_log" required></label></p>
+      <p><label>Second log file (netnea error log, or the rotated Caddy log)<br>
+        <input type="file" name="error_log"></label></p>
+      <button type="submit">Ingest &amp; verify</button>
+    </form>
+    <p class="small">The format is detected per file. netnea pair: the extended Apache
+      access log (with anomaly scores) + the ModSecurity error log. Caddy: the JSON
+      logs of a Coraza WAF (access + WAF entries interleaved — upload several rotated
+      files and they are merged). Verification: the per-request anomaly score must
+      equal the sum of its alert contributions (CRITICAL=5, ERROR=4, WARNING=3,
+      NOTICE=2; Coraza scores are checked against the rule 980170 correlation
+      report; monitor-only rules with severity <i>emergency</i> contribute 0).</p>
+  </div>
+
+  <div class="card">
+    <h2>Load the demo dataset</h2>
+    <p>Tutorial 8 example: 10,000 requests against a Drupal install behind CRS 3.3.0
+       at Paranoia Level 4 — 28,313 alerts of pure false-positive pain.</p>
+    <form action="/projects/demo" method="post">
+      <button type="submit">Load tutorial-8 demo</button>
+    </form>
+  </div>
+</div>
+
+<h2>Existing projects</h2>
+{% if projects %}
+<table>
+  <tr><th>ID</th><th>Name</th><th>Requests</th><th>Alerts</th><th>Created</th><th></th></tr>
+  {% for p in projects %}
+  <tr>
+    <td>{{ p.id }}</td>
+    <td><a href="/p/{{ p.id }}">{{ p.name }}</a></td>
+    <td class="num">{{ p.n_requests }}</td>
+    <td class="num">{{ p.n_alerts }}</td>
+    <td>{{ p.created_at }}</td>
+    <td>
+      <form class="inline" action="/p/{{ p.id }}/delete" method="post"
+            onsubmit="return confirm('Delete project and all its data?')">
+        <button class="btn-danger" type="submit">delete</button>
+      </form>
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p>No projects yet — create one above or load the demo.</p>
+{% endif %}
+{% endblock %}

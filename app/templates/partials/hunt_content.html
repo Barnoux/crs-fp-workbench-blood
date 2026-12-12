@@ -1,0 +1,159 @@
+<div id="hunt-content">
+<h1>Hunt <span class="small">group alerts by any dimension, chase the nitty-gritty</span></h1>
+
+<div class="filterbar card">
+  <a class="btn" href="/p/{{ project.id }}/hunt?view=pivot&dim={{ dim }}&q={{ q }}">Pivot</a>
+  <a class="btn" href="/p/{{ project.id }}/hunt?view=outliers">Outliers</a>
+  <a class="btn" href="/p/{{ project.id }}/hunt?view=duplicates">Duplicates</a>
+  <a class="btn" href="/p/{{ project.id }}/hunt?view=ips">Source IPs</a>
+</div>
+
+{% if view == 'ips' %}
+<div class="card">
+  <h2>Source IPs</h2>
+  <p class="small">Known-good IPs (office NAT, uptime monitors, the site owner) can be
+  labeled in one action. <b>Labels are per-request:</b> this affects every rule's alerts
+  from that IP. Tick "only unreviewed" to keep existing FP/TP/suspicious verdicts intact
+  — an IP you trust may still have carried an attack worth keeping flagged.</p>
+  <table>
+    <tr><th>IP</th><th class="num">Requests</th><th class="num">Alerts</th>
+        <th class="num">Score mass</th><th class="num">Blocked ≥ {{ threshold }}</th>
+        <th>Labels</th><th>Label this IP</th></tr>
+    {% for s in ips %}
+    <tr>
+      <td class="mono"><b>{{ s.ip }}</b></td>
+      <td class="num">{{ s.requests }}</td>
+      <td class="num">{{ s.alerts }}</td>
+      <td class="num">{{ s.score_mass }}</td>
+      <td class="num">{{ s.blocked }}</td>
+      <td>
+        {% if s.labels.get('false-positive') %}<span class="badge l-fp">clean {{ s.labels.get('false-positive') }}</span>{% endif %}
+        {% if s.labels.get('partial') %}<span class="badge v-yellow">partial {{ s.labels.get('partial') }}</span>{% endif %}
+        {% if s.labels.get('true-positive') %}<span class="badge l-tp">TP {{ s.labels.get('true-positive') }}</span>{% endif %}
+        {% if s.labels.get('suspicious') %}<span class="badge l-susp">susp {{ s.labels.get('suspicious') }}</span>{% endif %}
+        {% if s.labels.get('unreviewed') %}<span class="badge l-unrev">unrev {{ s.labels.get('unreviewed') }}</span>{% endif %}
+        {% if s.labels.get('no-alerts') %}<span class="badge l-unrev">no-alerts {{ s.labels.get('no-alerts') }}</span>{% endif %}
+      </td>
+      <td>
+        <form class="inline" method="post" action="/p/{{ project.id }}/label-ip" hx-post="/p/{{ project.id }}/label-ip" hx-target="#hunt-content" hx-swap="outerHTML" hx-disabled-elt="find button">
+          <input type="hidden" name="ip" value="{{ s.ip }}">
+          <input type="hidden" name="threshold" value="{{ threshold }}">
+          <select name="label">
+            <option value="false-positive">FP</option>
+            <option value="true-positive">TP</option>
+            <option value="suspicious">suspicious</option>
+            <option value="none">clear</option>
+          </select>
+          <input type="text" name="note" placeholder="note" style="width:100px">
+          <label class="small"><input type="checkbox" name="only_unreviewed" value="true"> only unreviewed</label>
+          <button type="submit">apply</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+
+{% elif view == 'duplicates' %}
+<div class="card">
+  <h2>Identical alerts — one per parameter instance</h2>
+  <p class="small">Byte-identical alerts on the same request are usually <b>multi-instance
+  parameters</b>: a request submitting <span class="mono">ids[]</span> nine times produces nine
+  identical <span class="mono">ARGS_NAMES:ids[]</span> alerts. All of them count toward the
+  anomaly score — this view explains them, it never drops them.</p>
+  {% if dups.identical %}
+  <table>
+    <tr><th>Rule</th><th>Target</th><th class="num">Groups</th>
+        <th class="num">Requests</th><th class="num">Max ×per request</th><th class="num">Alerts</th></tr>
+    {% for d in dups.identical %}
+    <tr>
+      <td><a href="/p/{{ project.id }}/cluster/{{ d.rule_id }}">{{ d.rule_id }}</a></td>
+      <td class="mono">{{ d.target }}</td>
+      <td class="num">{{ d.groups }}</td>
+      <td class="num">{{ d.requests }}</td>
+      <td class="num">×{{ d.max_instances }}</td>
+      <td class="num">{{ d.alerts }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p>No identical alert groups.</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>Parameter pollution — same parameter, distinct values in one request</h2>
+  <p class="small">The parameter was submitted more than once with <b>different values</b>
+  (typically query string + POST body). This is the true HPP signature — and exactly what
+  rule 921180 detects (cross-checked in the last column).</p>
+  {% if dups.hpp %}
+  <table>
+    <tr><th>Parameter</th><th class="num">Requests</th><th>Distinct values seen</th>
+        <th class="num">921180 fired on</th></tr>
+    {% for d in dups.hpp %}
+    <tr>
+      <td class="mono">{{ d.param }}</td>
+      <td class="num">{{ d.requests }}</td>
+      <td class="mono small">{% for v in d['values'] %}{{ v[:60] }}{% if not loop.last %} · {% endif %}{% endfor %}</td>
+      <td class="num">{% if d.hpp_rule_requests %}<span class="badge l-tp">{{ d.hpp_rule_requests }} req</span>
+          {% else %}<span class="badge l-unrev">no</span>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p>No parameter pollution signatures.</p>
+  {% endif %}
+</div>
+
+{% elif view == 'outliers' %}
+<div class="card">
+  <h2>Outliers — (rule, target) pairs with ≤5 hits</h2>
+  <p class="small">Rare combinations are where unusual false positives — or real attacks — hide.</p>
+  <table>
+    <tr><th>Rule</th><th>Message</th><th>Target</th><th class="num">Hits</th><th>URI</th><th>Value</th><th>Request</th></tr>
+    {% for o in outliers %}
+    <tr>
+      <td><a href="/p/{{ project.id }}/cluster/{{ o.rule_id }}"><b>{{ o.rule_id }}</b></a></td>
+      <td>{{ o.msg[:60] }}</td>
+      <td class="mono">{{ o.target }}</td>
+      <td class="num">{{ o.count }}</td>
+      <td class="mono">{{ o.uri }}</td>
+      <td class="mono">{{ (o.full_value or '')[:80] }}</td>
+      <td><a href="/p/{{ project.id }}/req/{{ o.unique_id }}">inspect</a></td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+{% else %}
+<div class="filterbar card">
+  <form method="get" action="/p/{{ project.id }}/hunt">
+    <input type="hidden" name="view" value="pivot">
+    <label>Group by
+      <select name="dim">
+        {% for key, (label, _) in dims.items() %}
+        <option value="{{ key }}" {% if dim == key %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Filter <input type="text" name="q" value="{{ q }}" placeholder="substring: uri, msg, value…" style="width:240px"></label>
+    <button type="submit">Pivot</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>{{ dims.get(dim, ('Grouping',))[0] }} — {{ pivot | length }} groups</h2>
+  <table>
+    <tr><th>{{ dims.get(dim, ('Grouping',))[0] }}</th><th class="num">Alerts</th>
+        <th class="num">Score mass</th><th class="num">Requests</th></tr>
+    {% for row in pivot %}
+    <tr>
+      <td class="mono">{{ row.key[:120] }}</td>
+      <td class="num">{{ row.n }}</td>
+      <td class="num">{{ row.mass }}</td>
+      <td class="num">{{ row.reqs }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+{% endif %}
+</div>

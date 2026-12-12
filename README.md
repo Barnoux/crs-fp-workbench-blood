@@ -1,0 +1,199 @@
+# CRS False-Positive Workbench
+
+A local web application that implements the tuning methodology of
+[Christian Folini's Tutorial 8 — Handling False Positives with the OWASP ModSecurity
+Core Rule Set](https://www.netnea.com/cms/apache-tutorial-8_handling-false-positives-modsecurity-core-rule-set/):
+
+> load logs → score distribution → highest scores first → hunt the evidence →
+> label false positives → scope the exclusion as narrowly as possible →
+> weigh the security cost → simulate → iterate → export.
+
+The emphasis is on the **balance**: the app measures what each candidate exclusion
+costs (exposure, residual detection, collateral, paranoia level, siblings) and
+gates the verdicts on **your labels** — so you never silence more than you must.
+
+## Log formats
+
+Two WAF setups are supported; the format is detected per uploaded file:
+
+- **netnea / Apache ModSecurity** (the tutorial-8 setup): the extended access
+  log (with per-request anomaly scores) + the error log with ModSecurity
+  alert lines. Verified against the tutorial-8 example logs.
+- **Caddy + Coraza** (CRS 4.x): Caddy's JSON logs — access entries and WAF
+  alerts (`http.handlers.waf`) live in the same file; upload several rotated
+  files (plain or `.gz`) and they are merged. Coraza deduplicates a rule's
+  multiple matches into one line with `[data_match_N]` pairs — every match
+  scores, so every match becomes its own alert. The access log has no score
+  column: per-request scores are taken from the rule 980170 correlation
+  report and cross-checked against the alert reconstruction (the ingest
+  refuses to trust data that doesn't reconstruct). **Custom/local rules**
+  (rule ids below the CRS 900000–999999 range — e.g. a previous conf's
+  business-event monitor rules) are configuration noise, not traffic to
+  analyse: their alerts are dropped at ingest, and transactions carrying
+  only such rules neither claim a request window nor synthesize a request.
+  Transactions whose access entry is missing (log rotation gaps) are kept as
+  synthesized requests — never dropped, never mis-joined.
+
+## Quick start
+
+```sh
+cd crs-fp-workbench
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+./run.sh                # → http://127.0.0.1:8000
+```
+
+Then click **"Load tutorial-8 demo"** on the home page. The demo dataset
+(10,000 requests against a Drupal install behind CRS 3.3.0 at Paranoia Level 4,
+28,313 alerts) is bundled in `demo/`.
+
+Run the tests:
+
+```sh
+.venv/bin/python -m pytest tests/ -q     # 63 tests
+```
+
+## The workflow the app walks you through
+
+1. **Ingest & verify** — upload the netnea extended access log + ModSecurity
+   error log. The app cross-checks that every request's anomaly score equals
+   the sum of its alert contributions (CRITICAL=5 / ERROR=4 / WARNING=3 / NOTICE=2)
+   and refuses to trust data that doesn't reconstruct.
+2. **Dashboard** — score distribution (table + chart), threshold slider showing
+   blocked requests, label filter. Tutorial demo: 4,986 of 10,000 requests are
+   blocked at the default threshold of 5.
+3. **Clusters** — one cluster per rule, ranked by score mass, with label
+   confirmation status — and a **work queue**: clusters carrying FP-labeled
+   alerts that no active exclusion silences are listed in a *Next up* strip
+   (ranked by untreated FP score mass) with an *Untreated FP* column; every
+   cluster page shows its own treatment status (treated / untreated /
+   labels still owed).
+4. **Hunt** — the nitty-gritty workbench:
+   - *Request inspector*: score breakdown per alert **grouped by match** (identical
+     alerts — one per parameter instance — collapse into a ×N row that still scores),
+     matched data highlighted in its full value, reconstructed parameter table
+     (with per-parameter instance counts and the 921180 cross-link) and full
+     urlencoded POST bodies, referer/UA/context.
+   - *Sub-split patterns*: (URI, target) combos group by endpoint pattern —
+     query strings stripped, uuid / long-token path segments collapsed to
+     `{id}` — so a REST API (`/api/ciphers/<uuid>`) shows readable rows, and
+     labeling a pattern row labels every request of the group. The scope
+     ladder still counts literal URIs when it proposes per-combo exclusions.
+   - *Payload hunt*: distinct values with counts (`0x034` × 4,646 ⇒ structural;
+     `union select * from users` ⇒ content — judgment required).
+   - *Outliers*: rare (rule, target) pairs where unusual FPs or real attacks hide.
+   - *Duplicates*: two distinct multiplicity phenomena, both real WAF behaviour
+     (never dropped — every alert counts toward the anomaly score):
+     - *identical alerts* — one per parameter instance (a request with nine `ids[]`
+       parameters produces nine identical `ARGS_NAMES:ids[]` alerts);
+     - *parameter pollution* — the same parameter with several distinct values in
+       one request (query string + body), cross-checked against rule 921180
+       (the tutorial data has 76 such `keys` requests: `union select * from users`
+       in the query, `union select from users` in the body).
+   - *Pivot explorer*: group alerts by any dimension, with substring filter.
+5. **Label** — **alerts are the judgment unit**: a verdict applies to the match
+   groups you actually judged, never to the rest of the request. Label:
+   - *per match group* (request inspector): one (rule, target, value) group at a
+     time — labeling `fields[]` leaves `entities[]` on the same POST unreviewed
+   - *per payload value* (one search term is legit, another is a probe) — with
+     **two scopes**: *content* (the exact string) or, when the value is a
+     **parameter name** (ARGS_NAMES echo), *as parameter* — covering
+     `ARGS:<name>` + `ARGS_NAMES:<name>`, i.e. the name AND its values, so
+     FPing `fields[]` confirms the whole `fields[]` parameter
+   - *per (URI, parameter) sub-split* (one endpoint's usage is benign, another's isn't)
+   - *per source IP* — the known-good fast path, with an "only unreviewed" safety
+     option that never overwrites existing verdicts
+   - *whole request* — the convenience button when the entire request is
+     obviously legitimate (labels all its alerts)
+   **Derived request verdicts** (computed, not inherited): `confirmed clean` —
+   ALL alerts confirmed FP (unblocked-safe); `partial` — some confirmed, others
+   open (shown as `n/m` in every list); `true-positive`/`suspicious` — any
+   alert so labeled; `unreviewed` — nothing judged yet. The blocked-set
+   threshold gate only releases on fully-clean requests.
+   **Verdict patterns**: a payload/combo/IP verdict records the judgment about the
+   *pattern* — "this exact content is benign" relates to every alert it triggers,
+   under ANY rule. With "all occurrences" (default), labeling the search term from
+   one SQLi cluster's view also confirms the other five SQLi rules' clusters —
+   the cluster pages show the cross-rule relation, the request inspector badges
+   known payloads, and the **Verdicts** page lists all patterns with live
+   coverage. Propagation labels the matching *alerts* — other alerts on the same
+   requests stay unreviewed, so nothing is ever confirmed by inheritance.
+6. **Scope ladder** — per cluster, candidate exclusions from narrowest to widest:
+   runtime per-(URI, param) target removal → per-URI → collection-target removal →
+   tag-based candidates for rule groups → **app-prefix scope** (one `@beginsWith /drupal/`
+   exclusion — the rule stays armed for every other application behind the same WAF)
+   → global. Rungs that are impractical at a cluster's spread (e.g. 920273's
+   42 URI+param combos) are **shown as dismissed with the measured reason**,
+   never silently hidden.
+   Each candidate is measured:
+   - FP benefit: alerts silenced, cluster coverage, requests unblocked
+   - Security cost: scope exposure (% of requests), collateral on TP/suspicious
+     requests, unreviewed debt, residual detection on affected requests,
+     paranoia level + armed siblings (built-in rule knowledge base)
+   - Verdict gates: 🔴 red = would silence labeled true positives or drops
+     residual detection to zero on a content attack class — a **guided risk
+     acceptance**: the rung explains concretely what is lost and what must be
+     established (provenance: hashed, parameterized, never executed…), and the
+     exclusion ships under a ⚠ RISK ACCEPTED banner in the export; 🟠 orange =
+     unreviewed mass in the way; 🟡 yellow = plausible FP but unlabeled;
+     🟢 green = confirmed FP, zero collateral.
+   - **No exclusion without a recorded justification** — red or not, ladder
+     candidate or custom form: the note is mandatory, it is the audit trail,
+     and it ships into the export as the comment on the directive. Each
+     exclusion records the ladder's judgment at creation on **two axes**:
+     the verdict color (red/orange/yellow/green — label-driven: how confirmed
+     the silenced alerts are) and the **structural axis** (which rung created
+     it and what exactly it blinds — a global whole-rule removal and a
+     per-parameter target removal never look the same in the ledger or the
+     export, even when both are green). Exclusions that predate the
+     requirement (or went through the back door) are flagged on the
+     exclusions page and the export until backfilled via the in-place
+     note editor.
+   - The honest-limitation check: when FP and TP share the same (URI, param),
+     no ModSecurity exclusion can separate them — the app says so instead of
+     pretending otherwise.
+7. **Simulation** — apply exclusions and recompute the distribution *without
+   re-running traffic*. Validated: the tutorial's round-1 exclusion set
+   reproduces the tutorial's real round-2 log byte-for-byte; the final set
+   yields zero alerts (threshold can drop 10000 → 100 → 50 → 10 → 5).
+   The simulation also reports the **treatment gap**: requests that stay
+   blocked although *every* alert on them is labeled false-positive —
+   the diagnosis is done, but no active exclusion treats it yet. Shown as
+   a per-endpoint breakdown on the simulation page and on the dashboard;
+   remaining alerts are split into FP-labeled (diagnosed, untreated) vs
+   unreviewed/TP (labels still owed).
+8. **Export** — the exclusion config in tutorial step-8 layout (runtime rules
+   before the CRS include, startup rules after), with your justifications as
+   comments and a label audit summary.
+
+## Data model
+
+SQLite (`workbench.db`, override with `FPWB_DB`):
+`projects`, `requests` (+label/note), `alerts` (rule, severity, target, matched
+and full values, tags, PL, attack class), `exclusions` (ref type id/tag/range,
+scope global/URI, target param/collection, placement runtime/startup, active).
+
+## Honest limitations
+
+- Parameter values are reconstructed from alert evidence (`[data]` fields);
+  a parameter that never appears in an alert shows "no evidence". Future
+  extension: ingest `modsec_audit.log` for full request fidelity.
+- From access + error logs alone, byte-identical alerts cannot be distinguished
+  from genuine log duplication; the app attributes them to multiple parameter
+  instances (the sound WAF-behaviour explanation) and never drops them —
+  the anomaly-score verification would break otherwise.
+- The security-cost model is a heuristic measured from *your* baseline traffic.
+  Its quality depends on the logs containing representative traffic — ideally
+  including some real attack noise to measure collateral.
+- Severity→points mapping and rule-family knowledge (siblings) follow CRS 3.3.x;
+  both are configurable in `app/parsers.py` and `app/kb.py`.
+- The export quotes the netnea tutorial's placement convention: runtime
+  exclusions before the CRS include, startup exclusions after.
+
+## Verified reference numbers (tutorial-8 demo)
+
+Requests 10,000 · alerts 28,313 · score mass 126,065 (reconstruction: 0 mismatches)
+· blocked at 5: 4,986 · distribution 5014×0, 3562×5, …, 701×93, 1×144, 6×171.
+Rule counts: 920273×12,961 · 942432×7,277 · 942450×4,646 · 921180×1,171 ·
+942431×473 · 942190/200/260/270/480×304 · 942100×152 · 932160×113.
+These numbers are asserted in `tests/` and re-verified on every test run.
