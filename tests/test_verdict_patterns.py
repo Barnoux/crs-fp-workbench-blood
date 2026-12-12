@@ -141,3 +141,38 @@ def test_cluster_view_shows_relations(client_with_demo):
     uid = re.search(r'href="/p/%d/req/([A-Za-z0-9_-]+)"' % pid, r.text).group(1)
     r = client.get(f"/p/{pid}/req/{uid}")
     assert "FP payload" in r.text
+
+
+def test_verdict_deletion_keeps_the_recorded_reason(client_with_demo):
+    """Deleting a verdict withdraws the judgment but must not orphan it: the
+    recorded reason stays on the Verdicts page, with a live count of the
+    labels it left behind. No exclusion rationale is ever lost from the
+    ledger — deletion is a withdrawal, not a shredder."""
+    from app import db
+
+    client, pid = client_with_demo
+    client.post(f"/p/{pid}/cluster/942190/label-value",
+                data={"value": "union select from users",
+                      "label": "false-positive", "note": "owner's term",
+                      "apply_matches": "true"},
+                follow_redirects=False)
+    vid = db.verdicts(pid)[0]["id"]
+    r = client.post(f"/p/{pid}/verdicts/{vid}/delete", follow_redirects=False)
+    assert r.status_code == 303
+
+    # the live pattern is gone; the tombstone carries the reason
+    assert db.verdicts(pid) == []
+    tomb = db.deleted_verdicts(pid)
+    assert len(tomb) == 1
+    assert tomb[0]["note"] == "owner's term"
+    assert tomb[0]["label"] == "false-positive"
+    assert tomb[0]["deleted_at"]
+
+    # the Verdicts page shows the withdrawn judgment with its reason and the
+    # labels it left operative (1,064 alerts x FP across 6 SQLi rules + 920273)
+    r = client.get(f"/p/{pid}/verdicts")
+    assert "Deleted verdicts" in r.text
+    # the reason must survive on the page (unescape: Jinja escapes the apostrophe)
+    import html as html_mod
+    assert "owner's term" in html_mod.unescape(r.text)
+    assert "1064" in r.text

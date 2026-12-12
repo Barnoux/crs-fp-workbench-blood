@@ -26,10 +26,10 @@ what the pattern currently touches across the whole project.</p>
     <td class="num">{{ v.coverage.alerts }}</td>
     <td class="small">{{ v.coverage.rules | map(attribute='0') | join(', ') }}</td>
     <td>
-      <form class="inline" method="post" action="/p/{{ project.id }}/verdicts/{{ v.id }}/delete"
-            onsubmit="return confirm('Delete the verdict pattern? Request labels already applied stay.')">
-        <button class="btn-danger" type="submit">delete</button>
-      </form>
+        <form class="inline" method="post" action="/p/{{ project.id }}/verdicts/{{ v.id }}/delete"
+              onsubmit="return confirm('Withdraw the verdict pattern? The labels it applied stay operative; the recorded reason moves to the Deleted-verdicts ledger.')">
+          <button class="btn-danger" type="submit">withdraw</button>
+        </form>
     </td>
   </tr>
   {% endfor %}
@@ -38,5 +38,31 @@ what the pattern currently touches across the whole project.</p>
 <p>No verdict patterns recorded yet — label by payload value, sub-split or IP
 from a <a href="/p/{{ project.id }}/clusters">cluster page</a> or the
 <a href="/p/{{ project.id }}/hunt?view=ips">Source IPs hunt</a>.</p>
+{% endif %}
+
+{% if deleted %}
+<h2>Deleted verdicts <span class="small">withdrawn judgments — the reason and the labels they left behind stay on the record</span></h2>
+<table>
+  <tr><th>Kind</th><th>Pattern</th><th>Verdict</th><th>Justification</th>
+      <th>Withdrawn</th><th class="num">Labels still operative</th><th class="num">Requests</th></tr>
+  {% for v in deleted %}
+  <tr>
+    <td>{{ v.kind }}</td>
+    <td class="mono">{% if v.kind == 'combo' %}{{ v.value.split('\t')[0] }} · {{ v.value.split('\t')[1] }}{% else %}{{ v.value[:80] }}{% endif %}</td>
+    <td>
+      {% if v.label == 'false-positive' %}<span class="badge l-fp">FP</span>
+      {% elif v.label == 'true-positive' %}<span class="badge l-tp">TP</span>
+      {% else %}<span class="badge l-susp">suspicious</span>{% endif %}
+    </td>
+    <td class="small">{{ v.note or '' }}</td>
+    <td class="small">{{ v.deleted_at }}</td>
+    <td class="num">{{ v.live_labels }}</td>
+    <td class="num">{{ v.live_requests }}</td>
+  </tr>
+  {% endfor %}
+</table>
+<p class="small">The labels above were applied while the pattern was live and nothing
+re-judged them since. If an exclusion was built on the withdrawn judgment, this is
+the record of why it looked safe at the time.</p>
 {% endif %}
 {% endblock %}

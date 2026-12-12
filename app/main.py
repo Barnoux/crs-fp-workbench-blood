@@ -575,12 +575,14 @@ def label_ip(pid: int, request: Request, ip: str = Form(...),
 def verdicts_page(request: Request, pid: int):
     """All recorded verdict patterns with their live cross-rule coverage."""
     return templates.TemplateResponse(request, "verdicts.html", ctx(
-        request, pid, verdicts=analysis.verdicts_with_coverage(pid)))
+        request, pid, verdicts=analysis.verdicts_with_coverage(pid),
+        deleted=analysis.deleted_verdicts_with_coverage(pid)))
 
 
 @app.post("/p/{pid}/verdicts/{vid}/delete")
 def verdict_delete(pid: int, vid: int, request: Request):
-    """Remove a verdict pattern. Note: request labels already applied stay —
-    the pattern is the recorded judgment, request labels are the operative state."""
+    """Withdraw a verdict pattern. The labels it applied stay operative, and
+    the recorded judgment moves to the Deleted-verdicts ledger with its
+    reason and the live count of what it left behind — nothing is orphaned."""
     db.delete_verdict(pid, vid)
     return _redirect_back(request, f"/p/{pid}/verdicts")

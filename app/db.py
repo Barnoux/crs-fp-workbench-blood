@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS verdicts(
   value TEXT NOT NULL,                -- payload string | "uri<TAB>target" | ip
   label TEXT NOT NULL,                -- false-positive | true-positive | suspicious
   note TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  deleted_at TEXT                     -- tombstone: withdrawal keeps the reason
 );
 """
 
@@ -97,6 +98,9 @@ def _migrate(conn):
         conn.execute("ALTER TABLE alerts ADD COLUMN label_note TEXT")
     if "label" not in cols:
         conn.execute("ALTER TABLE alerts ADD COLUMN label TEXT")
+    vcols = {r["name"] for r in conn.execute("PRAGMA table_info(verdicts)")}
+    if "deleted_at" not in vcols:
+        conn.execute("ALTER TABLE verdicts ADD COLUMN deleted_at TEXT")
     # 1b. convert legacy request labels -> alert labels (no-op once converted)
     conn.execute(
         "UPDATE alerts SET label = (SELECT r.label FROM requests r"
@@ -286,14 +290,28 @@ def add_verdict(pid: int, kind: str, value: str, label: str, note: str | None) -
 
 
 def verdicts(pid: int) -> list[dict]:
+    """Live verdict patterns only (withdrawn ones are tombstones)."""
     with get_db() as db:
         return [dict(r) for r in db.execute(
-            "SELECT * FROM verdicts WHERE project_id=? ORDER BY id DESC", (pid,))]
+            "SELECT * FROM verdicts WHERE project_id=? AND deleted_at IS NULL"
+            " ORDER BY id DESC", (pid,))]
+
+
+def deleted_verdicts(pid: int) -> list[dict]:
+    """Withdrawn verdict patterns: the recorded judgment and its reason,
+    kept so labels they left behind are never orphaned."""
+    with get_db() as db:
+        return [dict(r) for r in db.execute(
+            "SELECT * FROM verdicts WHERE project_id=? AND deleted_at IS NOT NULL"
+            " ORDER BY deleted_at DESC, id DESC", (pid,))]
 
 
 def delete_verdict(pid: int, vid: int):
+    """Withdraw a verdict pattern (tombstone, not a shred): the labels it
+    applied stay operative, and the reason stays queryable."""
     with get_db() as db:
-        db.execute("DELETE FROM verdicts WHERE project_id=? AND id=?", (pid, vid))
+        db.execute("UPDATE verdicts SET deleted_at=? WHERE project_id=? AND id=?",
+                   (_now(), pid, vid))
 
 
 def _now() -> str:

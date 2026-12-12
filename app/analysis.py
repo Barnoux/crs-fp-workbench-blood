@@ -404,6 +404,29 @@ def verdicts_with_coverage(pid: int) -> list[dict]:
     return out
 
 
+def _matching_alerts(pid: int, kind: str, value: str) -> list[dict]:
+    """Alerts a pattern touches, across kinds (ip has no alert-target form)."""
+    if kind == "ip":
+        return alerts_for_ip(pid, value)
+    return alerts_for_pattern(pid, kind, value)
+
+
+def deleted_verdicts_with_coverage(pid: int) -> list[dict]:
+    """Withdrawn verdict patterns, each with the labels it left operative.
+
+    Deletion withdraws the judgment but never orphans it: the reason stays,
+    next to a live count of the alerts still carrying the labels this
+    pattern applied (and that nothing re-judged since)."""
+    out = []
+    for v in db.deleted_verdicts(pid):
+        still = [a for a in _matching_alerts(pid, v["kind"], v["value"])
+                 if a["label"] == v["label"]]
+        out.append({**v,
+                    "live_labels": len(still),
+                    "live_requests": len({a["unique_id"] for a in still})})
+    return out
+
+
 def ip_uids(pid: int, ip: str) -> list[str]:
     """All requests from a source IP — labeling scope."""
     with db.get_db() as conn:
