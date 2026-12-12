@@ -27,13 +27,16 @@ Two WAF setups are supported; the format is detected per uploaded file:
   column: per-request scores are taken from the rule 980170 correlation
   report and cross-checked against the alert reconstruction (the ingest
   refuses to trust data that doesn't reconstruct). **Custom/local rules**
-  (rule ids below the CRS 900000–999999 range — e.g. a previous conf's
-  business-event monitor rules) are configuration noise, not traffic to
-  analyse: their alerts are dropped at ingest, and transactions carrying
-  only such rules neither claim a request window nor synthesize a request.
-  Transactions whose access entry is missing (log rotation gaps) are kept as
-  synthesized requests — never dropped, never mis-joined.
-
+  **Custom/local rules** (rule ids below the CRS 900000–999999 range — e.g.
+  a previous conf's business-event monitor rules) are kept at ingest — they
+  never mix into CRS analysis, and their 'emergency' severity scores 0 — but
+  they drive the coverage views (Hotspots, Your rules) that judge them.
+  WAF transactions are joined to their access entry by the alert's own
+  **URI** plus the time window and client IP (the URI disambiguates
+  concurrent HTTP/2 windows the time fit alone cannot); the join method is
+  measured and shown on the dashboard (URI-joined / time-fit fallback /
+  unjoined). Transactions whose access entry is missing (log rotation
+  gaps) are kept as synthesized requests — never dropped, never mis-joined.
 ## Quick start
 
 ```sh
@@ -50,7 +53,7 @@ Then click **"Load tutorial-8 demo"** on the home page. The demo dataset
 Run the tests:
 
 ```sh
-.venv/bin/python -m pytest tests/ -q     # 77 tests
+.venv/bin/python -m pytest tests/ -q     # 82 tests
 ```
 
 ## The workflow the app walks you through

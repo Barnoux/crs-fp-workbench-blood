@@ -531,42 +531,73 @@ def _caddy_entries(texts: list[str]) -> tuple[list[_CaddyAccess], list[_CaddyAle
     return accesses, waf, skipped
 
 
-def _claim_window(windows, ends, t: float, client: str, claimed: set[int]):
-    """The unclaimed request window containing `t` (from this client), or None.
+def _window_candidates(windows, ends, t: float, client: str,
+                       claimed: set[int]) -> list[int]:
+    """Indices of unclaimed request windows (from this client) containing `t`."""
+    i = bisect.bisect_left(ends, t)
+    out = []
+    for j in range(max(0, i - 4), min(len(windows), i + 5)):
+        s0, s1, c, k, u = windows[j]
+        if c == client and s0 <= t <= s1 and k not in claimed:
+            out.append(j)
+    return out
+
+
+def _claim_window(windows, ends, t: float, client: str, claimed: set[int],
+                  uris: set):
+    """(window index, uri_matched) for the alert's request, or (None, False).
 
     HTTP/2 concurrent requests overlap, so several windows can contain one
-    alert timestamp: prefer the request that completed soonest after the
-    alert — the tightest fit."""
-    i = bisect.bisect_left(ends, t)
-    best = None
-    for j in range(max(0, i - 4), min(len(windows), i + 5)):
-        s0, s1, c, k = windows[j]
-        if c == client and s0 <= t <= s1 and k not in claimed:
-            if best is None or s1 < windows[best][1]:
-                best = j
-    return best
+    alert timestamp. The alert itself carries the [uri] it fired on: a
+    window whose request URI matches is the alert's request — that
+    disambiguates same-client overlaps the time fit alone cannot. Among
+    URI-matching candidates prefer the tightest fit (soonest end); a
+    pure time fit is only a fallback when the URI matches no window
+    (e.g. truncated or rewritten URIs)."""
+    best_uri = best_fit = None
+    for j in _window_candidates(windows, ends, t, client, claimed):
+        s1, u = windows[j][1], windows[j][4]
+        if u in uris:
+            if best_uri is None or s1 < windows[best_uri][1]:
+                best_uri = j
+        elif best_fit is None or s1 < windows[best_fit][1]:
+            best_fit = j
+    if best_uri is not None:
+        return best_uri, True
+    return best_fit, False
 
 
-def _join_transactions(accesses, by_uid) -> dict[str, int]:
-    """Join each WAF transaction to a request by time window + client IP.
+def _join_transactions(accesses, by_uid) -> tuple[dict[str, int], dict]:
+    """Join each WAF transaction to a request: URI + time window + client IP.
 
     Each window is claimed at most once (greedy, transactions in time
     order). No fallback on a missed join: a mis-joined alert corrupts the
     score verification. Unjoined transactions (their access entry is
-    missing from the log, e.g. a rotation gap) become synthesized requests."""
-    windows = sorted((a.ts - a.duration, a.ts, a.rec.client_ip or "", i)
+    missing from the log, e.g. a rotation gap) become synthesized requests.
+
+    Returns (uid -> access index, join stats): how many transactions joined
+    by URI match vs time-fit fallback vs not at all — the join is measured,
+    not invisible."""
+    windows = sorted((a.ts - a.duration, a.ts, a.rec.client_ip or "", i,
+                      a.rec.uri or "")
                      for i, a in enumerate(accesses))
     ends = [w[1] for w in windows]
     claimed: set[int] = set()
     uid_to_idx: dict[str, int] = {}
+    stats = {"joined_by_uri": 0, "joined_by_time": 0, "unjoined": 0}
     for uid, cas in sorted(by_uid.items(),
                            key=lambda kv: min(c.ts for c in kv[1])):
         t = min(ca.ts for ca in cas)
-        best = _claim_window(windows, ends, t, cas[0].client, claimed)
+        uris = {ca.fields.get("uri") for ca in cas if ca.fields.get("uri")}
+        best, uri_matched = _claim_window(windows, ends, t, cas[0].client,
+                                          claimed, uris)
         if best is not None:
             uid_to_idx[uid] = windows[best][3]
             claimed.add(windows[best][3])
-    return uid_to_idx
+            stats["joined_by_uri" if uri_matched else "joined_by_time"] += 1
+        else:
+            stats["unjoined"] += 1
+    return uid_to_idx, stats
 
 
 def _caddy_alerts(by_uid) -> tuple[list[AlertRecord], dict[str, tuple[int, int]]]:
@@ -675,11 +706,14 @@ def ingest_caddy(texts: list[str]) -> "IngestResult":
     """Ingest one or more Caddy JSON logs (access + WAF entries interleaved).
 
     Caddy access entries carry no request id, so each WAF transaction
-    (unique_id) is joined to its request by time window + client IP: the WAF
-    entry timestamp must fall inside the request's [start, end] window
-    (end = access ts, start = end - duration). The 980170 correlation
-    entries provide the per-request anomaly score used for verification;
-    requests without one get the score reconstructed from their alerts.
+    (unique_id) is joined to its request by the alert's own URI plus the
+    time window + client IP: the URI (from the WAF entry's [uri] field)
+    disambiguates concurrent HTTP/2 windows the time fit alone cannot;
+    a pure time fit is only a fallback when no window's URI matches. The
+    980170 correlation entries provide the per-request anomaly score used
+    for verification; requests without one get the score reconstructed
+    from their alerts. The join method is measured (URI-joined / time /
+    unjoined) and reported in the verification summary.
     """
     accesses, waf, skipped = _caddy_entries(texts)
 
@@ -691,7 +725,7 @@ def ingest_caddy(texts: list[str]) -> "IngestResult":
     # analyst's own rules catch
 
     alerts, corr_by_uid = _caddy_alerts(by_uid)
-    uid_to_idx = _join_transactions(accesses, by_uid)
+    uid_to_idx, join_stats = _join_transactions(accesses, by_uid)
     idx_to_uids, group_uid_of, corr_of_request = _group_transactions(
         uid_to_idx, corr_by_uid)
 
@@ -710,7 +744,7 @@ def ingest_caddy(texts: list[str]) -> "IngestResult":
 
     res = IngestResult(requests=requests, alerts=alerts,
                        skipped_access=skipped, skipped_error=0,
-                       mismatch_uids=mismatch_uids)
+                       mismatch_uids=mismatch_uids, join_stats=join_stats)
     res.verified_requests = verified
     return res
 
@@ -725,6 +759,7 @@ class IngestResult:
     skipped_error: int = 0
     mismatch_uids: list[str] = field(default_factory=list)  # score != sum(alerts)
     verified_requests: int = 0   # caddy: requests with an independent 980170 score
+    join_stats: dict = field(default_factory=dict)   # caddy: uri / time / unjoined
 
     @property
     def verification_summary(self) -> dict:
@@ -740,12 +775,14 @@ class IngestResult:
                 mismatches += 1
         mass_req = sum(r.score_in for r in self.requests if r.score_in is not None)
         mass_alert = sum(a.points for a in self.alerts)
-        return {
+        out = {
             "requests": len(self.requests), "alerts": len(self.alerts),
             "checked": checked, "mismatches": mismatches,
             "mass_requests": mass_req, "mass_alerts": mass_alert,
             "independent_checked": self.verified_requests,
         }
+        out.update(self.join_stats)
+        return out
 
 
 def _alert_points_by_uid(alerts: list[AlertRecord]) -> dict[str, int]:

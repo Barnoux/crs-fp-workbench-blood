@@ -12,6 +12,13 @@ score equals the sum of its alert points ({{ verify.checked }} requests, mass
 not reconstruct from their alerts. Analysis may be unreliable — check the log format.</div>
 {% endif %}
 
+{% if verify.joined_by_uri is defined %}
+<p class="small"><b>Caddy join:</b> {{ verify.joined_by_uri }} transactions joined by the
+alert's own URI (+ time window), {{ verify.joined_by_time }} by time window only — those
+are the joins worth eyeballing — and {{ verify.unjoined }} without a matching access entry
+(kept as synthesized requests, never dropped).</p>
+{% endif %}
+
 <div class="filterbar card">
   <form method="get" action="/p/{{ project.id }}">
     <label>Blocking threshold

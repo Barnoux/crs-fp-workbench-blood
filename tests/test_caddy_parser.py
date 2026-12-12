@@ -726,3 +726,26 @@ def test_coverage_gap_order_and_crs_request_alerts(client_with_demo):
     assert [a["rule_id"] for a in db.crs_request_alerts(pid, "ord-a")] == [932240, 942100]
     assert [a["rule_id"] for a in db.request_alerts(pid, "ord-a", crs_only=False)] \
         == [1020, 932240, 942100]
+
+
+def test_uri_disambiguates_overlapping_h2_windows():
+    """Coraza alerts carry the [uri] they fired on. When HTTP/2 windows from
+    the same client overlap, the URI — not the tightest time fit — decides
+    which request the alert belongs to, and the join method is measured."""
+    from app.parsers import ingest
+
+    # two overlapping windows, same client; /api/a completes soonest after
+    # the alert (t=999) — the pure time fit would claim it. The alert
+    # fired on /api/b.
+    text = "\n".join([
+        _access(1000.0, 5.0, "/api/a"),
+        _access(1001.0, 5.0, "/api/b"),
+        _waf(999.0, "tx1", "942460", "critical", msg="x", uri="/api/b"),
+    ])
+    res = ingest(text, "")
+    rec = next(r for r in res.requests if r.unique_id == "tx1")
+    assert rec.uri == "/api/b" and rec.method == "GET"    # joined, not synthesized
+    assert rec.score_in == 5
+    # the join is measured, not invisible: URI-joined vs time-fit fallback
+    v = res.verification_summary
+    assert v["joined_by_uri"] == 1 and v["joined_by_time"] == 0
