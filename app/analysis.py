@@ -123,22 +123,27 @@ def clusters(pid: int) -> list[dict]:
     return out
 
 
-def cluster_detail(pid: int, rule_id: int,
-                   all_alerts: list[dict] | None = None) -> dict | None:
-    """Cluster facts + payload hunt + sub-splits + residual evidence.
-
-    `all_alerts`: the project's full alert list, prefetched by the caller
-    (scope_ladder) so one labeling action does not re-query the DB several
-    times. When omitted the alerts are fetched here (same behaviour)."""
+def _cluster_alerts(pid: int, rule_id: int,
+                    all_alerts: list[dict] | None) -> list[dict]:
+    """The cluster's alerts: filtered from the caller's prefetch, or fetched."""
     if all_alerts is not None:
-        alerts = [a for a in all_alerts if a["rule_id"] == rule_id]
-        scan = all_alerts
-    else:
-        alerts = list(db.crs_alerts_iter(pid, rule_id))
-        scan = None
-    if not alerts:
-        return None
+        return [a for a in all_alerts if a["rule_id"] == rule_id]
+    return list(db.crs_alerts_iter(pid, rule_id))
 
+
+def _project_alerts(pid: int, all_alerts: list[dict] | None) -> list[dict]:
+    """The project's full alert list: the caller's prefetch, or one fetch."""
+    return all_alerts if all_alerts is not None else list(db.crs_alerts_iter(pid))
+
+
+def _cluster_scan(alerts: list[dict]) -> dict:
+    """One pass over a cluster's alerts: the hunt tables.
+
+    Combos are (uri pattern, target) sub-splits; combo_exact_uris keeps the
+    literal URIs each pattern row covers (TPs can hide in there) and
+    exact_combos the literal (uri, target) pairs the ladder's per-combo
+    exclusions need; payload_params records which parameter names carry
+    each value."""
     uris = collections.Counter()
     targets = collections.Counter()
     payloads = collections.Counter()        # distinct full payloads
@@ -148,14 +153,10 @@ def cluster_detail(pid: int, rule_id: int,
     combos = collections.Counter()           # (uri pattern, target) sub-splits
     combo_labels = collections.defaultdict(collections.Counter)
     combo_uids = collections.defaultdict(set)
-    combo_exact_uris = collections.defaultdict(set)   # what a pattern row covers:
-                                                      # TPs can hide in there
-    exact_combos = set()                    # literal (uri, target) — the ladder's
-                                            # per-combo exclusions need real URIs
+    combo_exact_uris = collections.defaultdict(set)
+    exact_combos = set()
     uids = set()
     mass = 0
-    n_fp = n_tp = n_susp = n_unreviewed = 0
-    mass_fp = 0
     for a in alerts:
         uris[a["uri"]] += 1
         targets[a["target"]] += 1
@@ -164,55 +165,50 @@ def cluster_detail(pid: int, rule_id: int,
         combo_uids[ck].add(a["unique_id"])
         combo_exact_uris[ck].add(a["uri"])
         exact_combos.add((a["uri"], a["target"]))
-        lab = a["label"]
-        combo_labels[ck][lab or "unreviewed"] += 1
-        if lab == FP:
-            n_fp += 1
-            mass_fp += a["points"]
-        elif lab == TP:
-            n_tp += 1
-        elif lab == SUSP:
-            n_susp += 1
-        else:
-            n_unreviewed += 1
+        lab = a["label"] or "unreviewed"
+        combo_labels[ck][lab] += 1
         val = a["full_value"] if a["full_value"] is not None else a["matched_value"]
         if val is not None:
             payloads[val] += 1
             payload_uids[val].add(a["unique_id"])
-            payload_labels[val][lab or "unreviewed"] += 1
-            if ":" in a["target"] and a["target"].startswith(("ARGS:", "ARGS_NAMES:")):
+            payload_labels[val][lab] += 1
+            if a["target"].startswith(("ARGS:", "ARGS_NAMES:")):
                 payload_params[val].add(a["target"].split(":", 1)[1])
         uids.add(a["unique_id"])
         mass += a["points"]
+    return {
+        "uris": uris, "targets": targets,
+        "payloads": payloads, "payload_labels": payload_labels,
+        "payload_uids": payload_uids, "payload_params": payload_params,
+        "combos": combos, "combo_labels": combo_labels,
+        "combo_uids": combo_uids, "combo_exact_uris": combo_exact_uris,
+        "exact_combos": exact_combos, "uids": uids, "mass": mass,
+    }
 
-    # which OTHER rules fire on the affected requests? (residual evidence)
-    affected = uids
-    residual_rules = collections.Counter()
+
+def _residual_rules(project_alerts: list[dict], rule_id: int,
+                    affected: set) -> list:
+    """Which OTHER rules fire on the affected requests? (residual evidence)"""
     uid_rules = collections.defaultdict(set)
-    for a in (scan if scan is not None else db.crs_alerts_iter(pid)):
+    for a in project_alerts:
         uid_rules[a["unique_id"]].add(a["rule_id"])
+    residual = collections.Counter()
     for uid in affected:
         for rid in uid_rules[uid]:
             if rid != rule_id:
-                residual_rules[rid] += 1
+                residual[rid] += 1
+    return residual.most_common()
 
-    outliers = {t: c for t, c in targets.items() if c <= 5}
 
-    # unique (request, target) matches: alerts collapse when a request submits
-    # the same parameter several times (array params / parameter pollution)
-    unique_matches = len({(a["unique_id"], a["target"]) for a in alerts})
-    dup_alerts = len(alerts) - unique_matches
-
-    # ---- cross-rule occurrences ("relate" view) for payloads and combos:
-    # the same payload / (uri, target) under OTHER rules, and existing verdicts
-    known = {(v["kind"], v["value"]): v for v in db.verdicts(pid)}
-    payload_keys = set(payloads)
-    combo_keys = {f"{u}\t{t}" for u, t in combos}
+def _cross_rule_occurrences(project_alerts: list[dict], rule_id: int,
+                            payload_keys: set, combo_keys: set) -> tuple[dict, dict]:
+    """Cross-rule occurrences (the "relate" view) for payloads and combos:
+    the same payload / (uri, target) under OTHER rules."""
     x_payloads = {v: {"rules": collections.Counter(), "reqs": set()}
                   for v in payload_keys}
     x_combos = {k: {"rules": collections.Counter(), "reqs": set()}
                 for k in combo_keys}
-    for a in (scan if scan is not None else db.crs_alerts_iter(pid)):
+    for a in project_alerts:
         val = a["full_value"] if a["full_value"] is not None else a["matched_value"]
         if val in x_payloads:
             x_payloads[val]["rules"][a["rule_id"]] += 1
@@ -221,16 +217,20 @@ def cluster_detail(pid: int, rule_id: int,
         if ck in x_combos:
             x_combos[ck]["rules"][a["rule_id"]] += 1
             x_combos[ck]["reqs"].add(a["unique_id"])
+    return x_payloads, x_combos
 
-    payload_rows = []
+
+def _payload_rows(s: dict, x_payloads: dict, known: dict,
+                  rule_id: int, targets: collections.Counter) -> list[dict]:
     param_names = {t.split(":", 1)[1] for t, _ in targets.most_common()
                    if t.startswith(("ARGS:", "ARGS_NAMES:"))}
-    for v, c in payloads.most_common():
+    rows = []
+    for v, c in s["payloads"].most_common():
         x = x_payloads[v]
         other_rules = [r for r, _ in x["rules"].most_common() if r != rule_id]
-        payload_rows.append({
-            "value": v, "count": c, "reqs": len(payload_uids[v]),
-            "labels": dict(payload_labels[v]),
+        rows.append({
+            "value": v, "count": c, "reqs": len(s["payload_uids"][v]),
+            "labels": dict(s["payload_labels"][v]),
             "verdict": known.get(("payload", v)),
             "x_reqs": len(x["reqs"]), "x_rules": other_rules,
             # a payload value that IS a parameter name (ARGS_NAMES name echo):
@@ -238,24 +238,53 @@ def cluster_detail(pid: int, rule_id: int,
             "is_param": v in param_names,
             # which parameter(s) carry this value (e.g. 'node/8' is carried by
             # entities[] — makes parameter-scope confirmations self-explanatory)
-            "params": sorted(payload_params.get(v, set())),
+            "params": sorted(s["payload_params"].get(v, set())),
         })
-    combo_rows = []
-    for (u, t), c in combos.most_common():
-        ck = f"{u}\t{t}"
-        x = x_combos[ck]
+    return rows
+
+
+def _combo_rows(s: dict, x_combos: dict, known: dict, rule_id: int) -> list[dict]:
+    rows = []
+    for (u, t), c in s["combos"].most_common():
+        x = x_combos[f"{u}\t{t}"]
         other_rules = [r for r, _ in x["rules"].most_common() if r != rule_id]
-        exact = sorted(combo_exact_uris[(u, t)])
-        combo_rows.append({
+        exact = sorted(s["combo_exact_uris"][(u, t)])
+        rows.append({
             "uri": u, "target": t, "count": c,
-            "reqs": len(combo_uids[(u, t)]),
-            "labels": dict(combo_labels[(u, t)]),
-            "verdict": known.get(("combo", ck)),
+            "reqs": len(s["combo_uids"][(u, t)]),
+            "labels": dict(s["combo_labels"][(u, t)]),
+            "verdict": known.get(("combo", f"{u}\t{t}")),
             "x_reqs": len(x["reqs"]), "x_rules": other_rules,
             # a pattern row covers N literal URIs — show what is inside
             "n_uris": len(exact),
             "uri_examples": exact[:3],
         })
+    return rows
+
+
+def cluster_detail(pid: int, rule_id: int,
+                   all_alerts: list[dict] | None = None) -> dict | None:
+    """Cluster facts + payload hunt + sub-splits + residual evidence.
+
+    `all_alerts`: the project's full alert list, prefetched by the caller
+    (scope_ladder) so one labeling action does not re-query the DB several
+    times. When omitted the alerts are fetched here (same behaviour)."""
+    alerts = _cluster_alerts(pid, rule_id, all_alerts)
+    if not alerts:
+        return None
+    project_alerts = _project_alerts(pid, all_alerts)
+    s = _cluster_scan(alerts)
+
+    label_counts = collections.Counter(a["label"] or "unreviewed" for a in alerts)
+    mass_fp = sum(a["points"] for a in alerts if a["label"] == FP)
+    # unique (request, target) matches: alerts collapse when a request submits
+    # the same parameter several times (array params / parameter pollution)
+    unique_matches = len({(a["unique_id"], a["target"]) for a in alerts})
+
+    known = {(v["kind"], v["value"]): v for v in db.verdicts(pid)}
+    x_payloads, x_combos = _cross_rule_occurrences(
+        project_alerts, rule_id, set(s["payloads"]),
+        {f"{u}\t{t}" for u, t in s["combos"]})
 
     return {
         "rule_id": rule_id,
@@ -263,21 +292,23 @@ def cluster_detail(pid: int, rule_id: int,
         "attack_class": alerts[0]["attack_class"],
         "tags": alerts[0]["tags_list"],
         "severity": alerts[0]["severity"],
-        "n": len(alerts), "mass": mass, "reqs": len(uids),
-        "n_fp": n_fp, "n_tp": n_tp, "n_susp": n_susp, "n_unreviewed": n_unreviewed,
+        "n": len(alerts), "mass": s["mass"], "reqs": len(s["uids"]),
+        "n_fp": label_counts[FP], "n_tp": label_counts[TP],
+        "n_susp": label_counts[SUSP], "n_unreviewed": label_counts["unreviewed"],
         "mass_fp": mass_fp,
         "n_unique_matches": unique_matches,
-        "n_duplicate_alerts": dup_alerts,
-        "uids": affected,
-        "uris": uris.most_common(),
-        "targets": targets.most_common(),
-        "payloads": payload_rows,
-        "combos": combo_rows,
-        "combo_keys": set(combos),          # (pattern, target) tuples
-        "n_exact_combos": len(exact_combos),   # literal URIs: what per-combo
-        "exact_combos": sorted(exact_combos),  # exclusions would really cost
-        "residual_rules": residual_rules.most_common(),
-        "outliers": sorted(outliers.items(), key=lambda kv: kv[1]),
+        "n_duplicate_alerts": len(alerts) - unique_matches,
+        "uids": s["uids"],
+        "uris": s["uris"].most_common(),
+        "targets": s["targets"].most_common(),
+        "payloads": _payload_rows(s, x_payloads, known, rule_id, s["targets"]),
+        "combos": _combo_rows(s, x_combos, known, rule_id),
+        "combo_keys": set(s["combos"]),          # (pattern, target) tuples
+        "n_exact_combos": len(s["exact_combos"]),   # literal URIs: what per-combo
+        "exact_combos": sorted(s["exact_combos"]),  # exclusions would really cost
+        "residual_rules": _residual_rules(project_alerts, rule_id, s["uids"]),
+        "outliers": sorted(((t, c) for t, c in s["targets"].items() if c <= 5),
+                           key=lambda kv: kv[1]),
     }
 
 
@@ -302,6 +333,28 @@ def value_uids(pid: int, rule_id: int, value: str) -> list[str]:
 
 
 # ------------------------------------------------------------- source IPs
+
+def _pattern_matcher(kind: str, value: str):
+    """Alert predicate for a generalizable verdict pattern.
+
+    kind: 'payload' (value = payload string), 'combo' (value = "uri<TAB>target"),
+    'param' (value = parameter name: name echo + its values), 'ip' handled
+    by the callers (a request attribute, not an alert attribute)."""
+    if kind == "combo":
+        uri, target = value.split("\t", 1)
+        return lambda a: (a["uri"] == uri or uri_pattern(a["uri"]) == uri) \
+                          and a["target"] == target
+    if kind == "param":
+        # parameter scope: the whole parameter (name echo + its values),
+        # wherever it occurs — a param verdict is about the parameter, not one value
+        return lambda a: a["target"] in (f"ARGS:{value}", f"ARGS_NAMES:{value}")
+    if kind == "payload":
+        def match(a):
+            v = a["full_value"] if a["full_value"] is not None else a["matched_value"]
+            return v == value
+        return match
+    raise ValueError(f"unknown verdict kind: {kind}")
+
 
 def pattern_matches(pid: int, kind: str, value: str) -> dict:
     """All occurrences of a generalizable verdict pattern, across ALL rules.
@@ -329,21 +382,7 @@ def pattern_matches(pid: int, kind: str, value: str) -> dict:
                 "uris": uris.most_common(), "alerts": n_alerts,
                 "requests": len(uids)}
 
-    if kind == "combo":
-        uri, target = value.split("\t", 1)
-        match = lambda a: (a["uri"] == uri or uri_pattern(a["uri"]) == uri) \
-                           and a["target"] == target
-    elif kind == "param":
-        # parameter scope: the whole parameter (name echo + its values),
-        # wherever it occurs — a param verdict is about the parameter, not one value
-        match = lambda a: a["target"] in (f"ARGS:{value}", f"ARGS_NAMES:{value}")
-    elif kind == "payload":
-        def match(a):
-            v = a["full_value"] if a["full_value"] is not None else a["matched_value"]
-            return v == value
-    else:
-        raise ValueError(f"unknown verdict kind: {kind}")
-
+    match = _pattern_matcher(kind, value)
     for a in db.crs_alerts_iter(pid):
         if match(a):
             n_alerts += 1
@@ -373,6 +412,18 @@ def ip_uids(pid: int, ip: str) -> list[str]:
             " ORDER BY score_in DESC, id", (pid, ip))]
 
 
+def _ip_alert_counts(pid: int, stats: dict) -> None:
+    """Attribute each alert to its request's source IP, in place."""
+    alerts_per_uid = collections.Counter()
+    for a in db.crs_alerts_iter(pid):
+        alerts_per_uid[a["unique_id"]] += 1
+    uid_ip = {r["unique_id"]: r["client_ip"] or "?" for r in db.requests_iter(pid)}
+    for uid, n in alerts_per_uid.items():
+        ip = uid_ip.get(uid)
+        if ip in stats:
+            stats[ip]["alerts"] += n
+
+
 def ip_overview(pid: int, threshold: int = 5) -> list[dict]:
     """Per source IP: request/alert/score mass and label status.
 
@@ -392,16 +443,7 @@ def ip_overview(pid: int, threshold: int = 5) -> list[dict]:
         if (r["score_in"] or 0) >= threshold:
             s["blocked"] += 1
         s["labels"][derived.get(r["unique_id"], {}).get("verdict", "no-alerts")] += 1
-    alerts_per_uid = collections.Counter()
-    for a in db.crs_alerts_iter(pid):
-        alerts_per_uid[a["unique_id"]] += 1
-    uid_ip = {}
-    for r in db.requests_iter(pid):
-        uid_ip[r["unique_id"]] = r["client_ip"] or "?"
-    for uid, n in alerts_per_uid.items():
-        ip = uid_ip.get(uid)
-        if ip in stats:
-            stats[ip]["alerts"] += n
+    _ip_alert_counts(pid, stats)
     out = sorted(stats.values(), key=lambda s: (-s["score_mass"], -s["requests"]))
     for s in out:
         s["labels"] = dict(s["labels"])
@@ -428,6 +470,44 @@ def outliers(pid: int, max_count: int = 5) -> list[dict]:
 
 # ------------------------------------------------------------- duplicates
 
+def _identical_groups(per_req: dict) -> dict[tuple, dict]:
+    """Byte-identical alert groups (same rule, target, matched and full value)
+    with more than one instance — one alert per parameter instance, e.g.
+    a request with nine ids[] parameters produces nine identical alerts."""
+    identical: dict[tuple, dict] = {}
+    for uid, alerts in per_req.items():
+        cnt = collections.Counter((a["rule_id"], a["target"], a["matched_value"],
+                                   a["full_value"]) for a in alerts)
+        for (rule, target, mv, fv), c in cnt.items():
+            if c > 1:
+                d = identical.setdefault((rule, target),
+                                         {"groups": 0, "requests": set(), "max": 0, "alerts": 0})
+                d["groups"] += 1
+                d["requests"].add(uid)
+                d["max"] = max(d["max"], c)
+                d["alerts"] += c
+    return identical
+
+
+def _hpp_groups(per_req: dict) -> dict[str, dict]:
+    """Parameter pollution: the same ARGS param, distinct values in one request
+    (submitted more than once — e.g. in the query string AND the POST body)."""
+    hpp: dict[str, dict] = {}
+    for uid, alerts in per_req.items():
+        per_param = collections.defaultdict(list)
+        for a in alerts:
+            if a["target"].startswith("ARGS:"):
+                per_param[a["target"][5:]].append(a)
+        for name, al in per_param.items():
+            distinct = sorted({a["full_value"] for a in al
+                               if a["full_value"] is not None})
+            if len(distinct) > 1:
+                d = hpp.setdefault(name, {"requests": set(), "values": set()})
+                d["requests"].add(uid)
+                d["values"].update(distinct[:5])
+    return hpp
+
+
 def duplicates_report(pid: int) -> dict:
     """Duplicate / multiplicity report over all alerts.
 
@@ -450,32 +530,8 @@ def duplicates_report(pid: int) -> dict:
     for a in db.crs_alerts_iter(pid):
         per_req[a["unique_id"]].append(a)
 
-    identical: dict[tuple, dict] = {}
-    hpp: dict[str, dict] = {}
-    for uid, alerts in per_req.items():
-        # 1. identical alert groups (same rule, target, matched and full value)
-        cnt = collections.Counter((a["rule_id"], a["target"], a["matched_value"],
-                                   a["full_value"]) for a in alerts)
-        for (rule, target, mv, fv), c in cnt.items():
-            if c > 1:
-                d = identical.setdefault((rule, target),
-                                         {"groups": 0, "requests": set(), "max": 0, "alerts": 0})
-                d["groups"] += 1
-                d["requests"].add(uid)
-                d["max"] = max(d["max"], c)
-                d["alerts"] += c
-        # 2. parameter pollution: same ARGS param, distinct values in one request
-        per_param = collections.defaultdict(list)
-        for a in alerts:
-            if a["target"].startswith("ARGS:"):
-                per_param[a["target"][5:]].append(a)
-        for name, al in per_param.items():
-            distinct = sorted({a["full_value"] for a in al
-                               if a["full_value"] is not None})
-            if len(distinct) > 1:
-                d = hpp.setdefault(name, {"requests": set(), "values": set()})
-                d["requests"].add(uid)
-                d["values"].update(distinct[:5])
+    identical = _identical_groups(per_req)
+    hpp = _hpp_groups(per_req)
 
     # cross-link: rule 921180 detections per parameter name
     hpp_rule: dict[str, set] = collections.defaultdict(set)
@@ -571,41 +627,55 @@ def _breakdown_groups(alerts: list[dict]) -> list[dict]:
     return [groups[k] for k in order]
 
 
-def request_evidence(pid: int, uid: str) -> dict:
-    """Reconstruct as much as possible about a request from alert evidence."""
-    alerts = db.crs_request_alerts(pid, uid)
-    body = None
-    params: list[dict] = []
-    seen_params: dict[str, dict] = {}
+def _param_entry(seen_params: dict, name: str) -> dict:
+    return seen_params.setdefault(name, {"name": name, "values": [],
+                                         "rules": set(), "instances": 0})
+
+
+def _param_of_target(tgt: str) -> str | None:
+    """Parameter name a target points at (None when not a parameter target)."""
+    if tgt.startswith("TX:paramcounter_ARGS_NAMES:"):
+        # 921180 HPP detections point at the offending parameter name
+        return tgt.split("ARGS_NAMES:", 1)[1]
+    if ":" in tgt and not tgt.startswith(("REQUEST_COOKIES", "TX:", "REQUEST_BODY")):
+        return tgt.split(":", 1)[1]
+    return None
+
+
+def _body_from_alerts(alerts: list[dict], seen_params: dict) -> str | None:
+    """The raw urlencoded body (from a 920273 REQUEST_BODY data field)."""
     body_alert = next((a for a in alerts if (bd := body_from_data(a["data"])) is not None), None)
-    if body_alert is not None:
-        body = body_from_data(body_alert["data"])
-        for name, value in parse_urlencoded(body):
-            entry = seen_params.setdefault(name, {"name": name, "values": [],
-                                                   "rules": set(), "instances": 0})
-            entry["values"].append(value)
-            entry["instances"] += 1
+    if body_alert is None:
+        return None
+    body = body_from_data(body_alert["data"])
+    for name, value in parse_urlencoded(body):
+        entry = _param_entry(seen_params, name)
+        entry["values"].append(value)
+        entry["instances"] += 1
+    return body
+
+
+def _param_alert_evidence(alerts: list[dict], seen_params: dict) -> None:
+    """Per-parameter values and rule attribution, from alert evidence."""
     for a in alerts:
         # per-parameter evidence, e.g. "ARGS:op=Save and continue"
         if a["target"].startswith(("ARGS:", "ARGS_NAMES:")) and a["full_value"] is not None \
                 and a["data"] and not a["data"].startswith("Matched Data"):
-            name = a["target"].split(":", 1)[1]
-            entry = seen_params.setdefault(name, {"name": name, "values": [],
-                                                  "rules": set(), "instances": 0})
+            entry = _param_entry(seen_params, a["target"].split(":", 1)[1])
             if a["full_value"] not in entry["values"]:
                 entry["values"].append(a["full_value"])
         # rule attribution per param: rule fired on this param
-        tgt = a["target"]
-        name = None
-        if tgt.startswith("TX:paramcounter_ARGS_NAMES:"):
-            # 921180 HPP detections point at the offending parameter name
-            name = tgt.split("ARGS_NAMES:", 1)[1]
-        elif ":" in tgt and not tgt.startswith(("REQUEST_COOKIES", "TX:", "REQUEST_BODY")):
-            name = tgt.split(":", 1)[1]
+        name = _param_of_target(a["target"])
         if name:
-            entry = seen_params.setdefault(name, {"name": name, "values": [],
-                                                  "rules": set(), "instances": 0})
-            entry["rules"].add(a["rule_id"])
+            _param_entry(seen_params, name)["rules"].add(a["rule_id"])
+
+
+def request_evidence(pid: int, uid: str) -> dict:
+    """Reconstruct as much as possible about a request from alert evidence."""
+    alerts = db.crs_request_alerts(pid, uid)
+    seen_params: dict[str, dict] = {}
+    body = _body_from_alerts(alerts, seen_params)
+    _param_alert_evidence(alerts, seen_params)
     params = [{"name": p["name"], "values": p["values"], "rules": sorted(p["rules"]),
                "instances": p["instances"] or len(p["values"])}
               for _, p in sorted(seen_params.items())]
@@ -704,18 +774,7 @@ def label_summary(pid: int) -> dict:
 
 def alerts_for_pattern(pid: int, kind: str, value: str) -> list[dict]:
     """Alert rows matching a generalizable verdict pattern (all rules)."""
-    if kind == "combo":
-        uri, target = value.split("\t", 1)
-        match = lambda a: (a["uri"] == uri or uri_pattern(a["uri"]) == uri) \
-                           and a["target"] == target
-    elif kind == "param":
-        match = lambda a: a["target"] in (f"ARGS:{value}", f"ARGS_NAMES:{value}")
-    elif kind == "payload":
-        def match(a):
-            v = a["full_value"] if a["full_value"] is not None else a["matched_value"]
-            return v == value
-    else:
-        raise ValueError(f"unknown verdict kind: {kind}")
+    match = _pattern_matcher(kind, value)
     return [a for a in db.crs_alerts_iter(pid) if match(a)]
 
 
@@ -789,6 +848,44 @@ def hotspots(pid: int) -> list[dict]:
     return out
 
 
+def _custom_rule_endpoints(r: dict, crs_by_endpoint, crs_reqs_by_endpoint) -> list[dict]:
+    """Per endpoint: the custom rule's alerts vs the CRS evidence there."""
+    return [{"endpoint": ep, "alerts": n,
+             "crs_alerts": crs_by_endpoint.get(ep, 0),
+             "crs_reqs": len(crs_reqs_by_endpoint.get(ep, ()))}
+            for ep, n in r["endpoints"].most_common()]
+
+
+def _custom_rule_risk(reqs: set, crs_by_uid: dict, scores: dict,
+                      threshold: int) -> tuple[int, int, int, int]:
+    """What does the rule fire ON? (tp_alerts, tp_reqs, susp_reqs, blocked_reqs)
+
+    Requests carrying TP/suspicious CRS alerts, or blocked requests with
+    unreviewed mass (blind spot not yet measured). Fully FP-confirmed
+    requests are fine — judged noise."""
+    tp_alerts = tp_reqs = susp_reqs = blocked_reqs = 0
+    for uid in reqs:
+        alerts = crs_by_uid.get(uid, ())
+        tp = [a for a in alerts if a["label"] in (TP, SUSP)]
+        tp_alerts += len(tp)
+        if any(a["label"] == TP for a in tp):
+            tp_reqs += 1
+        elif any(a["label"] == SUSP for a in tp):
+            susp_reqs += 1
+        elif (scores.get(uid, 0) >= threshold
+              and any(a["label"] is None for a in alerts)):
+            blocked_reqs += 1
+    return tp_alerts, tp_reqs, susp_reqs, blocked_reqs
+
+
+def _custom_rule_verdict(tp_reqs: int, susp_reqs: int, blocked_reqs: int) -> str:
+    if tp_reqs or susp_reqs:
+        return "red"      # covering real attacks — the custom rule is wrong
+    if blocked_reqs:
+        return "amber"    # unmeasured blind spot, review owed
+    return "green"         # only FP-confirmed or clean traffic
+
+
 def custom_rules(pid: int, threshold: int = 5) -> list[dict]:
     """The analyst's own (900-series) rules, judged against the CRS evidence.
 
@@ -827,55 +924,28 @@ def custom_rules(pid: int, threshold: int = 5) -> list[dict]:
 
     out = []
     for rid, r in sorted(rules.items()):
-        eps = []
-        for ep, n in r["endpoints"].most_common():
-            eps.append({"endpoint": ep, "alerts": n,
-                        "crs_alerts": crs_by_endpoint.get(ep, 0),
-                        "crs_reqs": len(crs_reqs_by_endpoint.get(ep, ()))})
-        # what does the rule fire ON? requests carrying TP/suspicious CRS
-        # alerts, or blocked requests with unreviewed mass (blind spot not
-        # yet measured). Fully FP-confirmed requests are fine — judged noise.
-        tp_alerts = tp_reqs = susp_reqs = blocked_reqs = 0
-        for uid in r["reqs"]:
-            alerts = crs_by_uid.get(uid, ())
-            tp = [a for a in alerts if a["label"] in (TP, SUSP)]
-            tp_alerts += len(tp)
-            if any(a["label"] == TP for a in tp):
-                tp_reqs += 1
-            elif any(a["label"] == SUSP for a in tp):
-                susp_reqs += 1
-            elif (scores.get(uid, 0) >= threshold
-                  and any(a["label"] is None for a in alerts)):
-                blocked_reqs += 1
-        if tp_reqs or susp_reqs:
-            verdict = "red"
-        elif blocked_reqs:
-            verdict = "amber"
-        else:
-            verdict = "green"
+        eps = _custom_rule_endpoints(r, crs_by_endpoint, crs_reqs_by_endpoint)
+        tp_alerts, tp_reqs, susp_reqs, blocked_reqs = _custom_rule_risk(
+            r["reqs"], crs_by_uid, scores, threshold)
         out.append({**r, "reqs": len(r["reqs"]), "endpoints": eps,
                     "tp_alerts": tp_alerts, "tp_reqs": tp_reqs,
                     "susp_reqs": susp_reqs, "blocked_reqs": blocked_reqs,
-                    "verdict": verdict})
+                    "verdict": _custom_rule_verdict(tp_reqs, susp_reqs, blocked_reqs)})
     out.sort(key=lambda x: -x["alerts"])
     return out
 
 
-def coverage_gaps(pid: int, threshold: int = 5) -> list[dict]:
-    """Endpoints where the analyst's own rules fire, judged tuple by tuple.
-
-    For each such endpoint: the FP mass still scored by CRS, split into the
-    tuples on the same endpoint that no custom rule's request ever touches.
-    When a covered endpoint keeps scoring, the exclusion it carries is too
-    narrow — or it is a monitor that silences nothing. Endpoints where a
-    custom rule fires on a TP/suspicious request come first: that is the
-    wrong-custom-rule case, a live blind spot."""
-    covered_eps: dict[str, set] = collections.defaultdict(set)   # ep -> custom reqs
+def _covered_endpoints(pid: int) -> dict[str, set]:
+    """endpoint pattern -> requests a custom rule fired on."""
+    covered_eps: dict[str, set] = collections.defaultdict(set)
     for a in db.alerts_iter(pid):
         if is_custom_rule(a["rule_id"]):
             covered_eps[uri_pattern(a["uri"])].add(a["unique_id"])
+    return covered_eps
 
-    # tuple stats per endpoint (CRS only)
+
+def _endpoint_stats(pid: int, covered_eps: dict) -> dict[str, dict]:
+    """CRS alert stats per endpoint pattern, custom-rule coverage included."""
     ep_stats: dict[str, dict] = {}
     for a in db.crs_alerts_iter(pid):
         ep = uri_pattern(a["uri"])
@@ -894,19 +964,38 @@ def coverage_gaps(pid: int, threshold: int = 5) -> list[dict]:
         if a["unique_id"] in covered_eps.get(ep, ()):
             s["covered_alerts"] += 1
             s["covered_mass"] += a["points"]
+    return ep_stats
 
-    # tuple-level coverage within each endpoint
+
+def _tuple_stats(pid: int, covered_eps: dict) -> dict[str, dict]:
+    """(endpoint, target) tuples: mass and whether a custom-rule request
+    ever touches the endpoint."""
     tuple_stats: dict[str, dict] = collections.defaultdict(
         lambda: {"mass": 0, "covered": False})
     for a in db.crs_alerts_iter(pid):
         ep = uri_pattern(a["uri"])
-        key = f"{ep}\t{a['target']}"
-        t = tuple_stats[key]
+        t = tuple_stats[f"{ep}\t{a['target']}"]
         t["mass"] += a["points"]
         if a["unique_id"] in covered_eps.get(ep, ()):
             t["covered"] = True
+    return tuple_stats
+
+
+def coverage_gaps(pid: int, threshold: int = 5) -> list[dict]:
+    """Endpoints where the analyst's own rules fire, judged tuple by tuple.
+
+    For each such endpoint: the FP mass still scored by CRS, split into the
+    tuples on the same endpoint that no custom rule's request ever touches.
+    When a covered endpoint keeps scoring, the exclusion it carries is too
+    narrow — or it is a monitor that silences nothing. Endpoints where a
+    custom rule fires on a TP/suspicious request come first: that is the
+    wrong-custom-rule case, a live blind spot."""
+    covered_eps = _covered_endpoints(pid)
+    ep_stats = _endpoint_stats(pid, covered_eps)
+    tstats = _tuple_stats(pid, covered_eps)
+
     for ep, s in ep_stats.items():
-        for key, t in tuple_stats.items():
+        for key, t in tstats.items():
             if key.startswith(ep + "\t"):
                 s["tuples"] += 1
                 if t["covered"]:

@@ -75,3 +75,30 @@ def test_pivot(pid):
     assert keys["union select from users"]["n"] == 1064
     # 5 SQLi rules x152 (no libinjection on the * variant) + 920273 (152)
     assert keys["union select * from users"]["n"] == 912
+
+
+def test_value_uids(pid):
+    # every request carrying the SQLi probe in rule 942100's cluster
+    uids = analysis.value_uids(pid, 942100, "union select from users")
+    assert len(uids) == 152
+    # a value that occurs nowhere labels nothing
+    assert analysis.value_uids(pid, 942100, "no such payload") == []
+
+
+def test_signature_siblings(pid):
+    # the search/node SQLi probe: 152 requests share the exact
+    # (rule, uri, target, value) signature — the anchor's siblings are the rest
+    alerts = list(db.crs_alerts_iter(pid, 942100))
+    anchor = next(a for a in alerts
+                  if a["uri"] == "/drupal/index.php/search/node"
+                  and a["target"] == "ARGS:keys"
+                  and a["full_value"] == "union select from users")
+    sib = analysis.signature_siblings(pid, anchor["unique_id"], 942100,
+                                      "ARGS:keys", "union select from users")
+    assert len(sib) == 151
+    assert all(s["unique_id"] != anchor["unique_id"] for s in sib)
+    # every sibling carries its derived verdict and stats
+    assert all(s["label"] and "verdict" in s["stats"] for s in sib)
+    # a value filter no sibling matches leaves none
+    assert analysis.signature_siblings(pid, anchor["unique_id"], 942100,
+                                       "ARGS:keys", "a different value") == []
