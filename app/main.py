@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import time
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -16,11 +17,12 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from . import analysis, db, kb
-from .parsers import caddy_apps, ingest, ingest_caddy, is_caddy_log
+from .parsers import caddy_apps, ingest, ingest_caddy, is_caddy_log, parse_access_line
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DEMO_DIR = os.path.join(os.path.dirname(APP_DIR), "demo")
-STAGING_DIR = os.path.join(os.path.dirname(APP_DIR), ".staging")
+STAGING_DIR = os.environ.get(
+    "FPWB_STAGING_DIR", os.path.join(os.path.dirname(APP_DIR), ".staging"))
 
 app = FastAPI(title="CRS False-Positive Workbench")
 
@@ -41,6 +43,15 @@ async def form_validation_handler(request: Request, exc: RequestValidationError)
     return HTMLResponse(f"<h1>Invalid form submission</h1><p>{body}</p>",
                        status_code=422)
 templates = Jinja2Templates(directory=os.path.join(APP_DIR, "templates"))
+
+
+def _num(value):
+    """Thousands separator for big counts (12,961) — scores/ids stay plain."""
+    return f"{value:,}" if isinstance(value, int) and abs(value) >= 1000 else value
+
+
+templates.env.filters["num"] = _num
+
 app.mount("/static", StaticFiles(directory=os.path.join(APP_DIR, "static")), name="static")
 
 # schema migrations run once per process start (reload re-runs this), so an
@@ -48,13 +59,13 @@ app.mount("/static", StaticFiles(directory=os.path.join(APP_DIR, "static")), nam
 db.init_db()
 
 LABELS = [("false-positive", "False positive"), ("true-positive", "True positive"),
-          ("suspicious", "Suspicious"), (None, "Unreviewed")]
+          (None, "Unreviewed")]
 
 
 # ------------------------------------------------------------- helpers
 
 def ctx(request: Request, pid: int | None = None, **extra):
-    base = {"request": request, "labels": LABELS}
+    base = {"request": request, "labels": LABELS, "path": request.url.path}
     if pid is not None:
         base["project"] = db.get_project(pid)
         base["label_summary"] = analysis.label_summary(pid)
@@ -76,8 +87,18 @@ def _is_htmx(request: Request) -> bool:
     return request.headers.get("hx-request") == "true"
 
 
-def _cluster_ctx(pid: int, rid: int, threshold: int = 5) -> dict | None:
-    """Shared context for the cluster page and its HTMX partials."""
+def _cluster_exists(pid: int, rid: int) -> bool:
+    return next(db.crs_alerts_iter(pid, rid), None) is not None
+
+
+def _cluster_ctx(pid: int, rid: int, threshold: int = 5,
+                  show: str = "") -> dict | None:
+    """Shared context for the cluster page and its HTMX partials.
+
+    `show` keeps the payload/combo lists expanded across labeling actions:
+    it travels in the URL (?show=payloads) on GET and as a hidden form field
+    on the HTMX POSTs, so an in-place swap does not collapse the list the
+    analyst is working through."""
     detail = analysis.cluster_detail(pid, rid)
     if detail is None or not detail["n"]:
         return None
@@ -90,7 +111,9 @@ def _cluster_ctx(pid: int, rid: int, threshold: int = 5) -> dict | None:
             if (analysis.uri_pattern(a["uri"]), a["target"]) in detail["combo_keys"]:
                 same_sig.add(a["rule_id"])
     return {"rid": rid, "threshold": threshold, "detail": detail, "kb": kb_e,
-            "group_rules": sorted(same_sig)}
+            "summary": analysis.cluster_summary(detail, kb_e),
+            "group_rules": sorted(same_sig),
+            "show": show if show in ("payloads", "combos", "all") else ""}
 
 
 # ---------------------------------------------------------------- home
@@ -103,20 +126,23 @@ def home(request: Request):
 
 @app.post("/projects/create")
 async def create_project(request: Request, name: str = Form(...),
-                         access_log: UploadFile = File(...),
-                         error_log: UploadFile | None = File(None)):
+                         access_log: list[UploadFile] = File(...),
+                         error_log: list[UploadFile] | None = File(None)):
     """Create a project from uploaded logs.
 
-    Accepts the netnea pair (extended Apache access log + ModSecurity error
-    log) or Caddy JSON logs (Coraza WAF, one or more files) — the format is
-    detected per file and Caddy files are merged. A Caddy log serving
-    several apps goes to a host picker: one project, one app.
+    Accepts any number of log files — the drag & drop zone sends them all as
+    access_log, the no-JS form uses access_log + error_log. The format is
+    detected per file: Caddy JSON logs (Coraza WAF) are merged, and a netnea
+    Apache pair is split back into access vs error by content, so drop order
+    does not matter. A Caddy log serving several apps goes to a host picker:
+    one project, one app.
     """
-    access_text = _decode_log(await access_log.read())
-    error_text = ""
-    if error_log is not None and error_log.filename:
-        error_text = _decode_log(await error_log.read())
-    texts = [t for t in (access_text, error_text) if t and t.strip()]
+    texts = []
+    for uf in [*(access_log or []), *(error_log or [])]:
+        if uf.filename:
+            text = _decode_log(await uf.read())
+            if text.strip():
+                texts.append(text)
     if any(is_caddy_log(t) for t in texts):
         apps = caddy_apps(texts)
         if len(apps) > 1:
@@ -127,8 +153,23 @@ async def create_project(request: Request, name: str = Form(...),
         host = apps[0][0] if apps else None
         res = ingest_caddy(texts, host)
         return _finish_create(request, name, res, host)
+    access_text, error_text = _split_apache(texts)
     res = ingest(access_text, error_text)
     return _finish_create(request, name, res)
+
+
+def _split_apache(texts: list[str]) -> tuple[str, str]:
+    """Split non-Caddy files back into the Apache access log and the
+    ModSecurity error log by content (a line that parses as an access entry),
+    so files dropped in any order land on the right side of ingest()."""
+    access_parts, error_parts = [], []
+    for t in texts:
+        head = [l for l in t.splitlines() if l.strip()][:50]
+        if any(parse_access_line(l) is not None for l in head):
+            access_parts.append(t)
+        else:
+            error_parts.append(t)
+    return "\n".join(access_parts), "\n".join(error_parts)
 
 
 def _finish_create(request: Request, name: str, res, app_host=None):
@@ -179,6 +220,8 @@ def _sweep_staging(max_age_s: int = 24 * 3600):
     except OSError:
         return
     for e in entries:
+        if not e.endswith(".json"):
+            continue
         path = os.path.join(STAGING_DIR, e)
         try:
             if time.time() - os.path.getmtime(path) > max_age_s:
@@ -348,18 +391,29 @@ def _request_ctx(request: Request, pid: int, req: dict, sig_rule: int,
                         if v["kind"] == "payload" and v["value"] in values}
     return ctx(request, pid, req=req, evidence=evidence, siblings=siblings,
                sig_rule=sig_rule, sig_target=sig_target, sig_value=sig_value,
-               payload_verdicts=payload_verdicts, rstats=stats)
+               payload_verdicts=payload_verdicts, rstats=stats,
+               uri_pat=analysis.uri_pattern(req["uri"]))
 
 
-def _request_respond(request: Request, pid: int, uid: str):
-    """HTMX: re-render the request content in place; otherwise redirect back."""
+def _request_respond(request: Request, pid: int, uid: str, sig_rule: int = 0,
+                     sig_target: str = "", sig_value: str = ""):
+    """HTMX: re-render in place; otherwise redirect, preserving signature context."""
     if _is_htmx(request):
         req = db.get_request(pid, uid)
         if req is None:
             return HTMLResponse("Unknown request id", status_code=404)
-        c = _request_ctx(request, pid, req, 0, "", "")
+        c = _request_ctx(request, pid, req, sig_rule, sig_target, sig_value)
+        c["nav_oob"] = True   # also refresh the top-nav label counters (OOB)
         return templates.TemplateResponse(request, "partials/request_content.html", c)
-    return _redirect_back(request, f"/p/{pid}/req/{uid}")
+    fallback = f"/p/{pid}/req/{uid}"
+    if sig_rule and sig_target:
+        fallback += "?" + urlencode({"sig_rule": sig_rule, "sig_target": sig_target,
+                                     "sig_value": sig_value})
+    return _redirect_back(request, fallback)
+
+
+def _request_exists(pid: int, uid: str) -> bool:
+    return db.get_request(pid, uid) is not None
 
 
 @app.post("/p/{pid}/req/{uid}/label")
@@ -368,34 +422,103 @@ def label_request(pid: int, uid: str, request: Request,
                   propagate: bool = Form(False),
                   sig_rule: int = Form(0), sig_target: str = Form(""),
                   sig_value: str = Form("")):
-    """Whole-request convenience: labels ALL alerts of this request.
+    """Whole-request labeling, or signature-scoped labeling when propagating.
 
     For finer judgment use the per-match-group forms in the score breakdown —
     labeling one parameter does NOT confirm the others."""
+    if not _request_exists(pid, uid):
+        return HTMLResponse("Unknown request id", status_code=404)
     lab = _clean_label(label)
-    db.set_request_label(pid, uid, lab, note or None)
-    if propagate and lab and sig_rule and sig_target:
+    if propagate:
+        source = _signature_source(pid, uid, sig_rule, sig_target, sig_value)
+        if source is None:
+            return HTMLResponse("Unknown or incomplete signature", status_code=400)
         _propagate_signature_label(pid, uid, sig_rule, sig_target,
-                                   sig_value, lab, note or None)
-    return _request_respond(request, pid, uid)
+                                   sig_value, lab, note or None, source)
+    else:
+        db.set_request_label(pid, uid, lab, note or None)
+    return _request_respond(request, pid, uid, sig_rule, sig_target, sig_value)
+
+
+def _alert_value(alert: dict) -> str | None:
+    return alert["full_value"] if alert["full_value"] is not None else alert["matched_value"]
+
+
+def _signature_alert(pid: int, uid: str, rule_id: int, target: str, value: str):
+    want = value or None
+    return next((a for a in db.request_alerts(pid, uid)
+                 if a["rule_id"] == rule_id and a["target"] == target
+                 and (want is None or _alert_value(a) == want)), None)
+
+
+def _unreviewed(alerts: list[dict]) -> list[dict]:
+    """Broad labeling fills open judgments; it never erases an existing one."""
+    return [a for a in alerts if a["label"] is None]
+
+
+def _signature_source(pid: int, uid: str, sig_rule: int,
+                      sig_target: str, sig_value: str) -> str | None:
+    """Identify a complete signature action and its owning anchor."""
+    if not sig_rule or not sig_target:
+        return None
+    anchor = _signature_alert(pid, uid, sig_rule, sig_target, sig_value)
+    if anchor is None or not anchor["uri"]:
+        return None
+    key = json.dumps([sig_rule, anchor["uri"], sig_target, sig_value or None],
+                     ensure_ascii=False, separators=(",", ":"))
+    return f"signature:{key}"
+
+
+def _signature_owner(source: str | None) -> str:
+    """Ownership is rule/URI/target; value scopes only filter the action."""
+    if source is None or not source.startswith("signature:"):
+        return source or ""
+    try:
+        parts = json.loads(source.removeprefix("signature:"))
+        return json.dumps(parts[:3], ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return source
+
+
+def _signature_owned_alerts(alerts: list[dict], lab: str | None,
+                            source: str) -> list[dict]:
+    """Fill open alerts on labeling; clear only labels owned by the action."""
+    owner = _signature_owner(source)
+    if lab:
+        return [a for a in alerts
+                if a["label"] is None
+                or _signature_owner(a.get("label_source")) == owner]
+    return [a for a in alerts if _signature_owner(a.get("label_source")) == owner]
+
+
+def _signature_action_alerts(pid: int, uid: str, sig_rule: int,
+                             sig_target: str, sig_value: str,
+                             lab: str | None, source: str) -> list[dict]:
+    """Matching alerts on one request that this action may fill or clear."""
+    want = sig_value or None
+    alerts = [a for a in db.request_alerts(pid, uid)
+              if a["rule_id"] == sig_rule and a["target"] == sig_target]
+    if want is not None:
+        alerts = [a for a in alerts if _alert_value(a) == want]
+    return _signature_owned_alerts(alerts, lab, source)
 
 
 def _propagate_signature_label(pid: int, uid: str, sig_rule: int,
                                 sig_target: str, sig_value: str,
-                                lab: str, note: str | None) -> None:
-    """Propagate a signature verdict precisely: the same (rule, target, value)
-    alert group on each sibling request — never the sibling's other alerts."""
+                                lab: str | None, note: str | None,
+                                source: str) -> None:
+    """Fill or clear only alerts owned by this signature action.
+
+    Other targets and explicit judgments on the anchor or siblings are never touched.
+    """
     sibs = analysis.signature_siblings(pid, uid, sig_rule, sig_target,
                                         sig_value or None)
-    want = sig_value or None
-    for s in sibs:
-        alerts = [a for a in db.request_alerts(pid, s["unique_id"])
-                  if a["rule_id"] == sig_rule and a["target"] == sig_target]
-        if want is not None:
-            alerts = [a for a in alerts
-                      if (a["full_value"] if a["full_value"] is not None
-                          else a["matched_value"]) == want]
-        db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note)
+    target_uids = [uid, *(s["unique_id"] for s in sibs)]
+    for target_uid in target_uids:
+        alerts = _signature_action_alerts(pid, target_uid, sig_rule,
+                                          sig_target, sig_value, lab, source)
+        db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note,
+                                source if lab else None)
 
 
 @app.post("/p/{pid}/req/{uid}/label-group")
@@ -406,11 +529,13 @@ def label_alert_group_route(pid: int, uid: str, request: Request,
                              label: str = Form(...), note: str = Form("")):
     """Per-match-group verdict: label only this (rule, target, value) alert group
     on this request — the precise, parameter-scoped judgment unit."""
+    if not _request_exists(pid, uid):
+        return HTMLResponse("Unknown request id", status_code=404)
     lab = _clean_label(label)
     mv = None if matched_value == "" or matched_value == "None" else matched_value
     fv = None if full_value == "" or full_value == "None" else full_value
     db.label_alert_group(pid, uid, rule_id, target, mv, fv, lab, note or None)
-    return _request_respond(request, pid, uid)
+    return _request_respond(request, pid, uid, rule_id, target, fv or mv or "")
 
 
 # ------------------------------------------------------------ clusters
@@ -430,22 +555,25 @@ def clusters(request: Request, pid: int):
 
 
 @app.get("/p/{pid}/cluster/{rid}", response_class=HTMLResponse)
-def cluster_detail(request: Request, pid: int, rid: int, threshold: int = 5):
-    cctx = _cluster_ctx(pid, rid, threshold)
+def cluster_detail(request: Request, pid: int, rid: int, threshold: int = 5,
+                   show: str = ""):
+    cctx = _cluster_ctx(pid, rid, threshold, show)
     if cctx is None:
         return HTMLResponse("No alerts for this rule", status_code=404)
     return templates.TemplateResponse(request, "cluster_detail.html", ctx(request, pid, **cctx))
 
 
-def _cluster_respond(request: Request, pid: int, rid: int, threshold: int = 5):
+def _cluster_respond(request: Request, pid: int, rid: int, threshold: int = 5,
+                     show: str = ""):
     """After a labeling action: HTMX gets the re-rendered partial (in-place
     swap, scroll position preserved); plain POSTs get the redirect fallback."""
     if _is_htmx(request):
-        cctx = _cluster_ctx(pid, rid, threshold)
+        cctx = _cluster_ctx(pid, rid, threshold, show)
         if cctx is None:
             return HTMLResponse("No alerts for this rule", status_code=404)
-        return templates.TemplateResponse(request, "partials/cluster_content.html",
-                                          ctx(request, pid, **cctx))
+        c = ctx(request, pid, **cctx)
+        c["nav_oob"] = True   # also refresh the top-nav label counters (OOB)
+        return templates.TemplateResponse(request, "partials/cluster_content.html", c)
     return _redirect_back(request, f"/p/{pid}/cluster/{rid}")
 
 
@@ -466,73 +594,81 @@ def combo_alerts(request: Request, pid: int, rid: int, uri: str, target: str):
         n_requests=len(uids), is_pattern="{" in uri))
 
 
-@app.post("/p/{pid}/cluster/{rid}/bulk-label")
-def cluster_bulk_label(pid: int, rid: int, request: Request,
-                       label: str = Form(...), note: str = Form("")):
-    """Labels ALL alerts of the cluster (the whole-rule convenience)."""
-    lab = _clean_label(label)
-    alerts = analysis.alerts_for_cluster(pid, rid)
-    db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note or None)
-    return _cluster_respond(request, pid, rid)
+def _live_verdict(pid: int, kind: str, value: str) -> dict | None:
+    return next((v for v in db.verdicts(pid)
+                 if v["kind"] == kind and v["value"] == value), None)
 
 
-def _pattern_row_alerts(pid: int, alerts: list[dict], pattern: str,
-                        lab: str | None) -> list[dict]:
-    """A pattern row is a broad brush: it only fills UNREVIEWED alerts — a
-    judgment already made on an individual request (a TP hiding in the group)
-    is never silently overwritten. Clearing the brush only undoes what it
-    filled: the alerts still carrying the pattern's recorded label. Anything
-    judged differently survives the clear."""
+def _broad_action_alerts(alerts: list[dict], lab: str | None,
+                         previous: dict | None) -> list[dict]:
+    """Select alerts owned by this pattern action, plus open alerts to fill.
+
+    Explicit judgments have NULL label_source and are never selected by a
+    pattern re-judgment or clear, even when their label matches the pattern.
+    """
+    if previous is None:
+        return _unreviewed(alerts) if lab else []
+    previous_source = f"verdict:{previous['id']}"
     if lab:
-        return [a for a in alerts if a["label"] is None]
-    prev = next((v for v in db.verdicts(pid)
-                 if v["kind"] == "combo" and v["value"] == pattern), None)
-    want = prev["label"] if prev else None
-    return [a for a in alerts if a["label"] == want]
+        return [a for a in alerts
+                if a["label"] is None or a.get("label_source") == previous_source]
+    return [a for a in alerts if a.get("label_source") == previous_source]
 
 
 def _combo_alerts_to_label(pid: int, rid: int, uri: str, target: str,
                            pattern: str, lab: str | None,
-                           apply_matches: bool) -> list[dict]:
+                           apply_matches: bool, previous: dict | None) -> list[dict]:
     """Which alerts a combo verdict touches.
 
-    A literal row is precise: it labels what it shows. With apply_matches the
-    verdict propagates to every alert with this (URI, target) under ANY rule."""
-    if apply_matches and lab:
-        return analysis.alerts_for_pattern(pid, "combo", pattern)
+    A row covering one literal URI is explicit: it labels what it shows.
+    Rows covering several literal URIs and propagated actions are broad:
+    they preserve explicit judgments instead of overwriting them."""
+    if apply_matches:
+        alerts = analysis.alerts_for_pattern(pid, "combo", pattern)
+        return _broad_action_alerts(alerts, lab, previous)
     alerts = analysis.alerts_for_combo(pid, rid, uri, target)
-    if "{" not in uri:
+    if len({a["uri"] for a in alerts}) <= 1:
         return alerts
-    return _pattern_row_alerts(pid, alerts, pattern, lab)
+    return _broad_action_alerts(alerts, lab, previous)
 
 
 @app.post("/p/{pid}/cluster/{rid}/label-combo")
 def cluster_label_combo(pid: int, rid: int, request: Request,
                         uri: str = Form(""), target: str = Form(""),
                         label: str = Form(...), note: str = Form(""),
-                        apply_matches: bool = Form(False)):
+                        apply_matches: bool = Form(False), show: str = Form("")):
     """Fine-grained labeling: label the alerts of one (URI, target) sub-split.
 
-    Records a generalizable COMBO verdict pattern. With apply_matches, the
-    verdict propagates to every alert with this (URI, target) under ANY rule.
-    Pattern rows ({id}-collapsed, query-stripped) are a broad brush: they only
-    fill UNREVIEWED alerts — a judgment already made on an individual request
-    (a TP hiding in the group) is never silently overwritten."""
+    Records a generalizable COMBO verdict pattern. New broad actions fill only
+    UNREVIEWED alerts. Re-judgment updates alerts owned by the previous pattern;
+    explicit judgments are preserved. Clearing withdraws the pattern and removes
+    only labels owned by it, within this rule or across ANY rule when propagated."""
+    if not _cluster_exists(pid, rid):
+        return HTMLResponse("No alerts for this rule", status_code=404)
     lab = _clean_label(label)
     pattern = f"{uri}\t{target}"
+    previous = _live_verdict(pid, "combo", pattern)
+    source = None
     if lab:
-        db.add_verdict(pid, "combo", pattern, lab, note or None)
-    alerts = _combo_alerts_to_label(pid, rid, uri, target, pattern, lab, apply_matches)
-    db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note or None)
-    return _cluster_respond(request, pid, rid)
+        verdict_id = db.add_verdict(pid, "combo", pattern, lab, note or None)
+        source = f"verdict:{verdict_id}"
+    alerts = _combo_alerts_to_label(pid, rid, uri, target, pattern, lab,
+                                    apply_matches, previous)
+    db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note or None, source)
+    if lab is None and previous is not None:
+        db.delete_verdict(pid, previous["id"])
+    return _cluster_respond(request, pid, rid, show=show)
 
 
 def _value_alerts_to_label(pid: int, rid: int, value: str, kind: str,
-                           lab: str | None, apply_matches: bool) -> list[dict]:
+                           lab: str | None, apply_matches: bool,
+                           previous: dict | None) -> list[dict]:
     """Which alerts a payload/param verdict touches: the cluster's alerts, or
-    with apply_matches every occurrence under ANY rule."""
-    if apply_matches and lab:
-        return analysis.alerts_for_pattern(pid, kind, value)
+    with apply_matches the open and previously pattern-owned occurrences under
+    ANY rule. Clear removes only labels owned by the withdrawn pattern."""
+    if apply_matches:
+        alerts = analysis.alerts_for_pattern(pid, kind, value)
+        return _broad_action_alerts(alerts, lab, previous)
     if kind == "param":
         wanted = (f"ARGS:{value}", f"ARGS_NAMES:{value}")
         return [a for a in db.alerts_iter(pid, rid) if a["target"] in wanted]
@@ -544,7 +680,7 @@ def cluster_label_value(pid: int, rid: int, request: Request,
                         value: str = Form(""),
                         label: str = Form(...), note: str = Form(""),
                         apply_matches: bool = Form(False),
-                        as_param: bool = Form(False)):
+                        as_param: bool = Form(False), show: str = Form("")):
     """Fine-grained labeling: label the alerts carrying one payload value.
 
     Two scopes:
@@ -553,25 +689,37 @@ def cluster_label_value(pid: int, rid: int, request: Request,
       the whole parameter — ARGS:<name> and ARGS_NAMES:<name> — because FPing
       'fields[]' means 'this parameter is benign', which must cover its value
       alerts too, not just the name echo.
-    With apply_matches, either scope propagates across ALL rules."""
+    New broad actions fill only unreviewed matches. Re-judgment updates only
+    alerts owned by the previous pattern; explicit judgments are preserved.
+    Clearing withdraws the pattern and removes only its owned labels."""
+    if not _cluster_exists(pid, rid):
+        return HTMLResponse("No alerts for this rule", status_code=404)
     lab = _clean_label(label)
     kind = "param" if as_param else "payload"
+    previous = _live_verdict(pid, kind, value)
+    source = None
     if lab:
-        db.add_verdict(pid, kind, value, lab, note or None)
-    alerts = _value_alerts_to_label(pid, rid, value, kind, lab, apply_matches)
-    db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note or None)
-    return _cluster_respond(request, pid, rid)
+        verdict_id = db.add_verdict(pid, kind, value, lab, note or None)
+        source = f"verdict:{verdict_id}"
+    alerts = _value_alerts_to_label(pid, rid, value, kind, lab,
+                                    apply_matches, previous)
+    db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note or None, source)
+    if lab is None and previous is not None:
+        db.delete_verdict(pid, previous["id"])
+    return _cluster_respond(request, pid, rid, show=show)
 
 
 # -------------------------------------------------------------- hotspots
 
 @app.get("/p/{pid}/hotspots", response_class=HTMLResponse)
-def hotspots(request: Request, pid: int, threshold: int = 5):
+def hotspots(request: Request, pid: int, threshold: int = 5, show: str = ""):
     """The tuning worklist: (endpoint, target) tuples by CRS alert mass,
     with the analyst's own custom-rule coverage."""
     return templates.TemplateResponse(request, "hotspots.html", ctx(
-        request, pid, rows=analysis.hotspots(pid),
-        gaps=analysis.coverage_gaps(pid, threshold)))
+        request, pid, rows=analysis.hotspots(pid, threshold),
+        gaps=analysis.coverage_gaps(pid, threshold),
+        threshold=threshold,
+        show=show if show == "all" else ""))
 
 
 # -------------------------------------------------------------- your rules
@@ -586,15 +734,35 @@ def custom_rules(request: Request, pid: int, threshold: int = 5):
         gaps=analysis.coverage_gaps(pid, threshold), threshold=threshold))
 
 
+# ----------------------------------------------------------- correlate
+
+@app.get("/p/{pid}/correlate", response_class=HTMLResponse)
+def correlate(request: Request, pid: int, kind: str = "value", value: str = "",
+              target: str = "", threshold: int = 5):
+    """The 'Correlate' pivot: every request sharing one value (IP, payload,
+    endpoint pattern, (endpoint, target) combo, target) — reached from any
+    pivotable value on the request / cluster / hotspots pages."""
+    rep = analysis.correlate(pid, kind, value, target, threshold)
+    if rep is None:
+        return HTMLResponse("Nothing to correlate — give a value (?kind=…&value=…)",
+                            status_code=400)
+    return templates.TemplateResponse(request, "correlate.html", ctx(
+        request, pid, rep=rep, threshold=threshold))
+
+
 # --------------------------------------------------------------- hunt
 
 @app.get("/p/{pid}/hunt", response_class=HTMLResponse)
 def hunt(request: Request, pid: int, dim: str = "target", q: str = "",
          view: str = "pivot", threshold: int = 5):
+    if view not in ("pivot", "outliers", "duplicates", "ips"):
+        return HTMLResponse("Unknown hunt view", status_code=400)
+    if view == "pivot" and dim not in analysis.DIMENSIONS:
+        return HTMLResponse("Unknown pivot dimension", status_code=400)
     return templates.TemplateResponse(request, "hunt.html", ctx(
         request, pid,
         dims=analysis.DIMENSIONS, dim=dim, q=q, view=view,
-        pivot=analysis.pivot(pid, dim, q or None) if view == "pivot" else [],
+        pivot=analysis.pivot(pid, dim, q or None, threshold) if view == "pivot" else [],
         outliers=analysis.outliers(pid) if view == "outliers" else [],
         dups=analysis.duplicates_report(pid) if view == "duplicates" else None,
         ips=analysis.ip_overview(pid, threshold) if view == "ips" else [],

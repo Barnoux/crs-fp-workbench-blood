@@ -9,13 +9,14 @@ judgment knowledge in app/kb.py overlays it; curated facts win over
 generated ones, and a curated entry for a rule the CRS no longer
 contains is an error, not silence — the KB must not go stale unnoticed.
 """
-import subprocess
+import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools.generate_kb import extract_rules, sibling_families, generate_module  # noqa: E402
+from tools.generate_kb import (extract_rules, sibling_families, generate_module,  # noqa: E402
+                               main as generator_main)
 
 MINI_RULES = """
 # comment line
@@ -93,3 +94,102 @@ def test_curated_kb_covers_live_crs_rules():
         "The CRS retired or renumbered them — update the curated knowledge or regenerate "
         "against the ruleset your logs actually ran."
     )
+
+
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _strings(key)
+            yield from _strings(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _strings(item)
+
+
+def test_curated_rule_references_are_live():
+    """Sibling lists and prose may not send the analyst to retired rules."""
+    from app import kb, kb_generated
+
+    mentioned = set()
+    for entry in kb.CURATED.values():
+        mentioned.update(entry.get("siblings", []))
+        for text in _strings(entry):
+            mentioned.update(int(rid) for rid in re.findall(r"(?<!\d)(9\d{5})(?!\d)", text))
+    missing = sorted(mentioned - set(kb_generated.RULES))
+    assert not missing, f"curated knowledge references retired rules: {missing}"
+
+
+def test_curated_pl_claims_match_generated_facts():
+    from app import kb, kb_generated
+
+    patterns = (r"(9\d{5})\s*\(PL(\d)", r"(9\d{5})\s+is the PL(\d)",
+                r"(9\d{5})\s+at PL(\d)")
+    wrong = []
+    for entry in kb.CURATED.values():
+        for text in _strings(entry):
+            for pattern in patterns:
+                for rid, claimed in re.findall(pattern, text):
+                    fact = kb_generated.RULES.get(int(rid))
+                    if fact is None:
+                        continue  # the reference test reports retired ids
+                    actual = fact["pl"]
+                    if actual != int(claimed):
+                        wrong.append((int(rid), int(claimed), actual))
+    assert not wrong, f"curated PL claims contradict generated facts: {wrong}"
+
+    # Regression for the multipart entries that once described Range requests.
+    for rid in (920120, 920121):
+        assert kb_generated.RULES[rid]["name"] in kb.CURATED[rid]["detects"]
+
+
+def test_extract_includes_response_files_and_later_files_win(tmp_path):
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    (rules / "REQUEST-942-TEST.conf").write_text(MINI_RULES)
+    (rules / "RESPONSE-942-TEST.conf").write_text("""
+SecRule RESPONSE_BODY "@rx y" \\
+    "id:942430,phase:4,msg:'Response wins',severity:'WARNING',\\
+    tag:'attack-sqli',tag:'paranoia-level/4'"
+SecRule RESPONSE_BODY "@rx z" \\
+    "id:942499,phase:4,msg:'It\\'s escaped',severity:'NOTICE'"
+""")
+
+    facts = extract_rules(rules)
+
+    assert facts[942430]["name"] == "Response wins"  # RESPONSE sorts after REQUEST
+    assert facts[942499]["name"] == "It's escaped"
+
+
+def test_generator_main_exit_codes_and_stdout(tmp_path, capsys):
+    assert generator_main(["generate_kb.py"]) == 2
+    capsys.readouterr()
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert generator_main(["generate_kb.py", str(empty)]) == 2
+    capsys.readouterr()
+
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    (rules / "REQUEST-942-TEST.conf").write_text(MINI_RULES)
+    assert generator_main(["generate_kb.py", "--stdout", str(rules)]) == 0
+    assert "RULES: dict[int, dict]" in capsys.readouterr().out
+
+
+def test_generator_main_write_mode_uses_generated_target(tmp_path, monkeypatch, capsys):
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    (rules / "REQUEST-942-TEST.conf").write_text(MINI_RULES)
+    written = {}
+
+    def fake_write_text(path, text, **kwargs):
+        written["path"] = path
+        written["text"] = text
+        return len(text)
+
+    monkeypatch.setattr(Path, "write_text", fake_write_text)
+    assert generator_main(["generate_kb.py", str(rules)]) == 0
+    assert written["path"] == Path(__file__).resolve().parents[1] / "app" / "kb_generated.py"
+    assert "RULES: dict[int, dict]" in written["text"]
+    assert "rules ->" in capsys.readouterr().out

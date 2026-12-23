@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Requests — {{ project.name }}{% endblock %}
 {% block content %}
-<h1>Requests <span class="small">({{ total }} matching, showing {{ rows|length }})</span></h1>
+<h1>Requests <span class="small">({{ total | num }} matching, showing {{ rows|length }})</span></h1>
 
 <div class="filterbar card">
   <form method="get" action="/p/{{ project.id }}/requests">
@@ -12,7 +12,6 @@
         <option value="false-positive" {% if label == 'false-positive' %}selected{% endif %}>confirmed clean</option>
         <option value="partial" {% if label == 'partial' %}selected{% endif %}>partial</option>
         <option value="true-positive" {% if label == 'true-positive' %}selected{% endif %}>true positive</option>
-        <option value="suspicious" {% if label == 'suspicious' %}selected{% endif %}>suspicious</option>
         <option value="unreviewed" {% if label == 'unreviewed' %}selected{% endif %}>unreviewed</option>
       </select>
     </label>
@@ -21,9 +20,13 @@
   </form>
 </div>
 
+<div class="table-scroll">
 <table>
+  <thead>
   <tr><th class="num">Score</th><th>Method</th><th>URI</th><th class="num">Status</th>
       <th>Label</th><th>Unique ID</th><th>Timestamp</th></tr>
+  </thead>
+  <tbody>
   {% for r in rows %}
   <tr>
     <td class="num"><b>{{ r.score_in }}</b></td>
@@ -42,5 +45,7 @@
     <td class="small">{{ r.ts }}</td>
   </tr>
   {% endfor %}
+  </tbody>
 </table>
+</div>
 {% endblock %}

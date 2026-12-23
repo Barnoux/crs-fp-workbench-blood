@@ -8,6 +8,28 @@ full POST → redirect → page reload → the page jumps to the top — exactly
 the in-place-swap fix was meant to prevent. These tests pin the self-contained
 setup: htmx served locally, no CDN references anywhere, and the scroll-keeper
 fallback in place."""
+from html.parser import HTMLParser
+
+
+class _LabelFormParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.forms = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "form":
+            return
+        attributes = dict(attrs)
+        action = attributes.get("hx-post", attributes.get("action", ""))
+        if "/label" in action:
+            self.forms.append(attributes)
+
+
+def _assert_label_forms_disable_while_inflight(body):
+    parser = _LabelFormParser()
+    parser.feed(body)
+    assert parser.forms
+    assert all(form.get("hx-disabled-elt") == "find button" for form in parser.forms)
 
 
 def test_htmx_served_locally():
@@ -22,8 +44,8 @@ def test_htmx_served_locally():
     assert "htmx" in r.text[:2000]
 
 
-def test_base_template_has_no_cdn_references(client_with_demo):
-    client, pid = client_with_demo
+def test_base_template_has_no_cdn_references(client_with_shared_demo):
+    client, pid = client_with_shared_demo
     r = client.get(f"/p/{pid}/cluster/942100")
     assert r.status_code == 200
     body = r.text
@@ -33,10 +55,10 @@ def test_base_template_has_no_cdn_references(client_with_demo):
     assert '<script src="/static/chart.umd.min.js">' in body
 
 
-def test_scroll_keeper_present(client_with_demo):
+def test_scroll_keeper_present(client_with_shared_demo):
     """The no-htmx fallback (plain POST → 303 → reload) must restore the scroll
     position instead of jumping to the top."""
-    client, pid = client_with_demo
+    client, pid = client_with_shared_demo
     r = client.get(f"/p/{pid}/cluster/942100")
     body = r.text
     assert "fpwb-scroll:" in body            # remembers scroll on POST
@@ -45,21 +67,25 @@ def test_scroll_keeper_present(client_with_demo):
     assert "htmx:afterSwap" in body
 
 
-def test_inflight_feedback_present(client_with_demo):
+def test_inflight_feedback_present(client_with_shared_demo):
     """Applying a verdict answers instantly: a progress bar runs during htmx
-    requests and the form disables itself (no double submits)."""
-    client, pid = client_with_demo
+    requests and every labeling form disables itself (no double submits)."""
+    import re
+
+    client, pid = client_with_shared_demo
     r = client.get(f"/p/{pid}/cluster/942100")
     body = r.text
     assert 'id="fpwb-busy"' in body            # thin top progress bar
     assert "htmx:beforeRequest" in body        # bar switches on
     assert "htmx:afterRequest" in body         # bar switches off
-    # every labeling form disables its button while its request is in flight
-    assert body.count('hx-disabled-elt="find button"') >= 3
-    r2 = client.get(f"/p/{pid}/hunt?view=ips")
-    assert "127.0.0.1" in r2.text
-    assert "label-ip" not in r2.text        # the IP shortcut is removed
-    r3 = client.get(f"/p/{pid}/requests?score=ge:93")
-    assert 'hx-disabled-elt="find button"' in r3.text or r3.status_code == 200
+    _assert_label_forms_disable_while_inflight(body)
+
+    # The request detail has the same double-submit protection.
+    listing = client.get(f"/p/{pid}/requests", params={"score": "ge:93"})
+    match = re.search(rf'href="/p/{pid}/req/([A-Za-z0-9_-]+)"', listing.text)
+    assert match
+    detail = client.get(f"/p/{pid}/req/{match.group(1)}")
+    assert detail.status_code == 200
+    _assert_label_forms_disable_while_inflight(detail.text)
 
 

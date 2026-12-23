@@ -255,9 +255,10 @@ def _combo_rows(s: dict, x_combos: dict, known: dict, rule_id: int) -> list[dict
             "labels": dict(s["combo_labels"][(u, t)]),
             "verdict": known.get(("combo", f"{u}\t{t}")),
             "x_reqs": len(x["reqs"]), "x_rules": other_rules,
-            # a pattern row covers N literal URIs — show what is inside
+            # a pattern row covers N literal URIs — the dropdown lists them
             "n_uris": len(exact),
             "uri_examples": exact[:3],
+            "uri_list": exact[:100],
         })
     return rows
 
@@ -266,9 +267,9 @@ def cluster_detail(pid: int, rule_id: int,
                    all_alerts: list[dict] | None = None) -> dict | None:
     """Cluster facts + payload hunt + sub-splits + residual evidence.
 
-    `all_alerts`: the project's full alert list, prefetched by the caller
-    (scope_ladder) so one labeling action does not re-query the DB several
-    times. When omitted the alerts are fetched here (same behaviour)."""
+    `all_alerts`: the project's full alert list, prefetched by callers that
+    analyze several clusters without re-querying the DB each time. When omitted
+    the alerts are fetched here (same behaviour)."""
     alerts = _cluster_alerts(pid, rule_id, all_alerts)
     if not alerts:
         return None
@@ -416,14 +417,6 @@ def deleted_verdicts_with_coverage(pid: int) -> list[dict]:
     return out
 
 
-def ip_uids(pid: int, ip: str) -> list[str]:
-    """All requests from a source IP — labeling scope."""
-    with db.get_db() as conn:
-        return [r["unique_id"] for r in conn.execute(
-            "SELECT unique_id FROM requests WHERE project_id=? AND client_ip=?"
-            " ORDER BY score_in DESC, id", (pid, ip))]
-
-
 def _ip_alert_counts(pid: int, stats: dict) -> None:
     """Attribute each alert to its request's source IP, in place."""
     alerts_per_uid = collections.Counter()
@@ -437,10 +430,10 @@ def _ip_alert_counts(pid: int, stats: dict) -> None:
 
 
 def ip_overview(pid: int, threshold: int = 5) -> list[dict]:
-    """Per source IP: request/alert/score mass and label status.
+    """Per-source-IP analytics: request/alert/score mass and label status.
 
-    Known-good IPs (office NAT, uptime monitors, the site owner) can be
-    labeled in one action — but note the demo dataset is all 127.0.0.1.
+    IPs are not identities and have no labeling shortcut; every alert is
+    judged through the same alert/payload/combo workflows as any other traffic.
     """
     stats: dict[str, dict] = {}
     derived = request_stats(pid)
@@ -584,28 +577,224 @@ DIMENSIONS = {
 }
 
 
-def pivot(pid: int, dimension: str, q: str | None = None) -> list[dict]:
-    """Group alerts by a dimension, optionally filtered by substring."""
+def _pivot_label_fn(dimension: str):
+    """Return the grouping key function, falling back to rule id."""
     if dimension not in DIMENSIONS:
         dimension = "rule_id"
-    label_fn = DIMENSIONS[dimension][1]
-    counter = collections.Counter()
-    mass = collections.Counter()
-    reqs = collections.defaultdict(set)
-    n_alerts = 0
+    if dimension == "uri":
+        return lambda a: uri_pattern(a["uri"])
+    return DIMENSIONS[dimension][1]
+
+
+def _pivot_matches(a: dict, q: str | None) -> bool:
+    """Whether an alert carries the optional case-insensitive hunt text."""
+    if not q:
+        return True
+    text = (str(a["rule_id"]) + " " + (a["msg"] or "") + " " + (a["uri"] or "") + " " +
+            (a["target"] or "") + " " + (a["full_value"] or "") + " " +
+            (a["matched_value"] or ""))
+    return q.lower() in text.lower()
+
+
+def pivot(pid: int, dimension: str, q: str | None = None,
+          threshold: int = 5) -> list[dict]:
+    """Group alerts by a dimension, optionally filtered by substring.
+
+    Rows carry the same context as the hotspots worklist — label badges, FP
+    mass, WAF-blocked request count, the rules involved and a sample request —
+    so the hunt table can pivot/correlate exactly like the requests/clusters
+    pages. URI groups collapse to the endpoint pattern (ids/query stripped)."""
+    label_fn = _pivot_label_fn(dimension)
+    with db.get_db() as conn:
+        scores = {r["unique_id"]: r["score_in"] or 0 for r in conn.execute(
+            "SELECT unique_id, score_in FROM requests WHERE project_id=?", (pid,))}
+    groups: dict[str, dict] = {}
     for a in db.crs_alerts_iter(pid):
-        if q and q.lower() not in (a["msg"] + " " + a["uri"] + " " + a["target"] + " " +
-                                   (a["full_value"] or "") + " " + (a["matched_value"] or "")).lower():
+        if not _pivot_matches(a, q):
             continue
         key = label_fn(a)
-        counter[key] += 1
-        mass[key] += a["points"]
-        reqs[key].add(a["unique_id"])
-        n_alerts += 1
-    return [
-        {"key": k, "n": c, "mass": mass[k], "reqs": len(reqs[k])}
-        for k, c in counter.most_common()
-    ]
+        g = groups.setdefault(key, {
+            "n": 0, "mass": 0, "mass_fp": 0, "reqs": set(),
+            "labels": collections.Counter(), "rules": collections.Counter(),
+            "sample": a["unique_id"]})
+        g["n"] += 1
+        g["mass"] += a["points"]
+        if a["label"] == FP:
+            g["mass_fp"] += a["points"]
+        g["reqs"].add(a["unique_id"])
+        g["labels"][a["label"] or "unreviewed"] += 1
+        g["rules"][a["rule_id"]] += 1
+    out = []
+    for key, g in groups.items():
+        blocked = sum(1 for u in g["reqs"] if scores.get(u, 0) >= threshold)
+        out.append({
+            "key": key, "n": g["n"], "mass": g["mass"], "mass_fp": g["mass_fp"],
+            "reqs": len(g["reqs"]), "blocked": blocked,
+            "labels": dict(g["labels"]), "rules": g["rules"].most_common(),
+            "sample": g["sample"],
+        })
+    out.sort(key=lambda r: (-r["mass"], -r["n"]))
+    return out
+
+
+# ------------------------------------------------------------- correlate
+
+CORRELATE_KINDS = ("ip", "value", "uri", "combo", "target")
+CORRELATE_WHY = {
+    "ip": "source IP",
+    "value": "payload value",
+    "uri": "endpoint pattern",
+    "combo": "(endpoint, target) combo",
+    "target": "target",
+}
+
+
+def _correlation_alert_value(a: dict):
+    return a["full_value"] if a["full_value"] is not None else a["matched_value"]
+
+
+def _correlation_alert_pred(kind: str, value: str, target: str):
+    """Select the alert evidence for one correlation kind."""
+    if kind == "ip":
+        return lambda a: False
+    if kind == "value":
+        return lambda a: _correlation_alert_value(a) == value
+    if kind == "uri":
+        return lambda a: uri_pattern(a["uri"]) == value
+    if kind == "combo":
+        return lambda a: uri_pattern(a["uri"]) == value and a["target"] == target
+    return lambda a: a["target"] == value
+
+
+def _correlation_request_matches(r: dict, kind: str, value: str,
+                                 matched_uids: set) -> bool:
+    """IP and URI correlations include requests; the rest use alert evidence."""
+    if kind == "ip":
+        return (r["client_ip"] or "") == value
+    if kind == "uri":
+        return uri_pattern(r["uri"]) == value
+    return r["unique_id"] in matched_uids
+
+
+def _correlation_request_row(r: dict, alerts: list[dict], derived: dict) -> dict:
+    st = derived.get(r["unique_id"], {"verdict": "no-alerts"})
+    return {
+        "unique_id": r["unique_id"], "method": r["method"], "uri": r["uri"],
+        "status": r["status"], "score_in": r["score_in"], "ts": r["ts"],
+        "client_ip": r["client_ip"], "verdict": st.get("verdict", "no-alerts"),
+        "n_alerts": len(alerts), "mass": sum(a["points"] for a in alerts),
+        "rules": sorted({a["rule_id"] for a in alerts}),
+    }
+
+
+def _correlation_requests(pid: int, kind: str, value: str, alerts: list[dict],
+                          pred, derived: dict) -> tuple[list[dict], list[dict]]:
+    """Build the request rows and retain the alert evidence behind them."""
+    by_uid = collections.defaultdict(list)
+    for a in alerts:
+        by_uid[a["unique_id"]].append(a)
+    matched_alerts = [a for a in alerts if pred(a)]
+    matched_uids = {a["unique_id"] for a in matched_alerts}
+    reqs = []
+    for r in db.requests_iter(pid):
+        if not _correlation_request_matches(r, kind, value, matched_uids):
+            continue
+        reqs.append(_correlation_request_row(
+            r, by_uid.get(r["unique_id"], []), derived))
+    reqs.sort(key=lambda r: -(r["score_in"] or 0))
+    return reqs, matched_alerts
+
+
+def correlate(pid: int, kind: str, value: str, target: str = "",
+              threshold: int = 5) -> dict | None:
+    """Everything in the project sharing one analyst-chosen value — the
+    'Correlate' pivot: start from any datum, see every request connected to it.
+
+    kind=ip     -> all requests from a source IP
+    kind=value  -> all requests carrying a payload value (across ALL rules)
+    kind=uri    -> all requests hitting an endpoint pattern
+    kind=combo  -> all requests with a (uri pattern, target) pair (ALL rules)
+    kind=target -> all requests whose alerts touch a target collection:param
+    """
+    if not value or kind not in CORRELATE_KINDS:
+        return None
+    alerts = list(db.crs_alerts_iter(pid))
+    pred = _correlation_alert_pred(kind, value, target)
+    reqs, matched_alerts = _correlation_requests(
+        pid, kind, value, alerts, pred, request_stats(pid))
+    verdicts = collections.Counter(r["verdict"] for r in reqs)
+    rules_on_value = collections.Counter(a["rule_id"] for a in matched_alerts)
+    return {
+        "kind": kind, "value": value, "target": target,
+        "why": CORRELATE_WHY[kind],
+        "n_requests": len(reqs), "requests": reqs,
+        "n_matched_alerts": len(matched_alerts),
+        "n_request_alerts": sum(r["n_alerts"] for r in reqs),
+        "matched_alerts": matched_alerts[:200],
+        "rules_on_value": rules_on_value.most_common(),
+        "mass": sum(r["mass"] for r in reqs),
+        "blocked": sum(1 for r in reqs if (r["score_in"] or 0) >= threshold),
+        "verdicts": dict(verdicts),
+    }
+
+
+# ------------------------------------------------------- cluster summary
+
+def _summary_judgment(detail: dict) -> list[str]:
+    """Summarize the cluster's existing judgments and remaining caution."""
+    s = []
+    if detail["n_fp"]:
+        pct = 100.0 * detail["n_fp"] / detail["n"]
+        s.append(f"{detail['n_fp']} of {detail['n']} alerts ({pct:.0f}%) already confirmed "
+                 f"false-positive ({detail['mass_fp']} of {detail['mass']} points) — "
+                 f"{detail['n_unreviewed']} unreviewed remain.")
+    else:
+        s.append(f"No FP confirmation yet — {detail['n_unreviewed']} of {detail['n']} "
+                 "alerts still await judgment.")
+    if detail["n_tp"] or detail["n_susp"]:
+        s.append(f"Caution: {detail['n_tp']} true-positive and {detail['n_susp']} suspicious "
+                 f"alerts in this cluster — do not blanket-label.")
+    return s
+
+
+def _summary_concentration(detail: dict) -> list[str]:
+    """Summarize the heaviest sub-split and dominant payload."""
+    s = []
+    if detail["combos"]:
+        c = detail["combos"][0]
+        tgt = c["target"] or "(no variable)"
+        extra = (f", also fired there by rules {', '.join(str(r) for r in c['x_rules'][:5])}"
+                 if c["x_rules"] else "")
+        s.append(f"Heaviest sub-split: {c['uri']} → {tgt} — {c['count']} alerts on "
+                 f"{c['reqs']} request(s){extra}.")
+    if detail["payloads"]:
+        p = detail["payloads"][0]
+        v = p["value"] if len(p["value"]) <= 60 else p["value"][:57] + "..."
+        pct = 100.0 * p["count"] / detail["n"]
+        note = " — a parameter-name echo (structural)" if p["is_param"] else \
+               (f" — carried by parameter(s) {', '.join(p['params'])}" if p["params"] else "")
+        s.append(f"Dominant payload ({pct:.0f}% of the cluster): “{v}”{note}.")
+    return s
+
+
+def cluster_summary(detail: dict, kb_e: dict) -> list[str]:
+    """Plain-English summary of a cluster, one bullet per fact — the
+    'AI summary' slot, deterministic from the cluster scan + KB (no LLM):
+    what fired, how much, what is already judged, where it concentrates,
+    what the KB says, and what stays armed if it is excluded."""
+    s = [f"Rule {detail['rule_id']} ({detail['attack_class'] or 'unknown class'}, "
+         f"PL{detail['pl']}, {detail['severity']}) fired {detail['n']} time(s) for "
+         f"{detail['mass']} score points across {detail['reqs']} request(s)."]
+    s.extend(_summary_judgment(detail))
+    s.extend(_summary_concentration(detail))
+    fp_class = kb_e.get("fp_class") or "unknown"
+    known = kb_e.get("known_fp") or ""
+    s.append(f"KB: FP class {fp_class}. {known}")
+    if detail["residual_rules"]:
+        s.append("If this cluster is excluded, other rules still fire on the same requests: "
+                 + ", ".join(str(r) for r, _ in detail["residual_rules"][:5])
+                 + " — residual detection stays on.")
+    return s
 
 
 # ------------------------------------------------ request reconstruction
@@ -700,25 +889,37 @@ def request_evidence(pid: int, uid: str) -> dict:
 
 
 def signature_siblings(pid: int, uid: str, rule_id: int, target: str, value: str | None) -> list[dict]:
-    """Other requests sharing the same (rule, uri, target, value) signature."""
+    """Other requests sharing the same (rule, uri, target, value) signature.
+
+    Anchor and candidate alerts match on rule *and* target. Grouping by request
+    keeps genuine duplicate alerts from inflating the sibling count.
+    """
     with db.get_db() as conn:
-        q = ("SELECT r.unique_id, r.score_in FROM requests r JOIN alerts a"
-             " ON a.project_id=r.project_id AND a.unique_id=r.unique_id"
-             " WHERE r.project_id=? AND a.rule_id=?"
-             " AND a.uri=(SELECT uri FROM alerts WHERE project_id=? AND unique_id=? AND rule_id=? LIMIT 1)"
-             " AND a.target=?")
-        rows = [dict(x) for x in conn.execute(q, (pid, rule_id, pid, uid, rule_id, target))]
+        rows = conn.execute(
+            "SELECT r.unique_id, r.score_in, a.full_value, a.matched_value"
+            " FROM requests r"
+            " JOIN alerts a ON a.project_id=r.project_id AND a.unique_id=r.unique_id"
+            " JOIN alerts anchor ON anchor.project_id=r.project_id AND anchor.unique_id=?"
+            " WHERE r.project_id=? AND anchor.rule_id=? AND anchor.target=?"
+            " AND a.rule_id=anchor.rule_id AND a.target=anchor.target AND a.uri=anchor.uri"
+            " ORDER BY r.score_in DESC, r.unique_id",
+            (uid, pid, rule_id, target)).fetchall()
+
+    grouped = {}
+    for row in rows:
+        candidate_uid = row["unique_id"]
+        if candidate_uid == uid:
+            continue
+        candidate_value = (row["full_value"] if row["full_value"] is not None
+                           else row["matched_value"])
+        if value is not None and candidate_value != value:
+            continue
+        grouped.setdefault(candidate_uid, {
+            "unique_id": candidate_uid, "score_in": row["score_in"]})
+
     derived = request_stats(pid)
     out = []
-    for r in rows:
-        if r["unique_id"] == uid:
-            continue
-        al = next((a for a in db.request_alerts(pid, r["unique_id"]) if a["rule_id"] == rule_id), None)
-        if al is None:
-            continue
-        v = al["full_value"] if al["full_value"] is not None else al["matched_value"]
-        if value is not None and v != value:
-            continue
+    for r in grouped.values():
         st = derived.get(r["unique_id"], {})
         r["label"] = st.get("verdict", "no-alerts")
         r["stats"] = st
@@ -811,29 +1012,63 @@ def alerts_for_combo(pid: int, rule_id: int, uri: str, target: str) -> list[dict
             and a["target"] == target]
 
 
-def alerts_for_cluster(pid: int, rule_id: int) -> list[dict]:
-    return list(db.crs_alerts_iter(pid, rule_id))
-
-
 # -------------------------------------------------------------- hotspots
 
-def hotspots(pid: int) -> list[dict]:
+def _hotspot_row(key: tuple, r: dict, scores: dict, unrev_uids: set,
+                 covered: dict, threshold: int) -> dict:
+    """Add request-level blind-spot and custom-coverage context to a tuple."""
+    blocked = [u for u in r["reqs"] if scores.get(u, 0) >= threshold]
+    blocked_unrev = [u for u in blocked if u in unrev_uids]
+    n_unrev = r["labels"].get("unreviewed", 0)
+    # The blocked request itself must carry the TP; another request's TP does not count.
+    blocked_tp = n_unrev == 0 and any(u in r["tp_uids"] for u in blocked)
+    return {
+        "uri": r["uri"], "target": r["target"], "alerts": r["alerts"],
+        "mass": r["mass"], "mass_fp": r["mass_fp"], "reqs": len(r["reqs"]),
+        "blocked": len(blocked), "blocked_unrev": len(blocked_unrev),
+        "n_unrev": n_unrev, "full": n_unrev == 0, "blocked_tp": blocked_tp,
+        "rules": r["rules"].most_common(), "labels": dict(r["labels"]),
+        "covered_by": sorted(covered.get(key[0], ())),
+    }
+
+
+def hotspots(pid: int, threshold: int = 5) -> list[dict]:
     """(endpoint, target) tuples ranked by the CRS alert mass they generate —
     the tuning worklist. A tuple with heavy FP mass that the analyst's own
     (900-series) rules do not cover is the next thing to fix in the WAF conf;
     a covered tuple that still fires CRS alerts is a rule that monitors but
-    does not silence."""
+    does not silence.
+
+    Blind spots sort first: tuples whose requests the WAF actually blocked
+    (score_in >= threshold) while some of their CRS alerts are still
+    unreviewed — traffic the WAF stopped that nobody has judged yet. Then
+    tuples with unreviewed mass (the worklist, heaviest first). Fully labeled
+    tuples sort last and are 'ok': the analyst's verdicts already carry the
+    judgment, so custom-rule coverage is not needed for them."""
+    with db.get_db() as conn:
+        scores = {r["unique_id"]: r["score_in"] or 0 for r in conn.execute(
+            "SELECT unique_id, score_in FROM requests WHERE project_id=?", (pid,))}
+        # requests carrying an unreviewed CRS alert: a blocked request with
+        # unreviewed CRS alerts is a blind spot. Custom 1xxx rules are out of
+        # scope (they never mix into CRS analysis — request_stats is CRS-only
+        # too), so a blocked request whose CRS alerts are all FP is judged,
+        # not unreviewed.
+        unrev_uids = {r[0] for r in conn.execute(
+            "SELECT DISTINCT unique_id FROM alerts"
+            " WHERE project_id=? AND label IS NULL AND rule_id >= 900000", (pid,))}
     tuples: dict[tuple, dict] = {}
     for a in db.crs_alerts_iter(pid):
         key = (uri_pattern(a["uri"]), a["target"])
         r = tuples.setdefault(key, {
             "uri": key[0], "target": key[1], "alerts": 0, "mass": 0,
-            "mass_fp": 0, "reqs": set(), "rules": collections.Counter(),
-            "labels": collections.Counter()})
+            "mass_fp": 0, "reqs": set(), "tp_uids": set(),
+            "rules": collections.Counter(), "labels": collections.Counter()})
         r["alerts"] += 1
         r["mass"] += a["points"]
         if a["label"] == FP:
             r["mass_fp"] += a["points"]
+        if a["label"] == TP:
+            r["tp_uids"].add(a["unique_id"])
         r["reqs"].add(a["unique_id"])
         r["rules"][a["rule_id"]] += 1
         r["labels"][a["label"] or "unreviewed"] += 1
@@ -844,15 +1079,12 @@ def hotspots(pid: int) -> list[dict]:
         if is_custom_rule(a["rule_id"]):
             covered.setdefault(uri_pattern(a["uri"]), set()).add(a["rule_id"])
 
-    out = []
-    for key, r in tuples.items():
-        out.append({
-            "uri": r["uri"], "target": r["target"], "alerts": r["alerts"],
-            "mass": r["mass"], "mass_fp": r["mass_fp"], "reqs": len(r["reqs"]),
-            "rules": r["rules"].most_common(), "labels": dict(r["labels"]),
-            "covered_by": sorted(covered.get(key[0], ())),
-        })
-    out.sort(key=lambda x: (-x["mass"], -x["alerts"]))
+    out = [_hotspot_row(key, r, scores, unrev_uids, covered, threshold)
+           for key, r in tuples.items()]
+    # blind spots first, then tuples with unreviewed mass (the worklist,
+    # heaviest first), then fully labeled tuples (ok, coverage not needed)
+    out.sort(key=lambda x: (-x["blocked_unrev"], 0 if x["n_unrev"] else 1,
+                            -x["mass"], -x["alerts"]))
     return out
 
 

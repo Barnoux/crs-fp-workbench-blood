@@ -9,9 +9,9 @@ same way as everything else: per match group, per payload, per combo.
 from app import analysis
 
 
-def test_ip_overview_demo(client_with_demo):
+def test_ip_overview_demo(client_with_shared_demo):
     """The tutorial demo traffic all comes from 127.0.0.1."""
-    client, pid = client_with_demo
+    client, pid = client_with_shared_demo
     ips = analysis.ip_overview(pid, threshold=5)
     assert len(ips) == 1
     s = ips[0]
@@ -23,26 +23,27 @@ def test_ip_overview_demo(client_with_demo):
     assert s["labels"] == {"unreviewed": 4986, "no-alerts": 5014}
 
 
-def test_label_ip_route_is_gone(client_with_demo):
+def test_label_ip_route_is_gone(client_with_shared_demo):
     """The known-good-IP fast path is removed — no route accepts it."""
-    client, pid = client_with_demo
+    client, pid = client_with_shared_demo
     r = client.post(f"/p/{pid}/label-ip",
                     data={"ip": "127.0.0.1", "label": "false-positive", "note": "x"},
                     follow_redirects=False)
     assert r.status_code == 404
 
 
-def test_hunt_ips_view_is_analytics_only(client_with_demo):
+def test_hunt_ips_view_is_analytics_only(client_with_shared_demo):
     """The IP hunt view renders its table but offers no verdict shortcut."""
-    client, pid = client_with_demo
+    client, pid = client_with_shared_demo
     r = client.get(f"/p/{pid}/hunt?view=ips")
     assert r.status_code == 200
-    assert "127.0.0.1" in r.text and "10000" in r.text
+    assert "127.0.0.1" in r.text
+    assert "10000" in r.text.replace(",", "")
     assert "label-ip" not in r.text
 
 
-def test_request_page_has_no_ip_label_form(client_with_demo):
-    client, pid = client_with_demo
+def test_request_page_has_no_ip_label_form(client_with_shared_demo):
+    client, pid = client_with_shared_demo
     import re
     page = client.get(f"/p/{pid}/requests", params={"score": "ge:171"}).text
     uid = re.search(r'href="/p/%d/req/([A-Za-z0-9_-]+)"' % pid, page).group(1)

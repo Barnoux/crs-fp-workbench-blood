@@ -5,9 +5,6 @@ labels ONLY the matching alerts. Other alerts on the same requests — even of
 other rules — stay unreviewed. A request becomes 'confirmed clean' only when
 ALL its alerts are confirmed; partial confirmations show as 'partial'.
 """
-import pytest
-
-
 def test_label_by_combo(client_with_demo):
     client, pid = client_with_demo
     # label ONLY the contextual/render combo alerts of cluster 942431 as FP
@@ -35,26 +32,6 @@ def test_label_by_combo(client_with_demo):
     other = [a for a in analysis.db.alerts_iter(pid, 920273)
              if a["unique_id"] in set(uids)]
     assert other and all(a["label"] is None for a in other)
-
-
-def test_label_by_value(client_with_demo):
-    client, pid = client_with_demo
-    # label ONLY the requests carrying the 'union select from users' payload
-    r = client.post(f"/p/{pid}/cluster/942100/label-value",
-                    data={"value": "union select from users",
-                          "label": "false-positive",
-                          "note": "site owner's own search"},
-                   follow_redirects=False)
-    assert r.status_code == 303
-
-    from app import analysis
-    d = analysis.cluster_detail(pid, 942100)
-    by_val = {p["value"]: p for p in d["payloads"]}
-    assert by_val["union select from users"]["labels"].get("false-positive") == 152
-    assert by_val["union select from users"]["labels"].get("unreviewed", 0) == 0
-    assert by_val["union select from users"]["reqs"] == 152
-
-
 
 
 def test_label_by_value_is_selective(client_with_demo):

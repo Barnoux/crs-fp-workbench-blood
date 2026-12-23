@@ -1,5 +1,23 @@
+{% from "_icons.html" import back, chev %}
+{# Out-of-band (htmx responses only, nav_oob is set there): refresh the
+   top-nav label counters after this in-place swap #}
+{% if nav_oob %}{% with oob = true %}{% include "partials/nav_labels.html" %}{% endwith %}{% endif %}
 <div id="cluster-content">
 <h1>Cluster {{ rid }}: {{ detail.msg }}</h1>
+
+<p class="backlink"><a href="/p/{{ project.id }}/clusters">{{ back() }} All clusters</a></p>
+
+<div class="card summary">
+  <h2>Summary</h2>
+  <ul>
+    {% for s in summary %}<li>{{ s }}</li>{% endfor %}
+  </ul>
+</div>
+
+{% set show_payloads = show in ('payloads', 'all') %}
+{% set show_combos = show in ('combos', 'all') %}
+{% set payloads = detail.payloads if show_payloads else detail.payloads[:15] %}
+{% set combos = detail.combos if show_combos else detail.combos[:20] %}
 
 <div class="grid">
   <div class="card">
@@ -14,13 +32,15 @@
       <dd>{% if detail.n_fp %}
           <b>{{ detail.n_fp }}</b> of {{ detail.n }} alert(s) labeled false-positive
           ({{ detail.mass_fp }} of {{ detail.mass }} score points)
-          {% else %}no FP labels yet — the judgment is still owed
+          {% else %}no FP labels yet — {{ detail.n_unreviewed }} of {{ detail.n }} alert(s) still await judgment
           {% endif %}
           {% if detail.n_tp or detail.n_susp %}<br>{{ detail.n_tp }} TP,
           {{ detail.n_susp }} suspicious{% endif %}</dd>
       <dt>Paranoia level</dt><dd><span class="badge pl">PL{{ detail.pl }}</span></dd>
       <dt>Attack class</dt><dd class="mono">{{ detail.attack_class }}</dd>
-      <dt>URIs</dt><dd>{{ detail.uris | length }} distinct</dd>
+      <dt>URIs</dt><dd>{{ detail.uris | length }} distinct literal →
+          <b>{{ detail.combos | length }}</b> pattern rows below
+          <span class="small">(query strings stripped, id segments → {id})</span></dd>
       <dt>Targets</dt><dd>{{ detail.targets | length }} distinct</dd>
       {% if group_rules %}
       <dt>Rule group</dt><dd>same param also hit by rules {{ group_rules | join(', ') }}</dd>
@@ -36,24 +56,14 @@
       <dt>Known FPs</dt><dd>{{ kb.known_fp }}</dd>
       {% if kb.sibling_note %}<dt>Siblings</dt><dd>{{ kb.sibling_note }}</dd>{% endif %}
       {% if kb.dependency_note %}<dt>Depends on</dt><dd class="warn">{{ kb.dependency_note }}</dd>{% endif %}
+      {% if kb.questions %}
+      <dt>Questions to ask</dt>
+      <dd><ol class="questions">{% for q in kb.questions %}<li>{{ q }}</li>{% endfor %}</ol></dd>
+      {% endif %}
+      {% if kb.refs %}<dt>Refs</dt><dd>{% for u in kb.refs %}<a href="{{ u }}">{{ u }}</a>{{ " " if not loop.last }}{% endfor %}</dd>{% endif %}
     </dl>
   </div>
 
-  <div class="card">
-    <h2>Bulk label</h2>
-    <p class="small">Label all {{ detail.reqs }} affected requests at once —
-    the honest fast path when every alert of this cluster is the same noise.
-    Prefer the finer tools above when in doubt.</p>
-    <form method="post" action="/p/{{ project.id }}/cluster/{{ rid }}/bulk-label" hx-post="/p/{{ project.id }}/cluster/{{ rid }}/bulk-label" hx-target="#cluster-content" hx-swap="outerHTML" hx-disabled-elt="find button">
-      <p>
-        <label><input type="radio" name="label" value="false-positive" checked> false positive</label><br>
-        <label><input type="radio" name="label" value="true-positive"> true positive</label><br>
-        <label><input type="radio" name="label" value="suspicious"> suspicious</label>
-      </p>
-      <p><textarea name="note" placeholder="Justification (recorded in the audit trail)"></textarea></p>
-      <button type="submit">Apply to all {{ detail.reqs }} requests</button>
-    </form>
-  </div>
 </div>
 
 <div class="card">
@@ -62,15 +72,19 @@
   <p class="small">Label per value when one payload is a legitimate use and another is a
   probe — constant values across thousands of alerts ⇒ structural FP;
   genuine attack strings ⇒ content FP, judgment required.</p>
+  <div class="table-scroll">
   <table>
+    <thead>
     <tr><th>Value</th><th class="num">Alerts</th><th class="num">Requests</th>
         <th class="num">% of cluster</th><th>Labels</th>
         <th>Carried by / elsewhere</th><th>Verdict &amp; label</th></tr>
-    {% for p in detail.payloads[:15] %}
+    </thead>
+    <tbody>
+    {% for p in payloads %}
     <tr>
-      <td class="mono">{{ p.value[:160] }}</td>
-      <td class="num">{{ p.count }}</td>
-      <td class="num">{{ p.reqs }}</td>
+      <td class="mono"><span data-pv-kind="value" data-pv-value="{{ p.value }}" title="Click for the pivot menu (hunt / correlate / copy)">{{ p.value[:160] }}</span></td>
+      <td class="num">{{ p.count | num }}</td>
+      <td class="num">{{ p.reqs | num }}</td>
       <td class="num">{{ '%.1f'|format(100 * p.count / detail.n) }}%</td>
       <td>
         {% if p.labels.get('false-positive') %}<span class="badge l-fp">FP {{ p.labels.get('false-positive') }}</span>{% endif %}
@@ -89,23 +103,32 @@
         {% if p.verdict %}<span class="badge {{ 'l-fp' if p.verdict.label == 'false-positive' else 'l-tp' if p.verdict.label == 'true-positive' else 'l-susp' }}" title="{{ p.verdict.note or '' }}">pattern: {{ p.verdict.label }}</span>
         {% endif %}
         {% if p.is_param %}<span class="badge pl" title="This value is a parameter name (ARGS_NAMES echo) — parameter scope covers ARGS:{{ p.value }} and ARGS_NAMES:{{ p.value }} alerts, i.e. the name AND its values">parameter name</span>{% endif %}
-        <form class="inline" method="post" action="/p/{{ project.id }}/cluster/{{ rid }}/label-value" hx-post="/p/{{ project.id }}/cluster/{{ rid }}/label-value" hx-target="#cluster-content" hx-swap="outerHTML" hx-disabled-elt="find button">
-          <input type="hidden" name="value" value="{{ p.value }}">
-          <select name="label">
-            <option value="false-positive">FP</option>
-            <option value="true-positive">TP</option>
-            <option value="suspicious">suspicious</option>
-            <option value="none">clear</option>
-          </select>
-          <input type="text" name="note" placeholder="note" style="width:90px">
-          <label class="small" title="Apply the verdict to every alert this exact payload triggers, under ANY rule"><input type="checkbox" name="apply_matches" value="true" checked> all occurrences</label>
-          {% if p.is_param %}<label class="small" title="Scope the verdict to the whole parameter: ARGS:{{ p.value }} + ARGS_NAMES:{{ p.value }} — the name echo AND the value alerts"><input type="checkbox" name="as_param" value="true" checked> as parameter</label>{% endif %}
-          <button type="submit">apply</button>
-        </form>
+        <details class="rowlabel">
+          <summary>Label…</summary>
+          <form class="inline" method="post" action="/p/{{ project.id }}/cluster/{{ rid }}/label-value" hx-post="/p/{{ project.id }}/cluster/{{ rid }}/label-value" hx-target="#cluster-content" hx-swap="outerHTML" hx-disabled-elt="find button">
+            <input type="hidden" name="value" value="{{ p.value }}">
+            <input type="hidden" name="show" value="{{ show }}">
+            <select name="label">
+              <option value="false-positive">FP</option>
+              <option value="true-positive">TP</option>
+              <option value="none">clear</option>
+            </select>
+            <input type="text" name="note" placeholder="justification (required)" style="width:170px">
+            <label class="small" title="Fill open matches under ANY rule; re-judgment and clear affect only alerts owned by this pattern, preserving explicit judgments"><input type="checkbox" name="apply_matches" value="true" checked> all occurrences</label>
+            {% if p.is_param %}<label class="small" title="Scope the verdict to the whole parameter: ARGS:{{ p.value }} + ARGS_NAMES:{{ p.value }} — the name echo AND the value alerts"><input type="checkbox" name="as_param" value="true" checked> as parameter</label>{% endif %}
+            <button type="submit">apply</button>
+          </form>
+        </details>
       </td>
     </tr>
     {% endfor %}
+    </tbody>
   </table>
+  </div>
+  {% if detail.payloads | length > 15 %}
+  <p class="small">{% if show_payloads %}showing all {{ detail.payloads | length }} values{% else %}+ {{ detail.payloads | length - 15 }} more values not shown —
+    <a href="/p/{{ project.id }}/cluster/{{ rid }}?show=payloads">show all {{ detail.payloads | length }}</a>{% endif %}</p>
+  {% endif %}
   {% else %}<p class="small">No values in alert evidence.</p>{% endif %}
 </div>
 
@@ -115,21 +138,34 @@
   unique id / token path segments collapse to <span class="mono">{id}</span> — so
   <span class="mono">/api/ciphers/&lt;uuid&gt;</span> is one row, not one per request.
   A pattern row shows how many literal URIs it covers (hover for examples).
-  Labeling a pattern row fills only <b>unreviewed</b> alerts — a TP/suspicious judgment
-  made on an individual request of the group is never overwritten, so nothing hides
-  in the <span class="mono">{id}</span>. Clearing a pattern row only removes the alerts
-  still carrying its label — individual TP/suspicious judgments survive that too.
+  A new pattern label fills only <b>unreviewed</b> alerts. Re-judging or clearing
+  a pattern affects only alerts owned by that pattern; explicit individual judgments
+  are preserved, even when they carry the same label. Clearing also withdraws the
+  pattern into the Deleted-verdicts ledger, so nothing hides in the
+  <span class="mono">{id}</span>.
   Click any URI to drill into the row: every alert with its literal URI and payload.</p>
+  <div class="table-scroll">
   <table>
+    <thead>
     <tr><th>URI</th><th>Target</th><th class="num">Alerts</th><th class="num">Requests</th>
         <th>Label breakdown</th><th>Same combo elsewhere</th><th>Verdict &amp; label</th></tr>
-    {% for c in detail.combos[:20] %}
+    </thead>
+    <tbody>
+    {% for c in combos %}
     <tr>
-      <td class="mono"><a href="/p/{{ project.id }}/cluster/{{ rid }}/combo?uri={{ c.uri | urlencode }}&amp;target={{ c.target | urlencode }}" title="See every alert and payload behind this row">{{ c.uri }}</a>{% if '{' in c.uri %}
-        <span class="small" title="{{ c.uri_examples | join('&#10;') }}{% if c.n_uris > 3 %}&#10;…{% endif %}"> · {{ c.n_uris }} URI{{ 's' if c.n_uris > 1 }}</span>{% endif %}</td>
-      <td class="mono">{% if c.target %}{{ c.target }}{% else %}<i title="The rule matched without inspecting a specific variable (chain/anomaly rule) — the verdict covers the whole request for this rule">(no variable)</i>{% endif %}</td>
-      <td class="num">{{ c.count }}</td>
-      <td class="num">{{ c.reqs }}</td>
+      <td class="mono"><a href="/p/{{ project.id }}/cluster/{{ rid }}/combo?uri={{ c.uri | urlencode }}&amp;target={{ c.target | urlencode }}" data-pv-kind="combo" data-pv-value="{{ c.uri }}" data-pv-target="{{ c.target }}" title="See every alert and payload behind this row — click for the pivot menu">{{ c.uri }}</a>{% if c.n_uris > 1 %}
+        <details class="dropdown uridrop">
+          <summary class="badge cls" title="{{ c.n_uris }} literal URI{{ 's' if c.n_uris > 1 }} collapsed into this pattern row">{{ c.n_uris }} URIs {{ chev() }}</summary>
+          <div class="menu">
+            {% for u in c.uri_list %}
+            <a class="mono" href="/p/{{ project.id }}/cluster/{{ rid }}/combo?uri={{ u | urlencode }}&amp;target={{ c.target | urlencode }}" data-pv-kind="uri" data-pv-value="{{ u }}" data-pv-href="/p/{{ project.id }}/cluster/{{ rid }}/combo?uri={{ u | urlencode }}&amp;target={{ c.target | urlencode }}" data-pv-label="Drill into this literal URI" title="Drill into this literal URI — click for the pivot menu">{{ u[:100] }}</a>
+            {% endfor %}
+            {% if c.n_uris > c.uri_list | length %}<span class="small" style="padding:4px 10px">… {{ c.n_uris - (c.uri_list | length) }} more</span>{% endif %}
+          </div>
+        </details>{% endif %}</td>
+      <td class="mono">{% if c.target %}<span data-pv-kind="target" data-pv-value="{{ c.target }}" title="Click for the pivot menu (hunt / correlate)">{{ c.target }}</span>{% else %}<i title="The rule matched without inspecting a specific variable (chain/anomaly rule) — the verdict covers the whole request for this rule">(no variable)</i>{% endif %}</td>
+      <td class="num">{{ c.count | num }}</td>
+      <td class="num">{{ c.reqs | num }}</td>
       <td>
         {% if c.labels.get('false-positive') %}<span class="badge l-fp">FP {{ c.labels.get('false-positive') }}</span>{% endif %}
         {% if c.labels.get('true-positive') %}<span class="badge l-tp">TP {{ c.labels.get('true-positive') }}</span>{% endif %}
@@ -143,44 +179,59 @@
       <td>
         {% if c.verdict %}<span class="badge {{ 'l-fp' if c.verdict.label == 'false-positive' else 'l-tp' if c.verdict.label == 'true-positive' else 'l-susp' }}" title="{{ c.verdict.note or '' }}">pattern: {{ c.verdict.label }}</span>
         {% endif %}
-        <form class="inline" method="post" action="/p/{{ project.id }}/cluster/{{ rid }}/label-combo" hx-post="/p/{{ project.id }}/cluster/{{ rid }}/label-combo" hx-target="#cluster-content" hx-swap="outerHTML" hx-disabled-elt="find button">
-          <input type="hidden" name="uri" value="{{ c.uri }}">
-          <input type="hidden" name="target" value="{{ c.target }}">
-          <select name="label">
-            <option value="false-positive">FP</option>
-            <option value="true-positive">TP</option>
-            <option value="suspicious">suspicious</option>
-            <option value="none">clear</option>
-          </select>
-          <input type="text" name="note" placeholder="note" style="width:90px">
-          <label class="small" title="Apply the verdict to every alert with this (URI, parameter) under ANY rule"><input type="checkbox" name="apply_matches" value="true" checked> all occurrences</label>
-          <button type="submit">apply</button>
-        </form>
+        <details class="rowlabel">
+          <summary>Label…</summary>
+          <form class="inline" method="post" action="/p/{{ project.id }}/cluster/{{ rid }}/label-combo" hx-post="/p/{{ project.id }}/cluster/{{ rid }}/label-combo" hx-target="#cluster-content" hx-swap="outerHTML" hx-disabled-elt="find button">
+            <input type="hidden" name="uri" value="{{ c.uri }}">
+            <input type="hidden" name="target" value="{{ c.target }}">
+            <input type="hidden" name="show" value="{{ show }}">
+            <select name="label">
+              <option value="false-positive">FP</option>
+              <option value="true-positive">TP</option>
+              <option value="none">clear</option>
+            </select>
+            <input type="text" name="note" placeholder="justification (required)" style="width:170px">
+            <label class="small" title="Fill open matches under ANY rule; re-judgment and clear affect only alerts owned by this pattern, preserving explicit judgments"><input type="checkbox" name="apply_matches" value="true" checked> all occurrences</label>
+            <button type="submit">apply</button>
+          </form>
+        </details>
       </td>
     </tr>
     {% endfor %}
+    </tbody>
   </table>
+  </div>
   {% if detail.combos | length > 20 %}
-  <p class="small">+ {{ detail.combos | length - 20 }} more combos not shown — the pattern
-  grouping above already collapses unique-id URIs; use the pivot explorer to go deeper.</p>
+  <p class="small">{% if show_combos %}showing all {{ detail.combos | length }} combos —
+    the pattern grouping above already collapses unique-id URIs; use the pivot explorer to go deeper
+    {% else %}+ {{ detail.combos | length - 20 }} more combos not shown — the pattern
+    grouping above already collapses unique-id URIs; <a href="/p/{{ project.id }}/cluster/{{ rid }}?show=combos">show all {{ detail.combos | length }}</a> or use the pivot explorer to go deeper.{% endif %}</p>
   {% endif %}
   {% if detail.outliers %}
   <h2>Outliers in this cluster <span class="small">(≤5 hits — where the nitty-gritty hides)</span></h2>
+  <div class="table-scroll">
   <table>
-    <tr><th>Target</th><th class="num">Alerts</th></tr>
+    <thead><tr><th>Target</th><th class="num">Alerts</th></tr></thead>
+    <tbody>
     {% for t, c in detail.outliers %}
     <tr><td class="mono">{{ t }}</td><td class="num">{{ c }}</td></tr>
     {% endfor %}
+    </tbody>
   </table>
+  </div>
   {% endif %}
   {% if detail.residual_rules %}
   <h2>Other rules on the same requests (residual detection evidence)</h2>
+  <div class="table-scroll">
   <table>
-    <tr><th>Rule</th><th class="num">Alerts</th></tr>
+    <thead><tr><th>Rule</th><th class="num">Alerts</th></tr></thead>
+    <tbody>
     {% for r, c in detail.residual_rules[:12] %}
     <tr><td><a href="/p/{{ project.id }}/cluster/{{ r }}">{{ r }}</a></td><td class="num">{{ c }}</td></tr>
     {% endfor %}
+    </tbody>
   </table>
+  </div>
   {% endif %}
 </div>
 

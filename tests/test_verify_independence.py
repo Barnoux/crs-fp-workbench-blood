@@ -9,12 +9,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools.verify_rule_independence import classify, scan_dir  # noqa: E402
+from tools.verify_rule_independence import (classify, scan_dir, is_setup,  # noqa: E402
+                                            main as verifier_main)
 
 
 def _rules(tmp_path, text, name="REQUEST-942-TEST.conf"):
     d = tmp_path / "rules"
-    d.mkdir(exist_ok=True)
+    d.mkdir(parents=True, exist_ok=True)
     (d / name).write_text(text)
     return d
 
@@ -89,3 +90,34 @@ SecRule ARGS "@rx d" \\
     maps = scan_dir(_rules(tmp_path, conf))
     firing, notes = classify(maps)
     assert firing == [] and notes == []
+
+
+def test_main_exit_codes(tmp_path, capsys):
+    assert verifier_main(["verify_rule_independence.py"]) == 2
+    capsys.readouterr()
+
+    independent = _rules(tmp_path / "independent", """
+SecRule ARGS "@rx a" "id:111111,phase:2,block"
+""")
+    assert verifier_main(["verify_rule_independence.py", str(independent)]) == 0
+    assert "premise holds" in capsys.readouterr().out
+
+    firing = _rules(tmp_path / "firing", """
+SecRule ARGS "@rx a" "id:111111,phase:2,setvar:'tx.foo=1'"
+SecRule TX:foo "@eq 1" "id:222222,phase:2,block"
+""")
+    assert verifier_main(["verify_rule_independence.py", str(firing)]) == 1
+    assert "FIRING DEPENDENCY" in capsys.readouterr().out
+
+
+def test_response_files_are_out_of_scope_and_setup_range(tmp_path):
+    rules = _rules(tmp_path, """
+SecRule ARGS "@rx a" "id:111111,phase:2,setvar:'tx.foo=1'"
+SecRule TX:foo "@eq 1" "id:222222,phase:2,block"
+""", name="RESPONSE-942-TEST.conf")
+
+    maps = scan_dir(rules)
+    assert not maps["sets"] and not maps["reads"]
+    assert verifier_main(["verify_rule_independence.py", str(rules)]) == 0
+    assert is_setup(901000) and is_setup(9003000)
+    assert not is_setup(942100)

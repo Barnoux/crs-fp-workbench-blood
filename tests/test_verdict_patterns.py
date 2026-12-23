@@ -1,4 +1,4 @@
-"""Generalizable verdict patterns: a payload/combo/IP verdict records the
+"""Generalizable verdict patterns: a payload/param/combo verdict records the
 judgment about the PATTERN, and (with apply_matches) relates to every alert
 the pattern triggers under ANY rule.
 

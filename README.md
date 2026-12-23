@@ -8,13 +8,15 @@ Core Rule Set](https://www.netnea.com/cms/apache-tutorial-8_handling-false-posit
 > label false positives → scope the exclusion as narrowly as possible →
 > weigh the security cost → simulate → iterate → export.
 
-The emphasis is on the **balance**: the app measures what each candidate exclusion
-costs (exposure, residual detection, collateral, paranoia level, siblings) and
-gates the verdicts on **your labels** — so you never silence more than you must.
+The current emphasis is on **evidence and judgment integrity**: alert-level
+labels, cross-rule pattern coverage, derived request verdicts, and custom-rule
+coverage. Broad labeling preserves existing judgments; exclusion costing,
+simulation, and export are roadmap items, not current features.
 
 ## Log formats
 
-Two WAF setups are supported; the format is detected per uploaded file:
+Two WAF setups are supported. Format detection is **per upload batch**: keep
+Apache and Caddy logs in separate uploads rather than mixing them in one batch.
 
 - **netnea / Apache ModSecurity** (the tutorial-8 setup): the extended access
   log (with per-request anomaly scores) + the error log with ModSecurity
@@ -33,7 +35,7 @@ Two WAF setups are supported; the format is detected per uploaded file:
   column: per-request scores are taken from the rule 980170 correlation
   report and cross-checked against the alert reconstruction (the ingest
   refuses to trust data that doesn't reconstruct). **Custom/local rules**
-  **Custom/local rules** (rule ids below the CRS 900000–999999 range — e.g.
+  (rule ids below the CRS 900000–999999 range — e.g.
   a previous conf's business-event monitor rules) are kept at ingest — they
   never mix into CRS analysis, and their 'emergency' severity scores 0 — but
   they drive the coverage views (Hotspots, Your rules) that judge them.
@@ -59,7 +61,7 @@ Then click **"Load tutorial-8 demo"** on the home page. The demo dataset
 Run the tests:
 
 ```sh
-.venv/bin/python -m pytest tests/ -q     # 96 tests
+.venv/bin/python -m pytest tests/ -q     # 165 tests
 ```
 
 ## The workflow the app walks you through
@@ -71,12 +73,10 @@ Run the tests:
 2. **Dashboard** — score distribution (table + chart), threshold slider showing
    blocked requests, label filter. Tutorial demo: 4,986 of 10,000 requests are
    blocked at the default threshold of 5.
-3. **Clusters** — one cluster per rule, ranked by score mass, with label
-   confirmation status — and a **work queue**: clusters carrying FP-labeled
-   alerts that no active exclusion silences are listed in a *Next up* strip
-   (ranked by untreated FP score mass) with an *Untreated FP* column; every
-   cluster page shows its own treatment status (treated / untreated /
-   labels still owed).
+3. **Clusters** — one cluster per rule, ranked by score mass, with FP /
+   TP+suspicious / unreviewed counts. The *Next up* worklist ranks clusters
+   carrying FP-labeled alert mass; each cluster page exposes its payload,
+   sub-split, residual-rule, and rule-dependency evidence.
 4. **Hunt** — the nitty-gritty workbench:
    - *Request inspector*: score breakdown per alert **grouped by match** (identical
      alerts — one per parameter instance — collapse into a ×N row that still scores),
@@ -85,9 +85,9 @@ Run the tests:
      urlencoded POST bodies, referer/UA/context.
    - *Sub-split patterns*: (URI, target) combos group by endpoint pattern —
      query strings stripped, uuid / long-token path segments collapsed to
-     `{id}` — so a REST API (`/api/ciphers/<uuid>`) shows readable rows, and
-     labeling a pattern row labels every request of the group. The scope
-     ladder still counts literal URIs when it proposes per-combo exclusions.
+     `{id}` — so a REST API (`/api/ciphers/<uuid>`) shows readable rows.
+     Labeling a pattern row fills only its unreviewed alerts; the literal URI
+     count and drill-down keep the grouped evidence inspectable.
    - *Payload hunt*: distinct values with counts (`0x034` × 4,646 ⇒ structural;
      `union select * from users` ⇒ content — judgment required).
    - *Outliers*: rare (rule, target) pairs where unusual FPs or real attacks hide.
@@ -119,65 +119,43 @@ Run the tests:
    are judged like everything else. (Legacy IP verdicts migrate to the
    Deleted-verdicts ledger; the labels they had applied stay operative.)
    **Derived request verdicts** (computed, not inherited): `confirmed clean` —
-   ALL alerts confirmed FP (unblocked-safe); `partial` — some confirmed, others
-   open (shown as `n/m` in every list); `true-positive`/`suspicious` — any
-   alert so labeled; `unreviewed` — nothing judged yet. The blocked-set
-   threshold gate only releases on fully-clean requests.
-   **Verdict patterns**: a payload/combo verdict records the judgment about the
-   *pattern* — "this exact content is benign" relates to every alert it triggers,
-   under ANY rule. With "all occurrences" (default), labeling the search term from
-   one SQLi cluster's view also confirms the other five SQLi rules' clusters —
-   the cluster pages show the cross-rule relation, the request inspector badges
-   known payloads, and the **Verdicts** page lists all patterns with live
-   coverage. Propagation labels the matching *alerts* — other alerts on the same
-   requests stay unreviewed, so nothing is ever confirmed by inheritance.
-6. **Scope ladder** — per cluster, candidate exclusions from narrowest to widest:
-   runtime per-(URI, param) target removal → per-URI → collection-target removal →
-   tag-based candidates for rule groups → **app-prefix scope** (one `@beginsWith /drupal/`
-   exclusion — the rule stays armed for every other application behind the same WAF)
-   → global. Rungs that are impractical at a cluster's spread (e.g. 920273's
-   42 URI+param combos) are **shown as dismissed with the measured reason**,
-   never silently hidden.
-   Each candidate is measured:
-   - FP benefit: alerts silenced, cluster coverage, requests unblocked
-   - Security cost: scope exposure (% of requests), collateral on TP/suspicious
-     requests, unreviewed debt, residual detection on affected requests,
-     paranoia level + armed siblings (built-in rule knowledge base)
-   - Verdict gates: 🔴 red = would silence labeled true positives or drops
-     residual detection to zero on a content attack class — a **guided risk
-     acceptance**: the rung explains concretely what is lost and what must be
-     established (provenance: hashed, parameterized, never executed…), and the
-     exclusion ships under a ⚠ RISK ACCEPTED banner in the export; 🟠 orange =
-     unreviewed mass in the way; 🟡 yellow = plausible FP but unlabeled;
-     🟢 green = confirmed FP, zero collateral.
-   - **No exclusion without a recorded justification** — red or not, ladder
-     candidate or custom form: the note is mandatory, it is the audit trail,
-     and it ships into the export as the comment on the directive. Each
-     exclusion records the ladder's judgment at creation on **two axes**:
-     the verdict color (red/orange/yellow/green — label-driven: how confirmed
-     the silenced alerts are) and the **structural axis** (which rung created
-     it and what exactly it blinds — a global whole-rule removal and a
-     per-parameter target removal never look the same in the ledger or the
-     export, even when both are green). Exclusions that predate the
-     requirement (or went through the back door) are flagged on the
-     exclusions page and the export until backfilled via the in-place
-     note editor.
-   - The honest-limitation check: when FP and TP share the same (URI, param),
-     no ModSecurity exclusion can separate them — the app says so instead of
-     pretending otherwise.
-7. **Simulation** — apply exclusions and recompute the distribution *without
-   re-running traffic*. Validated: the tutorial's round-1 exclusion set
-   reproduces the tutorial's real round-2 log byte-for-byte; the final set
-   yields zero alerts (threshold can drop 10000 → 100 → 50 → 10 → 5).
-   The simulation also reports the **treatment gap**: requests that stay
-   blocked although *every* alert on them is labeled false-positive —
-   the diagnosis is done, but no active exclusion treats it yet. Shown as
-   a per-endpoint breakdown on the simulation page and on the dashboard;
-   remaining alerts are split into FP-labeled (diagnosed, untreated) vs
-   unreviewed/TP (labels still owed).
-8. **Export** — the exclusion config in tutorial step-8 layout (runtime rules
-   before the CRS include, startup rules after), with your justifications as
-   comments and a label audit summary.
+   ALL alerts confirmed FP; `partial` — some confirmed, others open (shown as
+   `n/m`); `true-positive`/`suspicious` — any alert so labeled; `unreviewed` —
+   nothing judged yet.
+   **Verdict patterns**: a payload/parameter/combo verdict records the judgment
+   about the *pattern*. With "all occurrences" (default), a new broad action fills
+   only matching **unreviewed** alerts under ANY rule. Re-judgment updates only
+   alerts owned by the previous pattern; clearing withdraws that pattern and
+   removes only labels owned by it. Explicit judgments are preserved even when
+   they carry the same label, because `alerts.label_source` records ownership.
+   Signature propagation uses the same source model: rule/URI/target define
+   ownership, while value only filters each action. Other alerts on the same
+   requests stay unreviewed, so nothing is confirmed by inheritance. Cluster pages
+   show cross-rule relations, the request inspector badges known payloads, and
+   **Verdicts** lists live coverage.
+6. **Review & correlate** — Hotspots ranks endpoint/parameter tuples by
+   alert mass and blind spots; **Your rules** shows custom-rule coverage;
+   pivot and correlate views follow a payload, endpoint, parameter, combo, or
+   source IP without turning analytics into an IP-wide verdict.
+7. **Withdraw verdicts** — the **Verdicts** page lists live patterns and their
+   coverage. Withdrawal is a tombstone, not a shred: the justification stays
+   queryable and the alert labels it left behind remain operative. Clearing from
+   a labeling form also withdraws the pattern, but removes only labels owned by
+   that action; explicit Verdicts-page withdrawal leaves those labels operative.
+
+## Roadmap — not implemented in the current tree
+
+These design goals are retained for a future iteration. The current app has no
+routes, pages, or behavioral tests that present them as working features:
+
+- **Scope ladder and exclusion cost model** — candidate exclusions from narrow
+  per-(URI, parameter) removals to global rules, measured for FP benefit,
+  exposure, collateral, residual detection, paranoia level, and armed siblings.
+- **Simulation** — apply proposed exclusions and recompute the score
+  distribution without re-running traffic, including treatment-gap reporting.
+- **Export** — generate the exclusion configuration with justifications as
+  audit comments, using the tutorial's placement convention (runtime exclusions
+  before the CRS include, startup exclusions after).
 
 ## Data model
 
@@ -195,7 +173,10 @@ SQLite (`workbench.db`, override with `FPWB_DB`), in third normal form:
   (path only — a different fact from the request's URI, which carries the
   query string), target, matched/full values, `[data]`, labels. Points are
   computed from severity at read time (never stored); tags live in the
-  `alert_tags(alert_id, tag)` child table.
+  `alert_tags(alert_id, tag)` child table. `label_source` records whether a
+  label is explicit (`NULL`), pattern-owned (`verdict:<id>`), or
+  signature-owned (`signature:<key>`), so broad actions cannot erase explicit
+  same-label judgments. Legacy labels migrate as explicit.
 - `verdicts` — generalizable judgment patterns; combos stored atomically
   (`uri`, `target` columns), withdrawal is a tombstone (`deleted_at`) that
   keeps the justification on the record.
@@ -212,17 +193,18 @@ Legacy databases migrate in place at startup (schema evolution in
   from genuine log duplication; the app attributes them to multiple parameter
   instances (the sound WAF-behaviour explanation) and never drops them —
   the anomaly-score verification would break otherwise.
-- The security-cost model is a heuristic measured from *your* baseline traffic.
-  Its quality depends on the logs containing representative traffic — ideally
-  including some real attack noise to measure collateral.
+- Coverage and risk views are heuristics measured from *your* baseline traffic.
+  Their quality depends on representative logs — ideally including real attack
+  noise to measure collateral.
 - Severity→points mapping is configurable in `app/parsers.py`.
 - **Rule knowledge base, two layers**: mechanical facts (names, PLs, attack
   classes, sibling families) are generated from the CRS rules source into
   `app/kb_generated.py` by `tools/generate_kb.py` — regenerate against the
   ruleset your logs actually ran (`python tools/generate_kb.py
   /path/to/coreruleset/rules`). Curated analyst judgment (known FP classes,
-  sibling notes, dependency warnings) lives in `app/kb.py`; a curated entry
-  naming a rule the generated layer no longer contains fails the drift test.
+  sibling notes, dependency warnings) lives in `app/kb.py`; curated entries,
+  rule references, and explicit PL claims that contradict the generated layer
+  fail the drift tests.
 - **Rules are not fully independent detectors** — verified against the CRS
   source itself with `tools/verify_rule_independence.py`: 921170 (pass,nolog,
   never logs) increments the HPP parameter counters that 921180 fires on —
@@ -231,8 +213,6 @@ Legacy databases migrate in place at startup (schema evolution in
   http:bl reputation family (910140 → 910150/160/170/180). Everything else
   the scanner finds is setup plumbing or scoring accumulators, which the
   ingest already special-cases.
-- The export quotes the netnea tutorial's placement convention: runtime
-  exclusions before the CRS include, startup exclusions after.
 
 ## Verified reference numbers (tutorial-8 demo)
 

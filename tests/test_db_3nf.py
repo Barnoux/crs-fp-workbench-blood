@@ -90,6 +90,7 @@ def test_migration_moves_everything_to_3nf_shape(legacy_db):
     # dropped: copied/derived/non-atomic columns
     assert not acols & {"msg", "pl", "attack_class", "points", "tags"}
     assert "uri" in acols          # the alert line's own [uri] evidence stays
+    assert "label_source" in acols  # additive provenance; legacy labels stay explicit
     assert not rcols & {"label", "label_note", "labeled_at"}
     # atomic verdict columns for combos
     assert {"uri", "target"} <= vcols
@@ -104,7 +105,8 @@ def test_migration_moves_everything_to_3nf_shape(legacy_db):
     tags = [tuple(r) for r in conn.execute(
         "SELECT a.rule_id, t.tag FROM alert_tags t JOIN alerts a ON a.id=t.alert_id"
         " ORDER BY a.rule_id, t.tag")]
-    assert (942100, None) not in tags
+    assert {rule_id for rule_id, _ in tags} == {942460}  # NULL tags create no child row
+    assert all(tag for _, tag in tags)
     assert (942460, "attack-sqli") in tags and (942460, "paranoia-level/3") in tags
     # ingest stats atomic + sample in child table
     stats = dict(conn.execute("SELECT * FROM ingest_stats WHERE project_id=1").fetchone())
@@ -121,16 +123,21 @@ def test_migration_preserves_data_through_the_api(legacy_db):
     db, _ = legacy_db
     alerts = list(db.crs_alerts_iter(1, 942460))
     assert len(alerts) == 2
-    a = alerts[0]
+    by_target = {a["target"]: a for a in alerts}
+    a = by_target["ARGS:a"]
     # every derived/copied field reconstructed identically
     assert a["msg"] == "Meta chars" and a["pl"] == 3 and a["attack_class"] == "attack-sqli"
     assert a["points"] == 5
     assert a["uri"] == "/x?a=1"   # alert [uri] evidence preserved
-    assert a["tags_list"] == ["attack-sqli", "paranoia-level/3"]
-    assert a["label_note"] in (None, "legacy note")
-    # the labeled one keeps its verdict
-    labeled = [x for x in alerts if x["label"]]
-    assert labeled and labeled[0]["label"] == "false-positive"
+    assert len(a["tags_list"]) == 2
+    assert set(a["tags_list"]) == {"attack-sqli", "paranoia-level/3"}
+    assert a["label"] is None and a["label_note"] is None
+    assert a["label_source"] is None
+    # the labeled alert keeps its verdict/justification and remains explicit
+    labeled = by_target["ARGS:b"]
+    assert labeled["label"] == "false-positive"
+    assert labeled["label_note"] == "legacy note"
+    assert labeled["label_source"] is None
     # verdict API synthesized for combos
     v = db.verdicts(1)
     assert {x["kind"]: x["value"] for x in v} == {"combo": "/x\tARGS:a", "payload": "union select"}
@@ -160,8 +167,8 @@ def test_schema_is_3nf_on_fresh_projects(pid):
 def test_new_ingest_round_trips_tags_and_rule_facts(pid):
     from app import db
     alerts = list(db.crs_alerts_iter(pid, 942100))
-    assert alerts and all(a["msg"] == "SQL Injection Attack Detected via libinjection" or a["msg"]
-                          for a in alerts)
+    assert alerts
+    assert all(a["msg"] == "SQL Injection Attack Detected via libinjection" for a in alerts)
     assert all(a["points"] == 5 for a in alerts)      # computed from severity
     tagged = [a for a in db.crs_alerts_iter(pid) if a["tags_list"]]
     assert tagged, "demo CRS alerts carry tags"
@@ -223,6 +230,9 @@ def test_migration_adds_missing_alert_uri_column(tmp_path, monkeypatch):
     conn = sqlite3.connect(db_path)
     conn.executescript(INTERMEDIATE_SCHEMA)
     conn.execute("INSERT INTO projects(name, created_at) VALUES ('mid', '2026-01-01')")
+    conn.execute("INSERT INTO alerts(project_id,unique_id,rule_id,severity,target,"
+                 "matched_value,full_value,data) VALUES (1,'legacy',942460,'CRITICAL',"
+                 "'ARGS:x','','','d')")
     conn.commit()
     conn.close()
     import app.db as db
@@ -230,7 +240,13 @@ def test_migration_adds_missing_alert_uri_column(tmp_path, monkeypatch):
     db.init_db()
     conn = sqlite3.connect(db_path)
     assert "uri" in [r[1] for r in conn.execute("PRAGMA table_info(alerts)")]
+    raw = conn.execute("SELECT uri,matched_value,full_value FROM alerts"
+                       " WHERE unique_id='legacy'").fetchone()
+    assert raw == (None, None, None)  # missing URI stays missing; empty evidence normalizes
     conn.close()
+    legacy = next(db.alerts_iter(1))
+    assert legacy["uri"] == "" and legacy["msg"] == ""
+    assert legacy["matched_value"] is None and legacy["full_value"] is None
     # and ingest into that DB works end to end
     from app.parsers import ingest as run_ingest
     access, error = demo_texts()
@@ -264,3 +280,63 @@ def test_migration_adds_caddy_scoping_columns(tmp_path, monkeypatch):
     stats = db.ingest_stats(pid)
     assert stats["app_host"] == "vault.example"
     assert stats["filtered_requests"] == 2 and stats["filtered_waf"] == 3
+
+
+def test_rule_facts_are_per_project_snapshots(labeling_client, project_cleanup, monkeypatch):
+    """Regenerating the KB must not rewrite either project's ingested history."""
+    from app import db, kb_generated
+    from app.parsers import AccessRecord, AlertRecord
+
+    _, pid = labeling_client
+    other = db.create_project("other-ruleset", {})
+    project_cleanup.append(other)
+    request = AccessRecord(unique_id="other-u1", uri="/other", score_in=5)
+    alert = AlertRecord(unique_id="other-u1", rule_id=942460, msg="other ruleset",
+                        severity="critical", uri="/other", target="ARGS:x",
+                        matched_value="a", full_value="alpha", data="d", pl=4,
+                        attack_class="attack-sqli")
+    db.insert_dataset(other, [request], [alert])
+
+    assert db.rule_facts(pid)[942460]["msg"] == "m"
+    assert db.rule_facts(other)[942460]["msg"] == "other ruleset"
+    assert db.rule_facts(other)[942460]["pl"] == 4
+
+    monkeypatch.setitem(kb_generated.RULES, 942460, {"name": "regenerated", "pl": 1})
+    assert db.rule_facts(pid)[942460]["msg"] == "m"
+    assert db.rule_facts(other)[942460]["msg"] == "other ruleset"
+
+
+def test_hybrid_verdict_rebuild_preserves_atomic_combos(tmp_path, monkeypatch):
+    """A hybrid table with atomic columns but legacy NOT NULL value is rebuilt."""
+    db_path = tmp_path / "hybrid.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript("""
+    CREATE TABLE verdicts(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL,
+      kind TEXT NOT NULL, value TEXT NOT NULL, label TEXT NOT NULL,
+      note TEXT, created_at TEXT NOT NULL, deleted_at TEXT, uri TEXT, target TEXT);
+    INSERT INTO verdicts(project_id, kind, value, label, note, created_at, uri, target)
+    VALUES (1, 'combo', '/x' || char(9) || 'ARGS:a', 'false-positive', 'legit',
+            '2026-01-01', '/x', 'ARGS:a'),
+           (1, 'payload', 'union select', 'false-positive', 'probe',
+            '2026-01-01', NULL, NULL);
+    """)
+    conn.commit()
+    conn.close()
+
+    import app.db as db
+    monkeypatch.setattr(db, "DB_PATH", str(db_path))
+    db.init_db()
+
+    verdicts = db.verdicts(1)
+    combo = next(v for v in verdicts if v["kind"] == "combo")
+    assert combo["value"] == "/x\tARGS:a"
+    with db.get_db() as conn:
+        row = conn.execute("SELECT value, uri, target FROM verdicts WHERE id=?",
+                           (combo["id"],)).fetchone()
+        assert (row["value"], row["uri"], row["target"]) == (None, "/x", "ARGS:a")
+        value_col = next(r for r in conn.execute("PRAGMA table_info(verdicts)")
+                         if r["name"] == "value")
+        assert value_col["notnull"] == 0
+        conn.execute("INSERT INTO verdicts(project_id, kind, value, uri, target, label, created_at)"
+                     " VALUES (1, 'combo', NULL, '/new', 'ARGS:b', 'false-positive', '2026-01-02')")

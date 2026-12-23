@@ -1,5 +1,12 @@
+{% from "_icons.html" import back, alert %}
+{# Out-of-band (htmx responses only, nav_oob is set there): refresh the
+   top-nav label counters after this in-place swap #}
+{% if nav_oob %}{% with oob = true %}{% include "partials/nav_labels.html" %}{% endwith %}{% endif %}
 <div id="request-content">
-<h1 class="mono" style="font-size:18px">{{ req.method }} {{ req.uri }}</h1>
+<h1 class="mono" style="font-size:18px">{{ req.method }}
+  <span data-pv-kind="uri" data-pv-value="{{ uri_pat }}" title="Click for the pivot menu (correlate this endpoint / hunt / copy)">{{ req.uri }}</span></h1>
+
+<p class="backlink"><a href="/p/{{ project.id }}/requests">{{ back() }} All requests</a></p>
 
 <div class="grid">
   <div class="card">
@@ -9,7 +16,7 @@
       <dt>Score in / out</dt><dd><b>{{ req.score_in }}</b> / {{ req.score_out }}</dd>
       <dt>Status</dt><dd>{{ req.status }}</dd>
       <dt>Time</dt><dd>{{ req.ts }}</dd>
-      <dt>Client</dt><dd class="mono">{{ req.client_ip }}</dd>
+      <dt>Client</dt><dd class="mono"><span data-pv-kind="ip" data-pv-value="{{ req.client_ip }}" title="Click for the pivot menu (correlate this IP / source-IP overview / copy)">{{ req.client_ip }}</span></dd>
       <dt>Referer</dt><dd class="mono">{{ req.referer }}</dd>
       <dt>User agent</dt><dd class="mono">{{ req.user_agent }}</dd>
       <dt>Content type</dt><dd class="mono">{{ req.content_type }}</dd>
@@ -30,26 +37,28 @@
       <span class="small">{{ rstats.total }} alerts to judge</span></p>{% endif %}
     <p class="small"><b>Alerts are the judgment unit:</b> label one match group at a time in the
     score breakdown below — labeling one parameter does <u>not</u> confirm the others.
-    The form here is the whole-request convenience (labels ALL of this request's alerts).</p>
+    With propagation off, the form is the whole-request convenience (labels ALL of this request's alerts).
+    With propagation on, only matching open/owned alerts in the selected signature change.</p>
     <form method="post" action="/p/{{ project.id }}/req/{{ req.unique_id }}/label" hx-post="/p/{{ project.id }}/req/{{ req.unique_id }}/label" hx-target="#request-content" hx-swap="outerHTML" hx-disabled-elt="find button">
       <input type="hidden" name="sig_rule" value="{{ sig_rule }}">
       <input type="hidden" name="sig_target" value="{{ sig_target }}">
       <input type="hidden" name="sig_value" value="{{ sig_value }}">
       <p>
-        <label><input type="radio" name="label" value="false-positive" checked> false positive (all alerts)</label><br>
-        <label><input type="radio" name="label" value="true-positive"> true positive (all alerts)</label><br>
-        <label><input type="radio" name="label" value="suspicious"> suspicious (all alerts)</label><br>
+        <label><input type="radio" name="label" value="false-positive" checked> false positive</label><br>
+        <label><input type="radio" name="label" value="true-positive"> true positive</label><br>
         <label><input type="radio" name="label" value="none"> clear labels</label>
       </p>
       <p><label>Justification / note<br><textarea name="note" placeholder="Why is this a false positive (or an attack)?"></textarea></label></p>
       {% if siblings %}
       <p>
         <label><input type="checkbox" name="propagate" value="true" checked>
-        Apply the same label to the <b>{{ siblings|length }}</b> sibling request(s) with the same
-        signature (rule {{ sig_rule }}, {{ sig_target }})</label>
+        Fill open matching alerts on this request and the <b>{{ siblings|length }}</b> sibling request(s)
+        with the same signature (rule {{ sig_rule }}, {{ sig_target }}{% if sig_value %}, value {{ sig_value }}{% endif %});
+        re-judgment and clear affect only matching alerts owned by this signature,
+        preserving explicit judgments and other match groups</label>
       </p>
       {% endif %}
-      <button type="submit">Save whole-request verdict</button>
+      <button type="submit">Save verdict</button>
     </form>
   </div>
 </div>
@@ -60,21 +69,25 @@
   <p class="small">Identical alerts are grouped: they are one alert per <b>parameter instance</b>
   (e.g. a request submitting <span class="mono">ids[]</span> 9× produces 9 identical alerts —
   each one scores). ×N shows the instance count.</p>
+  <div class="table-scroll">
   <table>
+    <thead>
     <tr><th>Rule</th><th>Message</th><th>Severity</th><th class="num">Points</th>
         <th>Target</th><th>Match in context</th><th>Group verdict</th></tr>
+    </thead>
+    <tbody>
     {% for a in evidence.score_breakdown %}
     <tr>
       <td><a href="/p/{{ project.id }}/cluster/{{ a.rule_id }}"><b>{{ a.rule_id }}</b></a>{% if a.count > 1 %} <span class="badge pl">×{{ a.count }}</span>{% endif %}</td>
       <td>{{ a.msg[:80] }}</td>
       <td>{{ a.severity }}</td>
       <td class="num">{% if a.count > 1 %}{{ a.total_points }} <span class="small">({{ a.points }}×{{ a.count }})</span>{% else %}{{ a.points }}{% endif %}</td>
-      <td class="mono"><a href="/p/{{ project.id }}/req/{{ req.unique_id }}?sig_rule={{ a.rule_id }}&sig_target={{ a.target | urlencode }}&sig_value={{ (a.full_value or a.matched_value or '') | urlencode }}">{{ a.target }}</a></td>
+      <td class="mono"><a href="/p/{{ project.id }}/req/{{ req.unique_id }}?sig_rule={{ a.rule_id }}&sig_target={{ a.target | urlencode }}&sig_value={{ (a.full_value or a.matched_value or '') | urlencode }}" data-pv-kind="combo" data-pv-value="{{ uri_pat }}" data-pv-target="{{ a.target }}" data-pv-href="/p/{{ project.id }}/req/{{ req.unique_id }}?sig_rule={{ a.rule_id }}&amp;sig_target={{ a.target | urlencode }}&amp;sig_value={{ (a.full_value or a.matched_value or '') | urlencode }}" data-pv-label="Drill into same-signature siblings" title="Click for the pivot menu (or use the first item to drill into siblings)">{{ a.target }}</a></td>
       <td class="mono">
         {% if a.full_value and a.matched_value and a.matched_value|length > 0 and a.matched_value in a.full_value %}
-          {{ a.full_value | replace(a.matched_value, '<mark>' ~ a.matched_value ~ '</mark>') | safe }}
-        {% elif a.full_value %}{{ a.full_value }}
-        {% elif a.matched_value %}matched: <mark>{{ a.matched_value }}</mark>{% endif %}
+          <span data-pv-kind="value" data-pv-value="{{ a.full_value }}" title="Click for the pivot menu (hunt / correlate / copy this payload)">{{ a.full_value | replace(a.matched_value, '<mark>' ~ a.matched_value ~ '</mark>') | safe }}</span>
+        {% elif a.full_value %}<span data-pv-kind="value" data-pv-value="{{ a.full_value }}">{{ a.full_value }}</span>
+        {% elif a.matched_value %}<span data-pv-kind="value" data-pv-value="{{ a.matched_value }}">matched: <mark>{{ a.matched_value }}</mark></span>{% endif %}
       </td>
       <td>
         {% if a.label %}<span class="badge {{ 'l-fp' if a.label == 'false-positive' else 'l-tp' if a.label == 'true-positive' else 'l-susp' }}">{{ a.label }}</span>{% endif %}
@@ -87,7 +100,6 @@
           <select name="label">
             <option value="false-positive">FP</option>
             <option value="true-positive">TP</option>
-            <option value="suspicious">suspicious</option>
             <option value="none">clear</option>
           </select>
           <button type="submit" title="Label only this match group — other groups stay as they are">label</button>
@@ -95,17 +107,23 @@
       </td>
     </tr>
     {% endfor %}
+    </tbody>
   </table>
+  </div>
 </div>
 
 {% if evidence.params %}
 <div class="card">
   <h2>Reconstructed parameters <span class="small">(from alert evidence)</span></h2>
+  <div class="table-scroll">
   <table>
+    <thead>
     <tr><th>Parameter</th><th class="num">Instances</th><th>Value(s)</th><th>Rules that fired</th></tr>
+    </thead>
+    <tbody>
     {% for p in evidence.params %}
     <tr>
-      <td class="mono">{{ p.name }}</td>
+      <td class="mono"><span data-pv-kind="target" data-pv-value="{{ p.name }}" title="Click for the pivot menu (hunt / correlate this parameter)">{{ p.name }}</span></td>
       <td class="num">{% if p.instances > 1 %}<span class="badge v-yellow">×{{ p.instances }}</span>{% else %}1{% endif %}</td>
       <td class="mono">{{ p['values'] | join(' | ') }}
         {% for val in p['values'] %}{% if payload_verdicts.get(val) %}
@@ -116,9 +134,11 @@
       <td>{% for r in p.rules %}<a href="/p/{{ project.id }}/cluster/{{ r }}"><span class="badge pl">{{ r }}</span></a> {% endfor %}</td>
     </tr>
     {% endfor %}
+    </tbody>
   </table>
+  </div>
   {% if evidence.params | selectattr('instances', 'gt', 1) | list %}
-  <p class="small">⚠ Parameters with ×N instances were submitted several times in the same
+  <p class="small">{{ alert() }} Parameters with ×N instances were submitted several times in the same
   request (array syntax or query string + body). If the instances carry <i>different</i>
   values, this is parameter pollution — see the
   <a href="/p/{{ project.id }}/hunt?view=duplicates">Duplicates hunt</a>.</p>
@@ -136,8 +156,12 @@
 {% if siblings %}
 <div class="card">
   <h2>Same-signature requests <span class="small">(rule {{ sig_rule }}, {{ sig_target }})</span></h2>
+  <div class="table-scroll">
   <table>
+    <thead>
     <tr><th class="num">Score</th><th>Label</th><th>Unique ID</th></tr>
+    </thead>
+    <tbody>
     {% for s in siblings %}
     <tr>
       <td class="num">{{ s.score_in }}</td>
@@ -145,7 +169,9 @@
       <td class="mono"><a href="/p/{{ project.id }}/req/{{ s.unique_id }}">{{ s.unique_id }}</a></td>
     </tr>
     {% endfor %}
+    </tbody>
   </table>
+  </div>
 </div>
 {% endif %}
 </div>

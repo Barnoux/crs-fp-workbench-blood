@@ -44,15 +44,17 @@ def test_duplicates_report_hpp(pid):
 
 
 def test_cluster_unique_matches(pid):
-    from app import analysis
+    from app import analysis, db
     d = analysis.cluster_detail(pid, 920273)
-    assert d["n"] == 12961
-    # identical alerts collapse: fewer unique (request, target) matches
-    assert d["n_unique_matches"] < d["n"]
-    assert d["n_unique_matches"] + d["n_duplicate_alerts"] == d["n"]
+    alerts = list(db.alerts_iter(pid, 920273))
+    expected_unique = len({(a["unique_id"], a["target"]) for a in alerts})
+    assert d["n"] == len(alerts) == 12961
+    # independent raw-alert count: identical alerts collapse by request + target
+    assert d["n_unique_matches"] == expected_unique < d["n"]
+    assert d["n_duplicate_alerts"] == len(alerts) - expected_unique
     # clusters list exposes the same metric
     c = next(x for x in analysis.clusters(pid) if x["rule_id"] == 920273)
-    assert c["n_unique"] == d["n_unique_matches"]
+    assert c["n_unique"] == expected_unique
 
 
 def test_request_breakdown_grouping(pid):

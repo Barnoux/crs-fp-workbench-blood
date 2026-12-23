@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_icons.html" import alert %}
 {% block title %}Hotspots — {{ project.name }}{% endblock %}
 {% block content %}
 <h1>Tuning hotspots <span class="small">(endpoint, target) tuples by CRS alert mass</span></h1>
@@ -6,7 +7,7 @@
 {% set bad = gaps | selectattr('tp_alerts') | list %}
 {% if bad %}
 <div class="warn">
-  <b>⚠ Your own rule covers what looks like a real attack.</b>
+  <b>{{ alert() }} Your own rule covers what looks like a real attack.</b>
   {% for g in bad %}
   On <span class="mono">{{ g.endpoint }}</span>, your custom rule fires on requests
   carrying <b>{{ g.tp_alerts }} TP/suspicious-labeled CRS alert(s)</b> — if that rule
@@ -16,28 +17,53 @@
 </div>
 {% endif %}
 
-<p class="small">The worklist, heaviest first: these tuples generate the most alert
-mass. Work top-down — confirm the tuples that are pure noise, and fix them in your
-WAF tuning conf. <b>Covered</b> means one of your own 900-series rules already fires
+{% set blind = rows | selectattr('blocked_unrev') | list %}
+{% if blind %}
+<div class="warn">
+  <b>{{ alert() }} Blocked by the WAF but not yet reviewed — blind spots.</b>
+  {% for r in blind %}
+  <span class="mono">{{ r.uri }}</span>{% if r.target %} <span class="mono">{{ r.target }}</span>{% endif %}
+  — {{ r.blocked_unrev }} blocked request(s) with unreviewed alerts
+  (<a href="/p/{{ project.id }}/cluster/{{ r.rules[0][0] }}/combo?uri={{ r.uri | urlencode }}&amp;target={{ r.target | urlencode }}">review</a>){{ "<br>" if not loop.last }}
+  {% endfor %}
+</div>
+{% endif %}
+
+<p class="small">The worklist: tuples whose requests were <b>blocked by the WAF while
+still unreviewed</b> sort first (blind spots), then tuples with unreviewed mass,
+heaviest first. A tuple that is <b>fully labeled</b> is <b>ok</b> — your verdicts already
+carry the judgment, so it needs no custom-rule coverage and sorts last.
+<b>Covered</b> means one of your own 900-series rules already fires
 on that endpoint (see <a href="/p/{{ project.id }}/custom-rules">Your rules</a>) —
-if CRS still alerts there, your rule monitors the traffic but silences nothing.</p>
+for tuples still generating unjudged mass, coverage is what would silence them
+in the WAF conf.</p>
 
 <div class="card">
+  <div class="table-scroll">
   <table>
-    <tr><th>Endpoint</th><th>Target</th><th class="num">Alerts</th>
+    <thead>
+    <tr><th>Endpoint</th><th>Target</th><th>Status</th><th class="num">Alerts</th>
         <th class="num">Mass</th><th class="num">FP mass</th><th class="num">Requests</th>
+        <th class="num">Blocked</th>
         <th>Rules</th><th>Labels</th><th>Your coverage</th></tr>
-    {% for r in rows[:40] %}
+    </thead>
+    <tbody>
+    {% for r in (rows if show == 'all' else rows[:40]) %}
     <tr>
-      <td class="mono">{% if r.target %}<a href="/p/{{ project.id }}/cluster/{{ r.rules[0][0] }}/combo?uri={{ r.uri | urlencode }}&amp;target={{ r.target | urlencode }}">{{ r.uri }}</a>{% else %}<a href="/p/{{ project.id }}/cluster/{{ r.rules[0][0] }}/combo?uri={{ r.uri | urlencode }}&amp;target=">{{ r.uri }}</a>{% endif %}</td>
+      <td class="mono">{% if r.target %}<a href="/p/{{ project.id }}/cluster/{{ r.rules[0][0] }}/combo?uri={{ r.uri | urlencode }}&amp;target={{ r.target | urlencode }}" data-pv-kind="uri" data-pv-value="{{ r.uri }}" data-pv-href="/p/{{ project.id }}/cluster/{{ r.rules[0][0] }}/combo?uri={{ r.uri | urlencode }}&amp;target={{ r.target | urlencode }}" data-pv-label="Drill into this combo" title="Click for the pivot menu (correlate this endpoint)">{{ r.uri }}</a>{% else %}<a href="/p/{{ project.id }}/cluster/{{ r.rules[0][0] }}/combo?uri={{ r.uri | urlencode }}&amp;target=" data-pv-kind="uri" data-pv-value="{{ r.uri }}" data-pv-href="/p/{{ project.id }}/cluster/{{ r.rules[0][0] }}/combo?uri={{ r.uri | urlencode }}&amp;target=" data-pv-label="Drill into this combo" title="Click for the pivot menu (correlate this endpoint)">{{ r.uri }}</a>{% endif %}</td>
       <td class="mono">{% if r.target %}{{ r.target }}{% else %}<i>(no variable)</i>{% endif %}</td>
-      <td class="num">{{ r.alerts }}</td>
-      <td class="num">{{ r.mass }}</td>
+      <td>{% if r.blocked_unrev %}<span class="badge l-blocked" title="Blocked by the WAF with unreviewed CRS alerts — blind spot">{{ alert() }} blind spot</span>
+          {% elif r.n_unrev %}<span class="badge l-unrev" title="{{ r.n_unrev }} alert(s) not yet judged">work</span>
+          {% elif r.blocked_tp %}<span class="badge v-green" title="Blocked and judged true-positive — the WAF stopped a real attack, normal behavior">ok — blocked TP</span>
+          {% else %}<span class="badge v-green" title="Fully labeled — the verdicts carry the judgment; no custom-rule coverage needed">ok</span>{% endif %}</td>
+      <td class="num">{{ r.alerts | num }}</td>
+      <td class="num">{{ r.mass | num }}</td>
       <td class="num">{% if r.mass_fp %}<span class="badge l-fp">{{ r.mass_fp }}</span>{% else %}0{% endif %}</td>
-      <td class="num">{{ r.reqs }}</td>
+      <td class="num">{{ r.reqs | num }}</td>
+      <td class="num">{% if r.blocked_unrev %}<span class="badge l-blocked" title="{{ r.blocked_unrev }} of these blocked requests still have unreviewed alerts">{{ alert() }} {{ r.blocked }} ({{ r.blocked_unrev }} unrev)</span>{% elif r.blocked %}{{ r.blocked }}{% else %}0{% endif %}</td>
       <td class="small">{% for rid, n in r.rules[:6] %}<a href="/p/{{ project.id }}/cluster/{{ rid }}">{{ rid }}</a>{% if n > 1 %} <span class="badge pl">×{{ n }}</span>{% endif %}{{ ", " if not loop.last }}{% endfor %}{% if r.rules | length > 6 %} +{{ r.rules | length - 6 }} more{% endif %}</td>
       <td>
-        {% if r.labels.false_positive %}<span class="badge l-fp">FP {{ r.labels.false_positive }}</span>{% endif %}
+        {% if r.labels['false-positive'] %}<span class="badge l-fp">FP {{ r.labels['false-positive'] }}</span>{% endif %}
         {% if r.labels['true-positive'] %}<span class="badge l-tp">TP {{ r.labels['true-positive'] }}</span>{% endif %}
         {% if r.labels.suspicious %}<span class="badge l-susp">susp {{ r.labels.suspicious }}</span>{% endif %}
         {% if r.labels.unreviewed %}<span class="badge l-unrev">unrev {{ r.labels.unreviewed }}</span>{% endif %}
@@ -45,15 +71,20 @@ if CRS still alerts there, your rule monitors the traffic but silences nothing.<
       <td>
         {% if r.covered_by %}
         <span class="badge v-green" title="Your rule(s) {{ r.covered_by | join(', ') }} fire on this endpoint">covered: {{ r.covered_by | join(', ') }}</span>
+        {% elif r.full %}
+        <span class="badge cls" title="Fully labeled already — coverage not needed">not covered</span>
         {% else %}
         <span class="badge v-red" title="No custom rule fires on this endpoint — new tuning would start here">not covered</span>
         {% endif %}
       </td>
     </tr>
     {% endfor %}
+    </tbody>
   </table>
+  </div>
   {% if rows | length > 40 %}
-  <p class="small">+ {{ rows | length - 40 }} lighter tuples not shown.</p>
+  <p class="small">{% if show == 'all' %}showing all {{ rows | length }} tuples{% else %}+ {{ rows | length - 40 }} lighter tuples not shown —
+    <a href="/p/{{ project.id }}/hotspots?show=all">show all {{ rows | length }}</a>{% endif %}</p>
   {% endif %}
 </div>
 {% endblock %}

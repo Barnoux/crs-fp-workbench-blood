@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Verify rule independence of a CRS ruleset.
 
-The workbench's alert-level simulation subtracts excluded alerts and
-recomputes the score distribution. That is only honest if the rules are
+Alert-level simulation is a roadmap feature: it would subtract excluded alerts
+and recompute the score distribution. That is only honest if the rules are
 INDEPENDENT detectors: no DETECTION rule fires (or stops firing)
-because a DIFFERENT detection rule computed a transaction variable.
+because a DIFFERENT detection rule computed a transaction variable. This tool
+checks that premise for future simulation and for current exclusion analysis.
 
 This tool scans a CRS rules directory and proves (or disproves) that
 property. It joins SecRule continuation lines (the id: and the TX access

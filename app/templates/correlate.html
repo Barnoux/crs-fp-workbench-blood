@@ -1,0 +1,107 @@
+{% extends "base.html" %}
+{% block title %}Correlate — {{ project.name }}{% endblock %}
+{% block content %}
+<h1>Correlate: {{ rep.why }}
+  <span class="mono" style="font-size:16px" data-pv-kind="{{ rep.kind }}" data-pv-value="{{ rep.value }}"{% if rep.target %} data-pv-target="{{ rep.target }}"{% endif %}>{{ rep.value[:120] }}{% if rep.target %} → {{ rep.target }}{% endif %}</span>
+</h1>
+
+<p class="small">Everything in this project sharing that {{ rep.why }} — the pivot from one
+datum to every connected request, across <b>all</b> rules (not just one cluster).</p>
+
+<div class="grid">
+  <div class="card">
+    <h2>Scope</h2>
+    <dl class="kv">
+      <dt>Requests matched</dt><dd><b>{{ rep.n_requests | num }}</b></dd>
+      <dt>Alerts on those requests</dt><dd>{{ rep.n_request_alerts | num }} total · mass {{ rep.mass | num }} points</dd>
+      {% if rep.kind != 'ip' %}<dt>Direct alert matches</dt><dd>{{ rep.n_matched_alerts | num }}</dd>{% endif %}
+      <dt>Blocked (score ≥ {{ threshold }})</dt><dd>{{ rep.blocked | num }} of {{ rep.n_requests | num }}</dd>
+      <dt>Verdicts</dt>
+      <dd>
+        {% if rep.verdicts.get('false-positive') %}<span class="badge l-fp">clean {{ rep.verdicts.get('false-positive') }}</span>{% endif %}
+        {% if rep.verdicts.get('partial') %}<span class="badge v-yellow">partial {{ rep.verdicts.get('partial') }}</span>{% endif %}
+        {% if rep.verdicts.get('true-positive') %}<span class="badge l-tp">TP {{ rep.verdicts.get('true-positive') }}</span>{% endif %}
+        {% if rep.verdicts.get('suspicious') %}<span class="badge l-susp">susp {{ rep.verdicts.get('suspicious') }}</span>{% endif %}
+        {% if rep.verdicts.get('unreviewed') %}<span class="badge l-unrev">unrev {{ rep.verdicts.get('unreviewed') }}</span>{% endif %}
+        {% if rep.verdicts.get('no-alerts') %}<span class="badge l-unrev">no-alerts {{ rep.verdicts.get('no-alerts') }}</span>{% endif %}
+      </dd>
+      {% if rep.rules_on_value %}
+      <dt>Rules touching it</dt>
+      <dd>{% for rid, n in rep.rules_on_value[:12] %}<a href="/p/{{ project.id }}/cluster/{{ rid }}"><span class="badge pl">{{ rid }}</span></a>{% if n > 1 %}×{{ n }}{% endif %} {{ " " if not loop.last }}{% endfor %}{% if rep.rules_on_value | length > 12 %} +{{ rep.rules_on_value | length - 12 }} more{% endif %}</dd>
+      {% endif %}
+    </dl>
+  </div>
+
+  <div class="card">
+    <h2>Jump</h2>
+    <p>
+      <a class="btn" href="/p/{{ project.id }}/hunt?view=pivot&dim=value&q={{ rep.value | urlencode }}">Hunt this value</a>
+      {% if rep.kind != 'ip' %}<a class="btn" href="/p/{{ project.id }}/hunt?view=ips">Source IPs</a>{% endif %}
+      <a class="btn" href="/p/{{ project.id }}/requests">All requests</a>
+    </p>
+    <p class="small">Label from here with the usual per-match-group precision on each request page —
+    or on a cluster page for the rule-wide pattern.</p>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Matched requests <span class="small">({{ rep.n_requests | num }}, heaviest score first)</span></h2>
+  <div class="table-scroll">
+  <table>
+    <thead>
+    <tr><th class="num">Score</th><th>Method</th><th>URI</th><th class="num">Status</th>
+        <th>Verdict</th><th class="num">Alerts</th><th class="num">Mass</th>
+        <th>Client</th><th>Rules</th><th>Unique ID</th></tr>
+    </thead>
+    <tbody>
+    {% for r in rep.requests %}
+    <tr>
+      <td class="num"><b>{{ r.score_in }}</b></td>
+      <td>{{ r.method }}</td>
+      <td class="mono"><a href="/p/{{ project.id }}/req/{{ r.unique_id }}">{{ r.uri[:90] }}</a></td>
+      <td class="num">{{ r.status }}</td>
+      <td>
+        {% if r.verdict == 'false-positive' %}<span class="badge l-fp">clean</span>
+        {% elif r.verdict == 'partial' %}<span class="badge v-yellow">partial</span>
+        {% elif r.verdict == 'true-positive' %}<span class="badge l-tp">TP</span>
+        {% elif r.verdict == 'suspicious' %}<span class="badge l-susp">suspicious</span>
+        {% elif r.verdict == 'no-alerts' %}<span class="badge l-unrev">no alerts</span>
+        {% else %}<span class="badge l-unrev">unreviewed</span>{% endif %}
+      </td>
+      <td class="num">{{ r.n_alerts | num }}</td>
+      <td class="num">{{ r.mass | num }}</td>
+      <td class="mono"><span data-pv-kind="ip" data-pv-value="{{ r.client_ip }}">{{ r.client_ip }}</span></td>
+      <td class="small">{% for rid in r.rules[:6] %}<a href="/p/{{ project.id }}/cluster/{{ rid }}">{{ rid }}</a>{{ " " if not loop.last }}{% endfor %}{% if r.rules | length > 6 %}…{% endif %}</td>
+      <td class="mono"><a href="/p/{{ project.id }}/req/{{ r.unique_id }}">{{ r.unique_id }}</a></td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+
+{% if rep.matched_alerts %}
+<div class="card">
+  <h2>Alerts carrying the correlated value <span class="small">({{ rep.n_matched_alerts | num }}, first 200)</span></h2>
+  <div class="table-scroll">
+  <table>
+    <thead>
+    <tr><th>Rule</th><th>Target</th><th>URI</th><th>Value</th><th>Label</th><th>Request</th></tr>
+    </thead>
+    <tbody>
+    {% for a in rep.matched_alerts %}
+    <tr>
+      <td><a href="/p/{{ project.id }}/cluster/{{ a.rule_id }}"><b>{{ a.rule_id }}</b></a></td>
+      <td class="mono">{{ a.target }}</td>
+      <td class="mono">{{ a.uri[:70] }}</td>
+      <td class="mono">{{ ((a.full_value if a.full_value is not none else a.matched_value) or '')[:80] }}</td>
+      <td>{% if a.label %}<span class="badge {{ 'l-fp' if a.label == 'false-positive' else 'l-tp' if a.label == 'true-positive' else 'l-susp' }}">{{ a.label }}</span>{% endif %}</td>
+      <td class="mono"><a href="/p/{{ project.id }}/req/{{ a.unique_id }}">{{ a.unique_id }}</a></td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+{% endif %}
+{% endblock %}

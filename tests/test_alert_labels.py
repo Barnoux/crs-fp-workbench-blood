@@ -109,31 +109,19 @@ def test_entities_param_scope_confirms_its_values_transparently(client_with_demo
     client, pid = client_with_demo
     from app import analysis, db
 
-    # 1) CONTENT scope first: only the ARGS_NAMES echo is confirmed,
-    #    the parameter's values ('node/8' etc.) stay unreviewed
-    client.post(f"/p/{pid}/cluster/920273/label-value",
-                data={"value": "entities[]", "label": "false-positive",
-                      "note": "name only"},
-                follow_redirects=False)
-    d = analysis.cluster_detail(pid, 920273)
-    by_val = {p["value"]: p for p in d["payloads"]}
-    assert by_val["node/8"]["labels"].get("unreviewed") == 333
-    assert by_val["entities[]"]["labels"].get("false-positive") == 665
-
-    # reset, then 2) PARAM scope: name echoes + value alerts, all on quickedit
-    client.post(f"/p/{pid}/cluster/920273/label-value",
-                data={"value": "entities[]", "label": "none",
-                      "as_param": "true", "apply_matches": "true"},
-                follow_redirects=False)
-    client.post(f"/p/{pid}/cluster/920273/label-value",
-                data={"value": "entities[]", "label": "false-positive",
-                      "note": "quickedit entities parameter",
-                      "apply_matches": "true", "as_param": "true"},
-                follow_redirects=False)
+    # PARAM scope from a fresh project: name echoes + value alerts on quickedit.
+    # Content-only scope is covered independently in the fields[] test above.
+    r = client.post(f"/p/{pid}/cluster/920273/label-value",
+                    data={"value": "entities[]", "label": "false-positive",
+                          "note": "quickedit entities parameter",
+                          "apply_matches": "true", "as_param": "true"},
+                    follow_redirects=False)
+    assert r.status_code == 303
     alerts = analysis.alerts_for_pattern(pid, "param", "entities[]")
     assert len(alerts) == 1995
     assert {a["uri"] for a in alerts} == {"/drupal/index.php/quickedit/metadata"}
     assert all(a["label"] == "false-positive" for a in alerts)
+    assert [(v["kind"], v["value"]) for v in db.verdicts(pid)] == [("param", "entities[]")]
 
     # the VALUES of the parameter ('node/8' x333 etc.) are confirmed — and now
     # the payload hunt attributes them to their carrying parameter
@@ -182,3 +170,24 @@ def test_fields_case_then_group_label_completes_the_request(client_with_demo):
     others = [a for a in db.alerts_iter(pid, 920273)
               if a["unique_id"] != uid and a["target"] == "ARGS:entities[]"]
     assert all(a["label"] is None for a in others)
+    # Judge every remaining match group on this request through the same route.
+    seen = set()
+    for alert in [a for a in db.request_alerts(pid, uid) if a["label"] is None]:
+        key = (alert["rule_id"], alert["target"],
+               alert["matched_value"], alert["full_value"])
+        if key in seen:
+            continue
+        seen.add(key)
+        response = client.post(
+            f"/p/{pid}/req/{uid}/label-group",
+            data={"rule_id": str(alert["rule_id"]), "target": alert["target"],
+                  "matched_value": alert["matched_value"] or "",
+                  "full_value": alert["full_value"] or "",
+                  "label": "false-positive", "note": "remaining benign evidence"},
+            headers={"HX-Request": "true"})
+        assert response.status_code == 200
+
+    assert all(a["label"] == "false-positive" for a in db.request_alerts(pid, uid))
+    stats = analysis.request_stats(pid)[uid]
+    assert stats["verdict"] == "false-positive"
+    assert stats["unreviewed"] == 0

@@ -11,6 +11,8 @@ Third normal form:
   severity-derived points (computed at read), no CSV tag lists. alerts.uri
   is the alert line's own [uri] evidence (path only) — a different fact
   from requests.uri (which carries the query string), not a copy of it.
+  label_source distinguishes explicit labels (NULL) from pattern- and
+  signature-owned labels so broad actions preserve explicit judgments.
 """
 from __future__ import annotations
 
@@ -81,7 +83,8 @@ CREATE TABLE IF NOT EXISTS alerts(
                                 -- carries the query string; different fact)
   target TEXT, matched_value TEXT, full_value TEXT,
   data TEXT,
-  label TEXT, label_note TEXT
+  label TEXT, label_note TEXT,
+  label_source TEXT              -- verdict:<id> / signature:<key>; NULL = explicit
 );
 CREATE INDEX IF NOT EXISTS idx_al_rule ON alerts(project_id, rule_id);
 CREATE INDEX IF NOT EXISTS idx_al_uid ON alerts(project_id, unique_id);
@@ -95,7 +98,7 @@ CREATE INDEX IF NOT EXISTS idx_al_tag ON alert_tags(tag);
 CREATE TABLE IF NOT EXISTS verdicts(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id INTEGER NOT NULL,
-  kind TEXT NOT NULL,                 -- 'payload' | 'combo' (legacy 'ip': tombstoned)
+  kind TEXT NOT NULL,                 -- 'payload' | 'param' | 'combo' (legacy 'ip': tombstoned)
   value TEXT,                         -- payload string | ip (combo: NULL)
   uri TEXT,                           -- combo: the uri half (else NULL)
   target TEXT,                        -- combo: the target half (else NULL)
@@ -111,11 +114,11 @@ CREATE INDEX IF NOT EXISTS idx_verdict_pat ON verdicts(project_id, kind, value);
 # alert_tags, points computed from severity — the 3NF joins
 _ALERT_SELECT = """
 SELECT a.id, a.project_id, a.unique_id, a.rule_id, a.severity,
-       r.msg AS msg, r.pl AS pl, r.attack_class AS attack_class,
-       a.uri,
+       COALESCE(r.msg, '') AS msg, r.pl AS pl, r.attack_class AS attack_class,
+       COALESCE(a.uri, '') AS uri,
        a.target, a.matched_value, a.full_value, a.data,
        COALESCE(tg.tags, '') AS tags,
-       a.label, a.label_note
+       a.label, a.label_note, a.label_source
 FROM alerts a
 LEFT JOIN rules r ON r.project_id = a.project_id AND r.rule_id = a.rule_id
 LEFT JOIN (SELECT t.alert_id, GROUP_CONCAT(t.tag) AS tags
@@ -184,12 +187,16 @@ def _migrate(conn):
     ingest_stats scalars plus the mismatch-sample child table, combo
     verdicts split into atomic uri/target, and the copied/derived columns
     (alerts.msg/pl/attack_class/points/tags, requests.label*) drop.
-    Later shapes only gain columns (alerts.uri; the Caddy app-scoping
-    ingest_stats columns) — additive, never destructive."""
-    vcols = _columns(conn, "verdicts")
-    if "deleted_at" not in vcols:
+    Later shapes only gain columns (alerts.uri and label_source; the Caddy
+    app-scoping ingest_stats columns) — additive, never destructive. Legacy
+    labels have NULL label_source and therefore remain explicit."""
+    vinfo = {r["name"]: r for r in conn.execute("PRAGMA table_info(verdicts)")}
+    if "deleted_at" not in vinfo:
         conn.execute("ALTER TABLE verdicts ADD COLUMN deleted_at TEXT")
-    if "uri" not in vcols:
+    # rebuild when the atomic columns are missing OR when value is still
+    # NOT NULL (hybrid DBs that gained uri/target additively never dropped
+    # the legacy constraint, so combo inserts with value NULL fail)
+    if "uri" not in vinfo or vinfo["value"]["notnull"]:
         _rebuild_verdicts_3nf(conn)
 
     tables = _table_names(conn)
@@ -200,7 +207,11 @@ def _migrate(conn):
         _migrate_alerts_3nf(conn)
     # intermediate dev builds never recorded the alert's [uri] evidence:
     # the column exists (NULL), joins fall back to time-fit
-    _add_missing_columns(conn, "alerts", {"uri": "TEXT"})
+    _add_missing_columns(conn, "alerts", {"uri": "TEXT", "label_source": "TEXT"})
+    # Empty match evidence means "not captured", just like NULL. Normalize it
+    # once so signature filters and match-group updates share one data shape.
+    conn.execute("UPDATE alerts SET matched_value=NULL WHERE matched_value=''")
+    conn.execute("UPDATE alerts SET full_value=NULL WHERE full_value=''")
     rcols = _columns(conn, "requests")
     for col in ("label", "label_note", "labeled_at"):
         if col in rcols:
@@ -319,14 +330,14 @@ def insert_dataset(project_id: int, requests: list[AccessRecord],
             "INSERT INTO alerts(project_id,unique_id,rule_id,severity,uri,target,"
             "matched_value,full_value,data) VALUES (?,?,?,?,?,?,?,?,?)",
             [(project_id, a.unique_id, a.rule_id, a.severity, a.uri, a.target,
-              a.matched_value, a.full_value, a.data) for a in alerts if not a.tags])
+              a.matched_value or None, a.full_value or None, a.data) for a in alerts if not a.tags])
         # tagged alerts: insert one by one to know the ids for alert_tags
         for a in (a for a in alerts if a.tags):
             cur = db.execute(
                 "INSERT INTO alerts(project_id,unique_id,rule_id,severity,uri,target,"
                 "matched_value,full_value,data) VALUES (?,?,?,?,?,?,?,?,?)",
                 (project_id, a.unique_id, a.rule_id, a.severity, a.uri, a.target,
-                 a.matched_value, a.full_value, a.data))
+                 a.matched_value or None, a.full_value or None, a.data))
             db.executemany("INSERT OR IGNORE INTO alert_tags(alert_id, tag) VALUES (?,?)",
                            [(cur.lastrowid, t) for t in a.tags])
 
@@ -394,30 +405,23 @@ def set_request_label(pid: int, uid: str, label: str | None, note: str | None):
     bulk_set_label(pid, [uid], label, note)
 
 
-def bulk_set_label(pid: int, uids: list[str], label: str, note: str | None,
-                   only_unreviewed: bool = False) -> int:
-    """Whole-request convenience for a set of requests: labels all their alerts.
-
-    With `only_unreviewed`, never overwrite an existing FP/TP/suspicious
-    judgment (e.g. when labeling a known-good IP). Returns rows updated."""
-    q = "UPDATE alerts SET label=?, label_note=? WHERE project_id=? AND unique_id=?"
-    if only_unreviewed:
-        q += " AND label IS NULL"
+def bulk_set_label(pid: int, uids: list[str], label: str | None, note: str | None) -> int:
+    """Explicitly label all alerts of requests and clear their pattern provenance."""
+    q = ("UPDATE alerts SET label=?, label_note=?, label_source=NULL"
+         " WHERE project_id=? AND unique_id=?")
     with get_db() as db:
         cur = db.executemany(q, [(label, note, pid, u) for u in uids])
         return cur.rowcount
 
 
-def bulk_set_label_if_unreviewed(pid: int, uids: list[str], label: str, note: str | None) -> int:
-    return bulk_set_label(pid, uids, label, note, only_unreviewed=True)
-
-
-def bulk_set_alert_label(pid: int, alert_ids: list[int], label: str | None, note: str | None):
-    """Label specific alerts — the primary, precise judgment unit."""
+def bulk_set_alert_label(pid: int, alert_ids: list[int], label: str | None,
+                         note: str | None, source: str | None = None):
+    """Label alerts and record their source; NULL source means explicit judgment."""
     with get_db() as db:
         db.executemany(
-            "UPDATE alerts SET label=?, label_note=? WHERE project_id=? AND id=?",
-            [(label, note, pid, aid) for aid in alert_ids])
+            "UPDATE alerts SET label=?, label_note=?, label_source=?"
+            " WHERE project_id=? AND id=?",
+            [(label, note, source, pid, aid) for aid in alert_ids])
 
 
 def label_alert_group(pid: int, uid: str, rule_id: int, target: str,
@@ -426,7 +430,8 @@ def label_alert_group(pid: int, uid: str, rule_id: int, target: str,
     """Label all alerts of one match group on a request (NULL-safe comparison)."""
     with get_db() as db:
         cur = db.execute(
-            "UPDATE alerts SET label=?, label_note=? WHERE project_id=? AND unique_id=?"
+            "UPDATE alerts SET label=?, label_note=?, label_source=NULL"
+            " WHERE project_id=? AND unique_id=?"
             " AND rule_id=? AND target=? AND matched_value IS ? AND full_value IS ?",
             (label, note, pid, uid, rule_id, target, matched_value, full_value))
         return cur.rowcount
@@ -497,8 +502,8 @@ def rule_facts(pid: int) -> dict[int, dict]:
 
 # ------------------------------------------------------------- verdicts
 
-def add_verdict(pid: int, kind: str, value: str, label: str, note: str | None) -> None:
-    """Record a generalizable verdict pattern (payload / combo / ip).
+def add_verdict(pid: int, kind: str, value: str, label: str, note: str | None) -> int:
+    """Record a generalizable verdict pattern (payload / param / combo).
 
     A verdict on a payload means "this exact content is benign (or an attack)"
     — it relates to every alert the payload triggers, under any rule.
@@ -509,9 +514,11 @@ def add_verdict(pid: int, kind: str, value: str, label: str, note: str | None) -
         db.execute("DELETE FROM verdicts WHERE project_id=? AND kind=?"
                    " AND COALESCE(value,'')=? AND COALESCE(uri,'')=? AND COALESCE(target,'')=?",
                    (pid, kind, val or "", uri or "", target or ""))
-        db.execute("INSERT INTO verdicts(project_id,kind,value,uri,target,label,note,created_at)"
-                   " VALUES (?,?,?,?,?,?,?,?)",
-                   (pid, kind, val, uri, target, label, note, _now()))
+        cur = db.execute(
+            "INSERT INTO verdicts(project_id,kind,value,uri,target,label,note,created_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (pid, kind, val, uri, target, label, note, _now()))
+        return cur.lastrowid
 
 
 def _combo_parts(kind: str, value: str):

@@ -90,6 +90,18 @@ def test_urlencoded_body():
                      ("op", "Save and continue")]
 
 
+def test_malformed_lines_are_rejected_and_counted():
+    assert parse_access_line("not an access log") is None
+    assert parse_error_line("ModSecurity: Warning. malformed") is None
+    assert body_from_data("unrelated evidence") is None
+
+    res = ingest("bad access line\n\n",
+                 "ModSecurity: Warning. malformed\nordinary noise\n")
+    assert res.requests == [] and res.alerts == []
+    assert res.skipped_access == 1
+    assert res.skipped_error == 1
+
+
 # ------------------------------------------------- full-ingest acceptance
 
 def test_ingest_tutorial8_numbers():

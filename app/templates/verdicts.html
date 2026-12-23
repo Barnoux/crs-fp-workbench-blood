@@ -1,17 +1,21 @@
 {% extends "base.html" %}
 {% block title %}Verdict patterns — {{ project.name }}{% endblock %}
 {% block content %}
-<h1>Verdict patterns <span class="small">generalizable judgments: payload / combo</span></h1>
+<h1>Verdict patterns <span class="small">generalizable judgments: payload / parameter / combo</span></h1>
 
-<p class="small">A verdict on a payload (or sub-split) is a judgment about the
+<p class="small">A verdict on a payload, parameter, or sub-split is a judgment about the
 <b>pattern</b>, not just the requests you were looking at: "this exact content is benign"
 relates to every alert it triggers, under any rule. Coverage below is live — it shows
 what the pattern currently touches across the whole project.</p>
 
 {% if verdicts %}
+<div class="table-scroll">
 <table>
+  <thead>
   <tr><th>Kind</th><th>Pattern</th><th>Verdict</th><th>Justification</th>
       <th class="num">Requests</th><th class="num">Alerts</th><th>Rules covered</th><th></th></tr>
+  </thead>
+  <tbody>
   {% for v in verdicts %}
   <tr>
     <td>{{ v.kind }}</td>
@@ -28,12 +32,14 @@ what the pattern currently touches across the whole project.</p>
     <td>
         <form class="inline" method="post" action="/p/{{ project.id }}/verdicts/{{ v.id }}/delete"
               onsubmit="return confirm('Withdraw the verdict pattern? The labels it applied stay operative; the recorded reason moves to the Deleted-verdicts ledger.')">
-          <button class="btn-danger" type="submit">withdraw</button>
+          <button class="btn-danger btn-sm" type="submit">withdraw</button>
         </form>
     </td>
   </tr>
   {% endfor %}
+  </tbody>
 </table>
+</div>
 {% else %}
 <p>No verdict patterns recorded yet — label by payload value or sub-split
 from a <a href="/p/{{ project.id }}/clusters">cluster page</a> or a request page.</p>
@@ -41,9 +47,13 @@ from a <a href="/p/{{ project.id }}/clusters">cluster page</a> or a request page
 
 {% if deleted %}
 <h2>Deleted verdicts <span class="small">withdrawn judgments — the reason and the labels they left behind stay on the record</span></h2>
+<div class="table-scroll">
 <table>
+  <thead>
   <tr><th>Kind</th><th>Pattern</th><th>Verdict</th><th>Justification</th>
       <th>Withdrawn</th><th class="num">Labels still operative</th><th class="num">Requests</th></tr>
+  </thead>
+  <tbody>
   {% for v in deleted %}
   <tr>
     <td>{{ v.kind }}</td>
@@ -59,7 +69,9 @@ from a <a href="/p/{{ project.id }}/clusters">cluster page</a> or a request page
     <td class="num">{{ v.live_requests }}</td>
   </tr>
   {% endfor %}
+  </tbody>
 </table>
+</div>
 <p class="small">The labels above were applied while the pattern was live and nothing
 re-judged them since. If an exclusion was built on the withdrawn judgment, this is
 the record of why it looked safe at the time.</p>

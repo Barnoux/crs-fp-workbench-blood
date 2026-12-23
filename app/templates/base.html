@@ -3,16 +3,28 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>{% block title %}CRS False-Positive Workbench{% endblock %}</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2310233f'/%3E%3Ctext x='16' y='21.5' font-size='12' font-family='monospace' font-weight='bold' fill='%2360a5fa' text-anchor='middle'%3EFP%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/htmx.min.js"></script>
   <script src="/static/chart.umd.min.js"></script>
+  <script src="/static/pivot.js" defer></script>
+  <script>
+    // Chart.js text/grid colors must follow the browser theme too — the CSS
+    // palette switches via prefers-color-scheme; the chart cannot.
+    if (window.Chart && window.matchMedia &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches) {
+      Chart.defaults.color = '#94a3b8';
+      Chart.defaults.borderColor = 'rgba(148, 163, 184, 0.15)';
+    }
+  </script>
   <script>
     // Scroll-keeper: a full-page POST→redirect (the no-htmx fallback and the
     // forms that navigate) restores the scroll position instead of jumping to
     // the top. htmx-intercepted forms never reload, so they are skipped.
-    // Stored positions expire: a POST that navigates away (e.g. "create
-    // exclusion & simulate") must not leave a stale position that drags a
+    // Stored positions expire: a POST that navigates away (e.g. "delete
+    // project") must not leave a stale position that drags a
     // later visit of that URL to the bottom.
     (function () {
       var KEY = "fpwb-scroll:", TTL = 10000;
@@ -45,8 +57,17 @@
         // browser anchoring/focus) does to the scroll, the page stays put.
         var pinned = null;
         document.body.addEventListener("htmx:beforeSwap", function () { pinned = window.scrollY; });
-        document.body.addEventListener("htmx:afterSwap", function () {
+        document.body.addEventListener("htmx:afterSwap", function (ev) {
           if (pinned !== null) { window.scrollTo(0, pinned); pinned = null; }
+          // Keyboard continuity: after a content region is re-rendered the
+          // triggering form is gone, so focus would fall back to <body>. Move
+          // it to the swapped container (focus-visible only — mouse users
+          // never see a ring) so Tab continues from the top of the new region.
+          var t = ev.target;
+          if (t && t.id && /-content$/.test(t.id) && t.focus) {
+            t.setAttribute("tabindex", "-1");
+            t.focus({ preventScroll: true });
+          }
         });
         // In-flight feedback: a thin top progress bar while any htmx request
         // runs, so applying a verdict answers immediately.
@@ -59,28 +80,39 @@
           busy = Math.max(0, busy - 1);
           if (busy === 0) bar.classList.remove("on");
         });
+        // close any open dropdown menu on outside click / Escape
+        document.addEventListener("click", function (ev) {
+          document.querySelectorAll("details.dropdown[open]").forEach(function (d) {
+            if (!d.contains(ev.target)) d.removeAttribute("open");
+          });
+        });
+        document.addEventListener("keydown", function (ev) {
+          if (ev.key === "Escape") {
+            document.querySelectorAll("details.dropdown[open]").forEach(function (d) {
+              d.removeAttribute("open");
+            });
+          }
+        });
       });
     })();
   </script>
 </head>
-<body>
+<body{% if project %} data-pid="{{ project.id }}"{% endif %}>
 <div id="fpwb-busy" aria-hidden="true"></div>
 <nav class="topnav">
   <a class="brand" href="/">CRS&nbsp;FP&nbsp;Workbench</a>
   {% if project %}
     <span class="proj" title="{{ project.name }}">{{ project.name }}</span>
-    <a href="/p/{{ project.id }}">Dashboard</a>
-    <a href="/p/{{ project.id }}/requests">Requests</a>
-    <a href="/p/{{ project.id }}/clusters">Clusters</a>
-    <a href="/p/{{ project.id }}/hotspots">Hotspots</a>
-    <a href="/p/{{ project.id }}/hunt">Hunt</a>
-    <a href="/p/{{ project.id }}/custom-rules">Your rules</a>
-    <a href="/p/{{ project.id }}/verdicts">Verdicts</a>
-    <span class="labels">
-      clean {{ label_summary['false-positive'] }} · partial {{ label_summary['partial'] }} ·
-      TP {{ label_summary['true-positive'] }} · susp {{ label_summary['suspicious'] }} ·
-      unrev {{ label_summary['unreviewed'] }} · no-alerts {{ label_summary['no-alerts'] }}
-    </span>
+    <div class="nav-links">
+      <a href="/p/{{ project.id }}"{% if path == '/p/' ~ project.id %} class="active" aria-current="page"{% endif %}>Dashboard</a>
+      <a href="/p/{{ project.id }}/requests"{% if path == '/p/' ~ project.id ~ '/requests' %} class="active" aria-current="page"{% endif %}>Requests</a>
+      <a href="/p/{{ project.id }}/clusters"{% if path == '/p/' ~ project.id ~ '/clusters' %} class="active" aria-current="page"{% endif %}>Clusters</a>
+      <a href="/p/{{ project.id }}/hotspots"{% if path == '/p/' ~ project.id ~ '/hotspots' %} class="active" aria-current="page"{% endif %}>Hotspots</a>
+      <a href="/p/{{ project.id }}/hunt"{% if path == '/p/' ~ project.id ~ '/hunt' %} class="active" aria-current="page"{% endif %}>Hunt</a>
+      <a href="/p/{{ project.id }}/custom-rules"{% if path == '/p/' ~ project.id ~ '/custom-rules' %} class="active" aria-current="page"{% endif %}>Your rules</a>
+      <a href="/p/{{ project.id }}/verdicts"{% if path == '/p/' ~ project.id ~ '/verdicts' %} class="active" aria-current="page"{% endif %}>Verdicts</a>
+    </div>
+    {% include "partials/nav_labels.html" %}
   {% endif %}
 </nav>
 <main>

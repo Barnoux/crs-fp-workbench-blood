@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_icons.html" import alert %}
 {% block title %}Your rules — {{ project.name }}{% endblock %}
 {% block content %}
 <h1>Your rules <span class="small">local 900-series tuning conf, kept at ingest</span></h1>
@@ -6,7 +7,7 @@
 {% set bad = rules | selectattr('verdict', 'equalto', 'red') | list %}
 {% if bad %}
 <div class="warn">
-  <b>⚠ A custom rule covers what looks like a real attack.</b>
+  <b>{{ alert() }} A custom rule covers what looks like a real attack.</b>
   {% for r in bad %}
   Rule <b>{{ r.rule_id }}</b> fires on {{ r.tp_reqs }} request(s) whose CRS alerts
   you labeled <b>true positive</b> ({{ r.tp_alerts }} alert(s)){% if r.susp_reqs %},
@@ -23,9 +24,13 @@ tune. See also the <a href="/p/{{ project.id }}/hotspots">hotspots</a> worklist.
 
 {% if rules %}
 <div class="card">
+  <div class="table-scroll">
   <table>
+    <thead>
     <tr><th>Rule</th><th>Judgment</th><th>Message</th><th>Severity</th>
         <th class="num">Alerts</th><th class="num">Requests</th><th>Fires on</th><th>Covers (per endpoint)</th></tr>
+    </thead>
+    <tbody>
     {% for r in rules %}
     <tr>
       <td class="mono"><b>{{ r.rule_id }}</b></td>
@@ -42,8 +47,8 @@ tune. See also the <a href="/p/{{ project.id }}/hotspots">hotspots</a> worklist.
       </td>
       <td>{{ r.msg[:70] }}</td>
       <td class="small">{{ r.severity }} <span class="small">(0 points — never blocks)</span></td>
-      <td class="num">{{ r.alerts }}</td>
-      <td class="num">{{ r.reqs }}</td>
+      <td class="num">{{ r.alerts | num }}</td>
+      <td class="num">{{ r.reqs | num }}</td>
       <td class="small">
         {{ r.tp_reqs }} TP{% if r.susp_reqs %}, {{ r.susp_reqs }} susp{% endif %}
         {% if r.blocked_reqs %}, {{ r.blocked_reqs }} blocked{% endif %}
@@ -62,7 +67,9 @@ tune. See also the <a href="/p/{{ project.id }}/hotspots">hotspots</a> worklist.
       </td>
     </tr>
     {% endfor %}
+    </tbody>
   </table>
+  </div>
 </div>
 {% else %}
 <div class="card"><p>No custom (900-series) rules in this project's logs.
@@ -78,15 +85,19 @@ what they cover.</p></div>
   Either the exclusion they carry misses these parameters (too narrow), or the
   rule is a pure monitor. The uncovered tuples are the concrete gap; fix the
   rule to cover them or accept the noise knowingly.</p>
+  <div class="table-scroll">
   <table>
+    <thead>
     <tr><th>Endpoint</th><th class="num">CRS alerts</th><th class="num">Mass</th>
         <th class="num">Covered mass</th><th class="num">Tuples covered</th>
         <th>Still uncovered (mass first)</th></tr>
+    </thead>
+    <tbody>
     {% for g in gaps %}
     <tr>
       <td class="mono">{{ g.endpoint }}</td>
-      <td class="num">{{ g.alerts }}</td>
-      <td class="num">{{ g.mass }}</td>
+      <td class="num">{{ g.alerts | num }}</td>
+      <td class="num">{{ g.mass | num }}</td>
       <td class="num">{% if g.covered_mass %}{{ g.covered_mass }}{% else %}0{% endif %}</td>
       <td class="num">{{ g.covered_tuples }}/{{ g.tuples }}</td>
       <td class="small mono">
@@ -97,7 +108,9 @@ what they cover.</p></div>
       </td>
     </tr>
     {% endfor %}
+    </tbody>
   </table>
+  </div>
 </div>
 {% endif %}
 {% endblock %}

@@ -2,7 +2,7 @@
 import re
 
 
-def test_full_demo_flow():
+def test_full_demo_flow(project_cleanup):
     from fastapi.testclient import TestClient
     from app.main import app
 
@@ -17,12 +17,14 @@ def test_full_demo_flow():
     r = client.post("/projects/demo", follow_redirects=False)
     assert r.status_code == 303
     pid = int(re.search(r"/p/(\d+)", r.headers["location"]).group(1))
+    project_cleanup.append(pid)
 
     # dashboard shows verified numbers
     r = client.get(f"/p/{pid}")
     assert r.status_code == 200
-    assert "10,000" in r.text.replace(",", "") or "10000" in r.text
-    assert "126065" in r.text.replace(",", "") or "126,065" in r.text
+    normalized = r.text.replace(",", "")
+    assert "10000" in normalized
+    assert "126065" in normalized
 
     # clusters list and detail
     r = client.get(f"/p/{pid}/clusters")
@@ -47,16 +49,22 @@ def test_full_demo_flow():
                    data={"label": "false-positive", "note": "install wizard"}, follow_redirects=False)
     assert r.status_code == 303
 
-    # bulk label cluster 942431
-    r = client.post(f"/p/{pid}/cluster/942431/bulk-label",
-                   data={"label": "false-positive", "note": "structural"}, follow_redirects=False)
+    # label one precise combo through the current fine-grained route
+    uri = "/drupal/index.php/contextual/render"
+    target = "ARGS:ids[]"
+    r = client.post(f"/p/{pid}/cluster/942431/label-combo",
+                   data={"uri": uri, "target": target,
+                         "label": "false-positive", "note": "structural"},
+                   follow_redirects=False)
     assert r.status_code == 303
-    # the justification is the audit trail: it lands on every alert labeled
-    # by this action (killed the mutant that silently dropped the note)
-    from app import db
-    assert all(a["label_note"] is not None for a in db.alerts_iter(pid, 942431))
+    # the justification is the audit trail on every alert labeled by this action
+    from app import analysis
+    labeled = analysis.alerts_for_combo(pid, 942431, uri, target)
+    assert len(labeled) == 85
+    assert all(a["label"] == "false-positive" and a["label_note"] == "structural"
+               for a in labeled)
 
-    # the FP worklist shows the confirmed cluster
+    # the FP worklist shows the cluster with confirmed FP mass
     r = client.get(f"/p/{pid}/clusters")
     assert "942431" in r.text and "confirmed FP clusters" in r.text
 
@@ -82,11 +90,11 @@ def test_full_demo_flow():
     assert r.status_code == 200 and "blocked" in r.text
 
 
-def test_cluster_page_shows_rule_dependency_warning(client_with_demo):
+def test_cluster_page_shows_rule_dependency_warning(client_with_shared_demo):
     """921180 fires only because 921170 (pass,nolog) counted the parameters.
     The cluster page must say so: excluding 921170 by id would disarm 921180
     silently, and 921170 never logs, so no log evidence would remain."""
-    client, pid = client_with_demo
+    client, pid = client_with_shared_demo
     r = client.get(f"/p/{pid}/cluster/921180")
     assert r.status_code == 200
     assert "Depends on" in r.text
