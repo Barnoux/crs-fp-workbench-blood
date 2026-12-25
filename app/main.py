@@ -954,9 +954,13 @@ def explore(request: Request, pid: int, view: str = "pivot", dim: str = "target"
         try:
             rows, total = _request_rows(pid, score, label, q, limit)
         except ValueError:
-            return HTMLResponse(
+            # UX plan 0.4: never a 500, never a bare error page — re-render
+            # the view with the syntax guidance inline, the analyst's other
+            # filters preserved, and the invalid value echoed back.
+            rows, total = [], 0
+            extra["filter_error"] = (
                 f"Invalid score filter {score!r} — use ge:N (score at least N) "
-                "or N (exact score).", status_code=400)
+                "or N (exact score).")
         extra.update(rows=rows, total=total, score=score, label=label,
                      limit=limit)
     elif view == "pivot":

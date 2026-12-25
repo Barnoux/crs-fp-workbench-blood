@@ -231,6 +231,26 @@ def test_explore_validates_view_and_dimension(labeling_client):
     assert unknown_dim.status_code == 400
 
 
+def test_explore_bad_score_filter_rerenders_with_guidance(labeling_client):
+    """UX plan 0.4: a free-text score filter that does not parse must never
+    500 and never strand the analyst on a bare error page. The requests view
+    re-renders (200) with an inline role="alert" error carrying the syntax
+    guidance, the analyst's other filters preserved in the form, and the
+    invalid value echoed back so it can be corrected."""
+    client, pid = labeling_client
+    for bad in ("ge:abc", "abc", "ge:", "-5"):
+        r = client.get(f"/p/{pid}/explore",
+                       params={"view": "requests", "score": bad,
+                               "label": "unreviewed", "q": "ciphers"})
+        assert r.status_code == 200, bad
+        body = r.text
+        assert 'role="alert"' in body, bad          # inline, announced error
+        assert "ge:N" in body, bad                   # syntax guidance
+        assert f'value="{bad}"' in body, bad         # the bad value echoed back
+        assert 'value="ciphers"' in body, bad        # other filters preserved
+        assert "unreviewed" in body, bad
+
+
 def test_overview_unknown_project_is_404(client_with_shared_demo):
     """A stale or deleted project id must not 500 — worklist already 404s,
     overview must answer the same way."""

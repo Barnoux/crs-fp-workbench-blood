@@ -19,6 +19,7 @@
 {% if view == 'requests' %}
 <div class="card">
   <h2>Requests <span class="small">({{ total | num }} matching, showing {{ rows|length }})</span></h2>
+  {% if filter_error %}<p class="riskbox" role="alert">{{ filter_error }}</p>{% endif %}
   <div class="filterbar">
     <form method="get" action="/p/{{ project.id }}/explore">
       <input type="hidden" name="view" value="requests">

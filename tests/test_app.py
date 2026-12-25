@@ -97,13 +97,16 @@ def test_cluster_page_shows_rule_dependency_warning(client_with_shared_demo):
 
 
 def test_explore_score_filter_rejects_invalid_input(client_with_shared_demo):
-    """A malformed score filter answers in the app's own voice (400 with
-    syntax guidance), never a 500 — the input comes from a free-text field."""
+    """A malformed score filter answers in the app's own voice, never a 500 —
+    the input comes from a free-text field. UX plan 0.4: the requests view
+    re-renders (200) with the syntax guidance inline as a role="alert" error
+    instead of stranding the analyst on a bare 400 page."""
     client, pid = client_with_shared_demo
     for bad in ("abc", "ge:abc", "ge:", "-5", "ge:-5", "5.5"):
         r = client.get(f"/p/{pid}/explore", params={"view": "requests", "score": bad})
-        assert r.status_code == 400, f"score={bad!r}: expected 400, got {r.status_code}"
+        assert r.status_code == 200, f"score={bad!r}: expected 200, got {r.status_code}"
         assert "ge:N" in r.text
+        assert 'role="alert"' in r.text
 
 
 def test_explore_score_filter_accepts_valid_input(client_with_shared_demo):
