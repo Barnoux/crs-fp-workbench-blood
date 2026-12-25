@@ -91,6 +91,20 @@ def test_structural_icons_are_svg(client, pid):
         assert not any(glyph in response.text for glyph in ("⚠", "☰", "▾"))
 
 
+def test_htmx_failed_actions_surface_inline(client, pid):
+    """htmx never swaps a non-2xx response, so a rejected action (unknown
+    verdict, missing justification…) used to look like nothing happened.
+    base.html carries a global htmx:responseError listener that renders the
+    server's error text in a role="alert" box next to the acted form — the
+    form is not swapped on error, so the analyst's input survives — and a
+    retry clears the stale message. Source-token check: real browser
+    behavior needs a runtime this suite does not have."""
+    body = client.get(f"/p/{pid}/overview").text
+    assert "htmx:responseError" in body
+    assert 'setAttribute("role", "alert")' in body
+    assert 'className = "riskbox"' in body   # the existing red-box style, reused
+
+
 def test_stored_verdict_values_render_as_short_text(labeling_client):
     """Raw stored values (false-positive) never reach the page as display
     text: verdict badges render the short form (FP / TP). Form values keep

@@ -80,6 +80,39 @@
           busy = Math.max(0, busy - 1);
           if (busy === 0) bar.classList.remove("on");
         });
+        // Failed actions must be visible: htmx does not swap non-2xx
+        // responses, so a rejected action used to look like nothing happened.
+        // Surface the server's error text in a role="alert" box right after
+        // the acted form — the form itself is never swapped on error, so the
+        // analyst's input survives. A retry clears the stale message; a
+        // successful swap takes the box away with the old form.
+        function errorAnchor(ev) {
+          var elt = (ev.detail && ev.detail.elt) || ev.target;
+          var form = elt && elt.closest ? elt.closest("form") : null;
+          return form || elt;
+        }
+        function clearFormError(anchor) {
+          if (anchor && anchor._fpwbError) {
+            anchor._fpwbError.remove();
+            anchor._fpwbError = null;
+          }
+        }
+        document.body.addEventListener("htmx:responseError", function (ev) {
+          var anchor = errorAnchor(ev);
+          if (!anchor || !anchor.parentNode) return;
+          clearFormError(anchor);
+          var box = document.createElement("p");
+          box.className = "riskbox";
+          box.setAttribute("role", "alert");
+          var xhr = ev.detail && ev.detail.xhr;
+          var msg = xhr && xhr.responseText ? xhr.responseText : "";
+          box.textContent = msg.trim() || "Action failed — nothing was changed.";
+          anchor.parentNode.insertBefore(box, anchor.nextSibling);
+          anchor._fpwbError = box;
+        });
+        document.body.addEventListener("htmx:beforeRequest", function (ev) {
+          clearFormError(errorAnchor(ev));
+        });
         // close any open dropdown menu on outside click / Escape
         document.addEventListener("click", function (ev) {
           document.querySelectorAll("details.dropdown[open]").forEach(function (d) {
