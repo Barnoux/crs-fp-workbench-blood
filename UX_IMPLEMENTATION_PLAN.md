@@ -2,14 +2,19 @@
 
 > Companion to `UX_RECOMMENDATIONS.md`. Each item below was verified against the
 > current codebase (branch `master`, commit `413bbfa`); line references are
-> accurate as of that commit. Status: **no items implemented yet**.
+> accurate as of that commit. Status: **Phase 0 and Phase 1 items landed in
+> commits `3a21c82`–`0d7461e` and the UX commits after them — see the [x] marks
+> and status notes below; line references are stale where code moved.**
 >
 > Phases follow the "Suggested implementation order" in the recommendations doc.
 > Check items off as they land; update line references when code moves.
 
 ## Phase 0 — P0 trust blockers (security + correctness)
 
-### 0.1 Fix stored XSS in evidence rendering
+### 0.1 Fix stored XSS in evidence rendering — [x] DONE (WIP rework `3a21c82`)
+- The `replace(...) | safe` pattern is gone; a `highlight` Jinja filter renders
+  escaped before/match/after with `<mark>` only around the match.
+- Regression test: `tests/test_xss_highlight.py` (HTML-bearing payload).
 - **Problem:** `app/templates/partials/request_content.html:88` and
   `app/templates/combo_alerts.html:28` render log-controlled values via
   `replace(...) | safe`. A payload containing HTML injects markup into an
@@ -24,7 +29,16 @@
   output contains escaped entities and exactly one `<mark>` pair. Cover both
   templates.
 
-### 0.2 Make failed actions visible
+### 0.2 Make failed actions visible — [x] DONE (commit `450d706`, layer 1)
+- Layer 1 implemented as the plan's alternative: a global `htmx:responseError`
+  listener in `base.html` renders the server's error text in a `role="alert"`
+  box (existing `.riskbox` style) after the acted form. The form is not swapped
+  on error, so the analyst's input survives; a retry clears the stale message.
+- Layer 2 (re-render with 200) deliberately NOT built: the listener preserves
+  input better (no swap at all) with one edit in one place. Non-HTMX posts keep
+  the visible full-page 400.
+- Test: `test_htmx_failed_actions_surface_inline` (source-token, honest about
+  browser behavior needing a runtime).
 - **Problem:** labeling routes return bare `HTMLResponse(..., status_code=400/404)`
   (`app/main.py:358, 404, 430, 435, 533, 562, 573, 589, 647, 696, 748, 759, 761`).
   HTMX does not swap non-2xx responses, so failures look like nothing happened.
@@ -37,7 +51,15 @@
 - **Tests:** extend `tests/test_htmx_labels.py` — assert error responses carry a
   visible `role="alert"` message and that input values are preserved.
 
-### 0.3 Enforce justification server-side
+### 0.3 Enforce justification server-side — [x] DONE (WIP `3a21c82` + `0d7461e`)
+- `_justification_error()` (app/main.py) enforced on all four broad/pattern
+  routes; precise single-group labels and whole-request labels without
+  propagation stay note-optional (documented policy, tests in
+  `tests/test_labeling_safety.py`). Failures surface via 0.2's listener.
+- Note placeholders now read "justification (required for FP/TP)" — honest
+  about the clear flow needing none. `aria-required` deliberately not added:
+  the field is conditionally required (clear needs none), so a static
+  aria-required would mislead screen-reader users.
 - **Problem:** all four labeling routes accept `note: str = Form("")`
   (`app/main.py:421, 529, 638, 681`); "Justification (required)" is only
   placeholder text.
@@ -50,7 +72,12 @@
   accepted; single-alert labels remain note-optional if that is the intended
   policy (decide and document).
 
-### 0.4 Validate score filters gracefully
+### 0.4 Validate score filters gracefully — [x] DONE (commit `2df3404`)
+- Invalid score input re-renders the explore requests view (200) with a
+  `role="alert"` riskbox carrying the syntax guidance, the invalid value
+  echoed back, and the analyst's other filters preserved. Never a 500, never
+  a bare error page. Tests: `test_explore_bad_score_filter_rerenders_with_
+  guidance`, updated `test_explore_score_filter_rejects_invalid_input`.
 - **Problem:** `_score_filter()` (`app/main.py:309-316`) calls `int()` directly;
   `?score=ge:abc` raises and yields a 500.
 - **Approach:** parse inside try/except; on invalid input re-render
@@ -61,7 +88,12 @@
 
 ## Phase 1 — P0/P1 neutral, explicit, reversible verdicts
 
-### 1.1 Remove preselected verdicts
+### 1.1 Remove preselected verdicts — [x] DONE (commit `0d7461e`)
+- No radio/select arrives pre-checked or FP-first (explicit "verdict…"
+  placeholder); propagate / all-occurrences / as-parameter are opt-in.
+- Server: empty label = "submitted without choosing" → visible 400 on all five
+  labeling routes (`_missing_label_error`); 'none'/'unreviewed' remain the
+  explicit clear values.
 - **Problem:** FP radio is preselected (`request_content.html:47`); propagation
   checkbox is `checked` by default (`request_content.html:53`).
 - **Approach:** no radio `checked` by default; server rejects submissions with no
@@ -85,14 +117,31 @@
   extend `_clean_label` and any verdict enums; verify `analysis.request_stats`
   and dashboard filters handle it.
 
-### 1.3 Rename cluster page
+### 1.3 Rename cluster page — [x] DONE (WIP rework `3a21c82`)
+- The "False-positive clusters" page no longer exists: the by-rule ranking is
+  the Worklist's "By rule — one cluster per rule" lens; `/clusters` redirects
+  there; no "False-positive" anchoring titles remain in the templates.
 - **Problem:** "False-positive clusters" includes unjudged rules, anchoring
   analysts toward FP.
 - **Approach:** rename to "Rule clusters" / "Alert clusters" in
   `clusters.html`, `cluster_detail.html`, and nav (`partials/nav_labels.html`);
   update any tests referencing the old title.
 
-### 1.4 Blast-radius preview before broad actions
+### 1.4 Blast-radius preview before broad actions — [x] DONE (commit TBD)
+- Every broad/pattern form (cluster payload, cluster combo, request verdict,
+  pivot verdict card) carries a **preview** button posting `preview=true` to
+  the same route; the route computes the blast radius from the SAME selection
+  the apply path uses (`_preview_response` + shared selection helpers, so
+  preview cannot drift from action) and returns a facts-only fragment
+  ("Would label N alerts across M requests and K rules — X currently
+  unreviewed, Y already judged") swapped into a `role="status"` div.
+- The fragment states facts, not the plan's suggested "explicit judgments
+  will be preserved" sentence: preservation semantics differ per selection
+  path (explicit single-URI combo rows overwrite by design) and are already
+  stated in the form copy.
+- Tests: `test_broad_action_preview_reports_blast_radius_without_mutating`,
+  `test_preview_count_matches_what_the_apply_path_labels`,
+  `test_broad_action_forms_offer_a_preview`.
 - **Approach:** before applying a broad/pattern label, show:
   "Labels N unreviewed alerts across M requests and K rules. Explicit judgments
   will be preserved." Compute counts server-side (preview endpoint or

@@ -543,7 +543,7 @@ def _request_exists(pid: int, uid: str) -> bool:
 @app.post("/p/{pid}/req/{uid}/label")
 def label_request(pid: int, uid: str, request: Request,
                   label: str = Form(""), note: str = Form(""),
-                  propagate: bool = Form(False),
+                  propagate: bool = Form(False), preview: bool = Form(False),
                   sig_rule: int = Form(0), sig_target: str = Form(""),
                   sig_value: str = Form("")):
     """Whole-request labeling, or signature-scoped labeling when propagating.
@@ -562,6 +562,12 @@ def label_request(pid: int, uid: str, request: Request,
         source = _signature_source(pid, uid, sig_rule, sig_target, sig_value)
         if source is None:
             return HTMLResponse("Unknown or incomplete signature", status_code=400)
+        if preview:
+            # UX plan 1.4: blast radius first, from the apply path's own
+            # selection; nothing is recorded or labeled.
+            alerts = _signature_action_selection(pid, uid, sig_rule, sig_target,
+                                                 sig_value, lab, source)
+            return _preview_response(alerts, lab)
         if lab is not None:
             err = _justification_error(note)
             if err:
@@ -569,6 +575,8 @@ def label_request(pid: int, uid: str, request: Request,
         _propagate_signature_label(pid, uid, sig_rule, sig_target,
                                    sig_value, lab, note or None, source)
     else:
+        if preview:
+            return _preview_response(db.request_alerts(pid, uid), lab)
         db.set_request_label(pid, uid, lab, note or None)
     return _request_respond(request, pid, uid, sig_rule, sig_target, sig_value)
 
@@ -636,6 +644,21 @@ def _signature_action_alerts(pid: int, uid: str, sig_rule: int,
     return _signature_owned_alerts(alerts, lab, source)
 
 
+def _signature_action_selection(pid: int, uid: str, sig_rule: int,
+                                sig_target: str, sig_value: str,
+                                lab: str | None, source: str) -> list[dict]:
+    """Every alert a signature action would touch: the anchor request plus
+    its siblings. One selection, shared by the apply path and the preview
+    (UX plan 1.4) so the two cannot drift."""
+    sibs = analysis.signature_siblings(pid, uid, sig_rule, sig_target,
+                                       sig_value or None)
+    alerts: list[dict] = []
+    for target_uid in [uid, *(s["unique_id"] for s in sibs)]:
+        alerts += _signature_action_alerts(pid, target_uid, sig_rule,
+                                           sig_target, sig_value, lab, source)
+    return alerts
+
+
 def _propagate_signature_label(pid: int, uid: str, sig_rule: int,
                                 sig_target: str, sig_value: str,
                                 lab: str | None, note: str | None,
@@ -644,14 +667,10 @@ def _propagate_signature_label(pid: int, uid: str, sig_rule: int,
 
     Other targets and explicit judgments on the anchor or siblings are never touched.
     """
-    sibs = analysis.signature_siblings(pid, uid, sig_rule, sig_target,
-                                        sig_value or None)
-    target_uids = [uid, *(s["unique_id"] for s in sibs)]
-    for target_uid in target_uids:
-        alerts = _signature_action_alerts(pid, target_uid, sig_rule,
-                                          sig_target, sig_value, lab, source)
-        db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note,
-                                source if lab else None)
+    alerts = _signature_action_selection(pid, uid, sig_rule, sig_target,
+                                         sig_value, lab, source)
+    db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note,
+                            source if lab else None)
 
 
 @app.post("/p/{pid}/req/{uid}/label-group")
@@ -747,6 +766,25 @@ def _broad_action_alerts(alerts: list[dict], lab: str | None,
     return [a for a in alerts if a.get("label_source") == previous_source]
 
 
+def _preview_response(alerts: list[dict], lab: str | None) -> HTMLResponse:
+    """UX plan 1.4: the blast radius before a broad action — computed from
+    the SAME selection the apply path uses, so the preview cannot drift
+    from the action. Facts only (preservation semantics differ per
+    selection path and are stated in the form copy). Mutates nothing."""
+    verb = "clear" if lab is None else "label"
+    n = len(alerts)
+    reqs = len({a["unique_id"] for a in alerts})
+    rules = len({a["rule_id"] for a in alerts})
+    unrev = sum(1 for a in alerts if a["label"] is None)
+    plural = lambda c, w: f"{w}{'' if c == 1 else 's'}"
+    return HTMLResponse(
+        f'<p class="ok preview-note">Would {verb} <b>{n}</b> '
+        f'{plural(n, "alert")} across <b>{reqs}</b> '
+        f'{plural(reqs, "request")} and <b>{rules}</b> '
+        f'{plural(rules, "rule")} — {unrev} currently unreviewed, '
+        f'{n - unrev} already judged.</p>')
+
+
 def _combo_alerts_to_label(pid: int, rid: int, uri: str, target: str,
                            pattern: str, lab: str | None,
                            apply_matches: bool, previous: dict | None) -> list[dict]:
@@ -768,7 +806,8 @@ def _combo_alerts_to_label(pid: int, rid: int, uri: str, target: str,
 def cluster_label_combo(pid: int, rid: int, request: Request,
                         uri: str = Form(""), target: str = Form(""),
                         label: str = Form(""), note: str = Form(""),
-                        apply_matches: bool = Form(False), show: str = Form("")):
+                        apply_matches: bool = Form(False), show: str = Form(""),
+                        preview: bool = Form(False)):
     """Fine-grained labeling: label the alerts of one (URI, target) sub-split.
 
     Records a generalizable COMBO verdict pattern. New broad actions fill only
@@ -783,12 +822,18 @@ def cluster_label_combo(pid: int, rid: int, request: Request,
     lab = _clean_label(label)
     if lab is not None and lab not in VERDICT_VALUES:
         return HTMLResponse(f"Unknown verdict: {label}", status_code=400)
+    pattern = f"{uri}\t{target}"
+    previous = _live_verdict(pid, "combo", pattern)
+    if preview:
+        # UX plan 1.4: blast radius first, from the apply path's own
+        # selection; no verdict is recorded and nothing is labeled.
+        alerts = _combo_alerts_to_label(pid, rid, uri, target, pattern, lab,
+                                        apply_matches, previous)
+        return _preview_response(alerts, lab)
     if lab is not None:
         err = _justification_error(note)
         if err:
             return HTMLResponse(err, status_code=400)
-    pattern = f"{uri}\t{target}"
-    previous = _live_verdict(pid, "combo", pattern)
     source = None
     if lab:
         verdict_id = db.add_verdict(pid, "combo", pattern, lab, note or None)
@@ -821,7 +866,8 @@ def cluster_label_value(pid: int, rid: int, request: Request,
                         value: str = Form(""),
                         label: str = Form(""), note: str = Form(""),
                         apply_matches: bool = Form(False),
-                        as_param: bool = Form(False), show: str = Form("")):
+                        as_param: bool = Form(False), show: str = Form(""),
+                        preview: bool = Form(False)):
     """Fine-grained labeling: label the alerts carrying one payload value.
 
     Two scopes:
@@ -841,12 +887,18 @@ def cluster_label_value(pid: int, rid: int, request: Request,
     lab = _clean_label(label)
     if lab is not None and lab not in VERDICT_VALUES:
         return HTMLResponse(f"Unknown verdict: {label}", status_code=400)
+    kind = "param" if as_param else "payload"
+    previous = _live_verdict(pid, kind, value)
+    if preview:
+        # UX plan 1.4: blast radius first, from the apply path's own
+        # selection; no verdict is recorded and nothing is labeled.
+        alerts = _value_alerts_to_label(pid, rid, value, kind, lab,
+                                        apply_matches, previous)
+        return _preview_response(alerts, lab)
     if lab is not None:
         err = _justification_error(note)
         if err:
             return HTMLResponse(err, status_code=400)
-    kind = "param" if as_param else "payload"
-    previous = _live_verdict(pid, kind, value)
     source = None
     if lab:
         verdict_id = db.add_verdict(pid, kind, value, lab, note or None)
@@ -862,7 +914,8 @@ def cluster_label_value(pid: int, rid: int, request: Request,
 @app.post("/p/{pid}/label-value")
 def label_value_project(pid: int, request: Request,
                         value: str = Form(...), label: str = Form(""),
-                        note: str = Form(""), as_param: bool = Form(False)):
+                        note: str = Form(""), as_param: bool = Form(False),
+                        preview: bool = Form(False)):
     """Project-scoped payload/parameter verdict — the pivot-flow entry point
     (the verdict card on Explore/Correlate posts here).
 
@@ -878,12 +931,18 @@ def label_value_project(pid: int, request: Request,
         return HTMLResponse(f"Unknown verdict: {label}", status_code=400)
     if not value:
         return HTMLResponse("Missing value", status_code=400)
+    kind = "param" if as_param else "payload"
+    previous = _live_verdict(pid, kind, value)
+    if preview:
+        # UX plan 1.4: blast radius first, from the apply path's own
+        # selection; no verdict is recorded and nothing is labeled.
+        alerts = _broad_action_alerts(
+            analysis.alerts_for_pattern(pid, kind, value), lab, previous)
+        return _preview_response(alerts, lab)
     if lab is not None:
         err = _justification_error(note)
         if err:
             return HTMLResponse(err, status_code=400)
-    kind = "param" if as_param else "payload"
-    previous = _live_verdict(pid, kind, value)
     source = None
     if lab:
         verdict_id = db.add_verdict(pid, kind, value, lab, note or None)

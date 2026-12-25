@@ -596,6 +596,84 @@ def test_missing_verdict_selection_is_rejected_not_treated_as_clear(labeling_cli
     assert r.status_code == 303
 
 
+def test_broad_action_preview_reports_blast_radius_without_mutating(labeling_client):
+    """UX plan 1.4: before a broad/pattern action is applied, a preview
+    reports what it would touch — computed from the SAME selection the
+    apply path uses, so the preview cannot drift from the action — and
+    mutates nothing: no verdict recorded, no label changed."""
+    client, pid = labeling_client
+    from app import db
+
+    # cluster payload pattern, all occurrences: u1+u2 (942460) + u3 (942431)
+    r = client.post(f"/p/{pid}/cluster/942460/label-value",
+                    data={"value": VALUE, "label": "false-positive",
+                          "apply_matches": "true", "preview": "true"},
+                    follow_redirects=False)
+    assert r.status_code == 200
+    assert "Would label" in r.text
+    assert "<b>3</b> alerts" in r.text
+    assert "<b>3</b> requests" in r.text
+    assert "<b>2</b> rules" in r.text
+
+    # same form without all-occurrences: this rule's carriers only (u1+u2)
+    r = client.post(f"/p/{pid}/cluster/942460/label-value",
+                    data={"value": VALUE, "label": "false-positive",
+                          "preview": "true"},
+                    follow_redirects=False)
+    assert "<b>2</b> alerts" in r.text
+    assert "<b>1</b> rule" in r.text
+
+    # combo row preview (one literal URI -> the explicit selection)
+    r = client.post(f"/p/{pid}/cluster/942460/label-combo",
+                    data={"uri": URI_ONE, "target": TARGET,
+                          "label": "false-positive", "preview": "true"},
+                    follow_redirects=False)
+    assert r.status_code == 200
+    assert "<b>2</b> alerts" in r.text
+
+    # signature propagation preview: the anchor u1 + sibling u2
+    r = client.post(f"/p/{pid}/req/u1/label",
+                    data={"label": "false-positive", "propagate": "true",
+                          "sig_rule": "942460", "sig_target": TARGET,
+                          "sig_value": VALUE, "preview": "true"},
+                    follow_redirects=False)
+    assert r.status_code == 200
+    assert "<b>2</b> alerts" in r.text
+    assert "<b>2</b> requests" in r.text
+
+    # project-scoped value verdict preview (the pivot-card flow)
+    r = client.post(f"/p/{pid}/label-value",
+                    data={"value": VALUE, "label": "false-positive",
+                          "preview": "true"},
+                    follow_redirects=False)
+    assert r.status_code == 200
+    assert "<b>3</b> alerts" in r.text
+
+    # nothing was mutated by any of the previews
+    assert db.verdicts(pid) == []
+    assert all(a["label"] is None for a in db.alerts_iter(pid))
+
+
+def test_preview_count_matches_what_the_apply_path_labels(labeling_client):
+    """The preview reuses the apply path's selection, so its count is
+    exactly what a real apply then labels — no drift between the promise
+    and the action."""
+    client, pid = labeling_client
+    from app import db
+
+    data = {"value": VALUE, "label": "false-positive",
+            "apply_matches": "true", "note": "structural"}
+    r = client.post(f"/p/{pid}/cluster/942460/label-value",
+                    data={**data, "preview": "true"}, follow_redirects=False)
+    assert "<b>3</b> alerts" in r.text
+
+    r = client.post(f"/p/{pid}/cluster/942460/label-value",
+                    data=data, follow_redirects=False)
+    assert r.status_code == 303
+    labeled = [a for a in db.alerts_iter(pid) if a["label"] == "false-positive"]
+    assert len(labeled) == 3
+
+
 def test_precise_labels_stay_note_optional(labeling_client):
     """Documented policy (UX plan 0.3): the precise judgment units — one match
     group on one request, or a whole-request label without propagation — remain

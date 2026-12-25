@@ -58,6 +58,11 @@
       </p>
       {% endif %}
       <button type="submit">apply</button>
+      <button type="submit" name="preview" value="true" class="btn-ghost"
+              hx-post="/p/{{ project.id }}/req/{{ req.unique_id }}/label"
+              hx-target="next .preview-result" hx-swap="innerHTML"
+              title="Show what this action would touch before applying it">preview</button>
+      <div class="preview-result" role="status"></div>
     </form>
   </div>
 </div>

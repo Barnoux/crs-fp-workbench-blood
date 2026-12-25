@@ -129,6 +129,25 @@ def test_no_verdict_is_preselected(labeling_client):
     assert '<option value=""' in body
 
 
+def test_broad_action_forms_offer_a_preview(labeling_client):
+    """UX plan 1.4: every broad/pattern verdict form carries a 'preview'
+    button that posts to the same route with preview=true and swaps the
+    answer into a role="status" result div next to the form — the blast
+    radius is visible before the action is applied. Source-token check on
+    the rendered HTML."""
+    client, pid = labeling_client
+    body = client.get(f"/p/{pid}/cluster/942460").text
+    assert 'name="preview" value="true"' in body
+    assert 'hx-target="next .preview-result"' in body
+    assert 'class="preview-result" role="status"' in body
+
+    body = client.get(f"/p/{pid}/req/u1",
+                      params={"sig_rule": "942460", "sig_target": "ARGS:x",
+                              "sig_value": "alpha"}).text
+    assert 'name="preview" value="true"' in body
+    assert 'class="preview-result" role="status"' in body
+
+
 def test_stored_verdict_values_render_as_short_text(labeling_client):
     """Raw stored values (false-positive) never reach the page as display
     text: verdict badges render the short form (FP / TP). Form values keep
