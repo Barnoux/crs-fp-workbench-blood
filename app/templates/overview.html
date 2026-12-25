@@ -1,7 +1,7 @@
 {% extends "base.html" %}
-{% block title %}Dashboard — {{ project.name }}{% endblock %}
+{% block title %}Overview — {{ project.name }}{% endblock %}
 {% block content %}
-<h1>Dashboard</h1>
+<h1>Overview <span class="small">where the noise is — score distribution and the blocking threshold</span></h1>
 
 {% if verify.mismatches == 0 %}
 <div class="ok"><b>Data quality:</b> score reconstruction verified — every request's anomaly
@@ -26,14 +26,14 @@ other apps were excluded at ingest.</p>
 
 <div class="filterbar card">
   {# The slider and the verdict select update the page live via htmx: GET the
-     dashboard, hx-select pulls <main> out of the full-page response and swaps
+     overview, hx-select pulls <main> out of the full-page response and swaps
      it in place (the chart script lives inside main, so it re-runs too).
      The Apply button stays as the no-JS fallback. #}
-  <form method="get" action="/p/{{ project.id }}">
+  <form method="get" action="/p/{{ project.id }}/overview">
     <label>Blocking threshold
       <input type="range" name="threshold" value="{{ threshold }}" min="1"
              max="{{ dist.freq.keys() | max if dist.freq else 175 }}"
-             hx-get="/p/{{ project.id }}" hx-include="closest form"
+             hx-get="/p/{{ project.id }}/overview" hx-include="closest form"
              hx-trigger="input changed delay:300ms"
              hx-select="main" hx-target="main" hx-swap="outerHTML"
              oninput="this.nextElementSibling.textContent = this.value">
@@ -41,7 +41,7 @@ other apps were excluded at ingest.</p>
     </label>
     <label>Verdict filter
       <select name="label" id="label-filter"
-              hx-get="/p/{{ project.id }}" hx-include="closest form"
+              hx-get="/p/{{ project.id }}/overview" hx-include="closest form"
               hx-trigger="change"
               hx-select="main" hx-target="main" hx-swap="outerHTML">
         <option value="all" {% if label == 'all' %}selected{% endif %}>all requests</option>
@@ -91,40 +91,10 @@ other apps were excluded at ingest.</p>
         <td class="num">{{ count | num }}</td>
         <td class="num">{{ '%.4f'|format(100 * count / total_req) }}</td>
         <td class="num">{{ '%.4f'|format(ns.sum) }}</td>
-        <td><a href="/p/{{ project.id }}/requests?score=ge:{{ score }}">requests ≥ {{ score }}</a>
-            · <a href="/p/{{ project.id }}/requests?score={{ score }}">exactly {{ score }}</a>
+        <td><a href="/p/{{ project.id }}/explore?view=requests&amp;score=ge:{{ score }}">requests ≥ {{ score }}</a>
+            · <a href="/p/{{ project.id }}/explore?view=requests&amp;score={{ score }}">exactly {{ score }}</a>
             {% if score >= threshold %}<span class="badge v-red">blocked</span>{% endif %}</td>
       </tr>
-    {% endfor %}
-    </tbody>
-  </table>
-  </div>
-</div>
-
-<div class="card">
-  <h2>Top FP clusters by score mass</h2>
-  <div class="table-scroll">
-  <table>
-    <thead>
-    <tr><th>Rule</th><th>Message</th><th class="num">PL</th><th>Class</th>
-        <th class="num">Alerts</th><th class="num">Mass</th><th class="num">Requests</th>
-        <th class="num">URIs</th><th class="num">Targets</th><th>Confirmed FP</th></tr>
-    </thead>
-    <tbody>
-    {% for c in clusters %}
-    <tr>
-      <td><a href="/p/{{ project.id }}/cluster/{{ c.rule_id }}"><b>{{ c.rule_id }}</b></a></td>
-      <td><a href="/p/{{ project.id }}/cluster/{{ c.rule_id }}">{{ c.msg[:70] }}</a></td>
-      <td class="num">{{ c.pl }}</td>
-      <td class="mono">{{ c.attack_class }}</td>
-      <td class="num">{{ c.n | num }}</td>
-      <td class="num">{{ c.mass | num }}</td>
-      <td class="num">{{ c.reqs | num }}</td>
-      <td class="num">{{ c.n_uris }}</td>
-      <td class="num">{{ c.n_targets }}</td>
-      <td>{% if c.mass %}{{ '%.0f'|format(100 * c.mass_fp / c.mass) }}%{% else %}–{% endif %}
-          {% if c.n_tp or c.n_susp %}<span class="badge v-red">TP {{ c.n_tp + c.n_susp }}</span>{% endif %}</td>
-    </tr>
     {% endfor %}
     </tbody>
   </table>

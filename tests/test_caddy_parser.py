@@ -421,7 +421,7 @@ class TestSanitizedUploadEndToEnd:
         assert verify["filtered_waf"] == 104
         assert verify["mismatches"] == 8
         assert verify["independent_checked"] == 281
-        r = client.get(f"/p/{pid}")
+        r = client.get(f"/p/{pid}/overview")
         assert r.status_code == 200 and "App scope" in r.text
 
         # the stash was one-shot: replaying the token fails cleanly
@@ -436,7 +436,7 @@ class TestSanitizedUploadEndToEnd:
             assert client.get(f"/p/{pid}/cluster/{rid}").status_code == 200
 
         # the blocked attack request: inspector shows its alerts
-        r = client.get(f"/p/{pid}/requests", params={"score": "ge:25"})
+        r = client.get(f"/p/{pid}/explore", params={"view": "requests", "score": "ge:25"})
         row = next(tr for tr in re.findall(r"<tr>(.*?)</tr>", r.text, re.S)
                    if "cmd=cat" in tr)
         m = re.search(r'href="/p/%d/req/([A-Za-z0-9_-]+)"' % pid, row)
@@ -446,7 +446,7 @@ class TestSanitizedUploadEndToEnd:
 
         # hunt views
         for view in ("ips", "duplicates", "outliers"):
-            assert client.get(f"/p/{pid}/hunt", params={"view": view}).status_code == 200
+            assert client.get(f"/p/{pid}/explore", params={"view": view}).status_code == 200
 
     def test_single_app_upload_skips_the_picker(self, project_cleanup):
         from fastapi.testclient import TestClient

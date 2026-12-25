@@ -106,7 +106,7 @@ def test_cluster_detail_has_summary_and_questions(client_with_shared_demo):
 def test_request_detail_has_pivots(client_with_shared_demo):
     client, pid = client_with_shared_demo
 
-    r = client.get(f"/p/{pid}/requests", params={"score": "ge:171"})
+    r = client.get(f"/p/{pid}/explore", params={"view": "requests", "score": "ge:171"})
     m = re.search(r'href="/p/%d/req/([A-Za-z0-9_-]+)"' % pid, r.text)
     assert m
     r = client.get(f"/p/{pid}/req/{m.group(1)}")
@@ -121,7 +121,7 @@ def test_request_detail_has_pivots(client_with_shared_demo):
 
 def test_hotspots_have_endpoint_pivots(client_with_shared_demo):
     client, pid = client_with_shared_demo
-    r = client.get(f"/p/{pid}/hotspots")
+    r = client.get(f"/p/{pid}?lens=endpoints")
     assert r.status_code == 200
     assert 'data-pv-kind="uri"' in r.text
 
@@ -148,7 +148,7 @@ def test_hotspots_render_fp_label_count(labeling_client):
     alert = next(db.alerts_iter(pid, 942460))
     db.bulk_set_alert_label(pid, [alert["id"]], "false-positive", "benign")
 
-    page = client.get(f"/p/{pid}/hotspots")
+    page = client.get(f"/p/{pid}?lens=endpoints")
 
     assert page.status_code == 200
     assert '<span class="badge l-fp">FP 1</span>' in page.text
@@ -190,3 +190,18 @@ def test_pivot_js_served():
     assert r.status_code == 200
     assert "data-pv-kind" in r.text
     assert "correlate" in r.text
+
+
+def test_cluster_combo_links_keep_drilldown_reachable(client_with_shared_demo):
+    """pivot.js preventDefaults every click/Enter on [data-pv-kind]; a link's
+    own href stays reachable only via data-pv-href (the first menu item).
+    Every combo drill-down link must carry it — otherwise the drill-down is
+    dead for mouse and keyboard alike."""
+    client, pid = client_with_shared_demo
+    r = client.get(f"/p/{pid}/cluster/942431")
+    assert r.status_code == 200
+    tags = [t for t in re.findall(r'<a [^>]*href="[^"]*/combo\?[^"]*"[^>]*>', r.text)
+            if 'data-pv-kind="combo"' in t]
+    assert tags, "no combo drill-down links found on the cluster page"
+    for tag in tags:
+        assert "data-pv-href=" in tag, f"drill-down href unreachable: {tag[:120]}"

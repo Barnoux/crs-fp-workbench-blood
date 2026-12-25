@@ -51,7 +51,6 @@ a:hover { text-decoration: underline; }
 .dot-fp   { background: #4ade80; }
 .dot-part { background: #facc15; }
 .dot-tp   { background: #f87171; }
-.dot-susp { background: #fb923c; }
 .dot-unrev { background: #94a3b8; }
 
 /* ---- dropdown menus (native <details>, closed by the base.html script) -- */
@@ -125,11 +124,9 @@ details.rowlabel form button { padding: 4px 10px; font-size: var(--fs-small); }
          font-weight: 600; white-space: nowrap; }
 .v-green  { background: #dcfce7; color: var(--ink-green); }
 .v-yellow { background: #fef9c3; color: var(--ink-yellow); }
-.v-orange { background: #ffedd5; color: var(--ink-orange); }
 .v-red    { background: #fee2e2; color: var(--ink-red); }
 .l-fp    { background: #dcfce7; color: var(--ink-green); }
 .l-tp    { background: #fee2e2; color: var(--ink-red); }
-.l-susp  { background: #ffedd5; color: var(--ink-orange); }
 .l-unrev { background: #e2e8f0; color: #475569; }
 .l-blocked { background: #fee2e2; color: var(--ink-red); }
 .pl { background: #e0e7ff; color: #3730a3; }
@@ -160,18 +157,6 @@ button:hover, .btn:hover { filter: brightness(1.1); }
 .backlink { margin: 0 0 10px; font-size: 13px; }
 .backlink a { display: inline-flex; align-items: center; gap: 4px; }
 
-.candidate { border: 1px solid var(--line); border-left-width: 5px; border-radius: 8px;
-             background: var(--card); padding: 14px; margin-bottom: 14px; }
-.candidate.v-green  { border-left-color: var(--green); }
-.candidate.v-yellow { border-left-color: var(--yellow); }
-.candidate.v-orange { border-left-color: var(--orange); }
-.candidate.v-red    { border-left-color: var(--red); }
-.candidate h3 { margin: 0 0 4px; font-size: 16px; }
-.candidate .desc { color: var(--muted); font-size: 13.5px; margin-bottom: 10px; }
-
-.metrics { display: flex; gap: 18px; flex-wrap: wrap; margin: 8px 0; }
-.metrics div { font-size: 13px; }
-.metrics b { font-size: 15px; }
 .chart-wrap { position: relative; height: 320px; }
 .small { font-size: var(--fs-small); color: var(--muted); }
 .kv { display: grid; grid-template-columns: 160px 1fr; gap: 4px 12px; font-size: 14px; }
@@ -212,7 +197,7 @@ form.htmx-request select, form.htmx-request input { pointer-events: none; }
   /* pastel badge fills would glare on a dark card: translucent tint + light ink */
   .v-green, .l-fp { background: rgba(74, 222, 128, .14); }
   .v-yellow        { background: rgba(250, 204, 21, .14); }
-  .v-orange, .l-susp { background: rgba(251, 146, 60, .14); }
+  .v-orange        { background: rgba(251, 146, 60, .14); }
   .v-red, .l-tp, .l-blocked { background: rgba(248, 113, 113, .14); }
   .l-unrev         { background: rgba(148, 163, 184, .16); color: #cbd5e1; }
   .pl              { background: rgba(129, 140, 248, .16); color: #a5b4fc; }

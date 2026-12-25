@@ -1,0 +1,63 @@
+{# Pivot verdict card — included by the Explore pivot view (dim=value) and
+   the Correlate page (kind=value). Renders on EVERY value pivot:
+   - pivot_card.verdict set: the value carries a pattern verdict — show it
+     with live coverage, re-judge and withdraw.
+   - no verdict: empty state with a label form (the project-scoped route).
+   Expects `pivot_card` = {"value", "verdict", "is_param"} or None. #}
+{% if pivot_card %}
+<div class="card">
+  {% if pivot_card.verdict %}
+  <h2>Payload verdict <span class="small">this exact value already carries a judgment</span></h2>
+  <p>
+    <span class="badge {{ 'l-fp' if pivot_card.verdict.label == 'false-positive' else 'l-tp' if pivot_card.verdict.label == 'true-positive' else 'l-unrev' }}">{{ pivot_card.verdict.label | verdict }}</span>
+    <span class="small">{{ 'parameter' if pivot_card.verdict.kind == 'param' else 'payload' }} pattern —
+      covers <b>{{ pivot_card.verdict.coverage.alerts | num }}</b> alerts on
+      <b>{{ pivot_card.verdict.coverage.requests | num }}</b> requests across
+      <b>{{ pivot_card.verdict.coverage.rules | length }}</b> rule(s)</span>
+  </p>
+  {% if pivot_card.verdict.note %}<p class="small"><b>Justification:</b> {{ pivot_card.verdict.note }}</p>{% endif %}
+  <div class="filterbar">
+    <form method="post" action="/p/{{ project.id }}/label-value">
+      <input type="hidden" name="value" value="{{ pivot_card.verdict.value }}">
+      {% if pivot_card.verdict.kind == 'param' %}<input type="hidden" name="as_param" value="true">{% endif %}
+      <label class="small">Re-judge
+        <select name="label">
+          <option value="false-positive" {% if pivot_card.verdict.label == 'false-positive' %}selected{% endif %}>FP</option>
+          <option value="true-positive" {% if pivot_card.verdict.label == 'true-positive' %}selected{% endif %}>TP</option>
+        </select>
+      </label>
+      <input type="text" name="note" value="{{ pivot_card.verdict.note or '' }}" placeholder="justification" style="width:240px">
+      <button type="submit" class="btn-sm">apply</button>
+    </form>
+    <form method="post" action="/p/{{ project.id }}/judgments/{{ pivot_card.verdict.id }}/delete"
+          onsubmit="return confirm('Withdraw this verdict pattern? The labels it applied stay operative; the reason moves to the Deleted-verdicts ledger.')">
+      <button type="submit" class="btn-danger btn-sm">withdraw</button>
+    </form>
+  </div>
+  <p class="small">Re-judging is broad by construction: it fills unreviewed matches and alerts
+    owned by this pattern under any rule — explicit judgments are preserved.
+    The coverage above is the blast radius.</p>
+  {% else %}
+  <h2>Payload verdict <span class="small">no judgment on this exact value yet</span></h2>
+  <p class="small">A verdict here is a <b>pattern</b>: it relates to every alert this content
+    triggers, under <b>any</b> rule. It fills only unreviewed alerts — explicit judgments
+    are preserved. The evidence below shows what it would touch.</p>
+  <form method="post" action="/p/{{ project.id }}/label-value">
+    <input type="hidden" name="value" value="{{ pivot_card.value }}">
+    <div class="filterbar">
+      <label class="small">Verdict
+        <select name="label">
+          <option value="false-positive">FP</option>
+          <option value="true-positive">TP</option>
+        </select>
+      </label>
+      <input type="text" name="note" placeholder="justification" style="width:240px">
+      {% if pivot_card.is_param %}
+      <label class="small" title="Scope the verdict to the whole parameter: ARGS:{{ pivot_card.value }} + ARGS_NAMES:{{ pivot_card.value }} — the name echo AND its value alerts"><input type="checkbox" name="as_param" value="true"> as parameter</label>
+      {% endif %}
+      <button type="submit" class="btn-sm">apply</button>
+    </div>
+  </form>
+  {% endif %}
+</div>
+{% endif %}

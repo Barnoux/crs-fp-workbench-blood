@@ -104,13 +104,11 @@
   {% if project %}
     <span class="proj" title="{{ project.name }}">{{ project.name }}</span>
     <div class="nav-links">
-      <a href="/p/{{ project.id }}"{% if path == '/p/' ~ project.id %} class="active" aria-current="page"{% endif %}>Dashboard</a>
-      <a href="/p/{{ project.id }}/requests"{% if path == '/p/' ~ project.id ~ '/requests' %} class="active" aria-current="page"{% endif %}>Requests</a>
-      <a href="/p/{{ project.id }}/clusters"{% if path == '/p/' ~ project.id ~ '/clusters' %} class="active" aria-current="page"{% endif %}>Clusters</a>
-      <a href="/p/{{ project.id }}/hotspots"{% if path == '/p/' ~ project.id ~ '/hotspots' %} class="active" aria-current="page"{% endif %}>Hotspots</a>
-      <a href="/p/{{ project.id }}/hunt"{% if path == '/p/' ~ project.id ~ '/hunt' %} class="active" aria-current="page"{% endif %}>Hunt</a>
-      <a href="/p/{{ project.id }}/custom-rules"{% if path == '/p/' ~ project.id ~ '/custom-rules' %} class="active" aria-current="page"{% endif %}>Your rules</a>
-      <a href="/p/{{ project.id }}/verdicts"{% if path == '/p/' ~ project.id ~ '/verdicts' %} class="active" aria-current="page"{% endif %}>Verdicts</a>
+      <a href="/p/{{ project.id }}/overview" title="Where is the noise? — score distribution and the blocking threshold"{% if section == 'overview' %} class="active" aria-current="page"{% endif %}>Overview</a>
+      <a href="/p/{{ project.id }}" title="What needs my judgment next? — the queue, by rule or by endpoint"{% if section == 'worklist' %} class="active" aria-current="page"{% endif %}>Worklist</a>
+      <a href="/p/{{ project.id }}/explore" title="The same evidence from another angle — requests, pivot, outliers, duplicates, IPs"{% if section == 'explore' %} class="active" aria-current="page"{% endif %}>Explore</a>
+      <a href="/p/{{ project.id }}/judgments" title="What have I judged? — verdict patterns and their live coverage"{% if section == 'judgments' %} class="active" aria-current="page"{% endif %}>Judgments</a>
+      <a href="/p/{{ project.id }}/coverage" title="What do my own rules cover? — custom-rule coverage against CRS evidence"{% if section == 'coverage' %} class="active" aria-current="page"{% endif %}>Coverage</a>
     </div>
     {% include "partials/nav_labels.html" %}
   {% endif %}

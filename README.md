@@ -38,7 +38,7 @@ Apache and Caddy logs in separate uploads rather than mixing them in one batch.
   (rule ids below the CRS 900000–999999 range — e.g.
   a previous conf's business-event monitor rules) are kept at ingest — they
   never mix into CRS analysis, and their 'emergency' severity scores 0 — but
-  they drive the coverage views (Hotspots, Your rules) that judge them.
+  they drive the coverage views (Worklist by endpoint, Coverage) that judge them.
   WAF transactions are joined to their access entry by the alert's own
   **URI** plus the time window and client IP (the URI disambiguates
   concurrent HTTP/2 windows the time fit alone cannot); the join method is
@@ -70,14 +70,17 @@ Run the tests:
    error log. The app cross-checks that every request's anomaly score equals
    the sum of its alert contributions (CRITICAL=5 / ERROR=4 / WARNING=3 / NOTICE=2)
    and refuses to trust data that doesn't reconstruct.
-2. **Dashboard** — score distribution (table + chart), threshold slider showing
+2. **Overview** — score distribution (table + chart), threshold slider showing
    blocked requests, label filter. Tutorial demo: 4,986 of 10,000 requests are
    blocked at the default threshold of 5.
-3. **Clusters** — one cluster per rule, ranked by score mass, with FP /
-   TP+suspicious / unreviewed counts. The *Next up* worklist ranks clusters
-   carrying FP-labeled alert mass; each cluster page exposes its payload,
-   sub-split, residual-rule, and rule-dependency evidence.
-4. **Hunt** — the nitty-gritty workbench:
+3. **Worklist** (the project home) — one queue answering "what needs my judgment
+   next?", in two lenses: *by rule* (one cluster per rule, owed judgment first,
+   then confirmed-FP tuning candidates, with FP / TP / unreviewed
+   counts) and *by endpoint* ((endpoint, target) tuples ranked by alert mass,
+   blind spots first). Each cluster page exposes its payload, sub-split,
+   residual-rule, and rule-dependency evidence.
+4. **Explore** — the nitty-gritty workbench (raw request table, pivot explorer,
+   outliers, duplicates, source-IP overview):
    - *Request inspector*: score breakdown per alert **grouped by match** (identical
      alerts — one per parameter instance — collapse into a ×N row that still scores),
      matched data highlighted in its full value, reconstructed parameter table
@@ -120,8 +123,12 @@ Run the tests:
    Deleted-verdicts ledger; the labels they had applied stay operative.)
    **Derived request verdicts** (computed, not inherited): `confirmed clean` —
    ALL alerts confirmed FP; `partial` — some confirmed, others open (shown as
-   `n/m`); `true-positive`/`suspicious` — any alert so labeled; `unreviewed` —
-   nothing judged yet.
+   `n/m`); `true-positive` — any alert so labeled; `unreviewed` —
+   nothing judged yet. The verdict values are `false-positive` and
+   `true-positive` only. **Legacy labels** (e.g. `suspicious` from older
+   versions) still display as stored, count as *unreviewed* in derived
+   verdicts, and can be cleared or re-judged like any open alert — they are
+   never silently rewritten.
    **Verdict patterns**: a payload/parameter/combo verdict records the judgment
    about the *pattern*. With "all occurrences" (default), a new broad action fills
    only matching **unreviewed** alerts under ANY rule. Re-judgment updates only
@@ -132,16 +139,16 @@ Run the tests:
    ownership, while value only filters each action. Other alerts on the same
    requests stay unreviewed, so nothing is confirmed by inheritance. Cluster pages
    show cross-rule relations, the request inspector badges known payloads, and
-   **Verdicts** lists live coverage.
-6. **Review & correlate** — Hotspots ranks endpoint/parameter tuples by
-   alert mass and blind spots; **Your rules** shows custom-rule coverage;
+   **Judgments** lists live coverage.
+6. **Review & correlate** — the Worklist's by-endpoint lens ranks endpoint/parameter
+   tuples by alert mass and blind spots; **Coverage** shows custom-rule coverage;
    pivot and correlate views follow a payload, endpoint, parameter, combo, or
    source IP without turning analytics into an IP-wide verdict.
-7. **Withdraw verdicts** — the **Verdicts** page lists live patterns and their
+7. **Withdraw verdicts** — the **Judgments** page lists live patterns and their
    coverage. Withdrawal is a tombstone, not a shred: the justification stays
    queryable and the alert labels it left behind remain operative. Clearing from
    a labeling form also withdraws the pattern, but removes only labels owned by
-   that action; explicit Verdicts-page withdrawal leaves those labels operative.
+   that action; explicit Judgments-page withdrawal leaves those labels operative.
 
 ## Roadmap — not implemented in the current tree
 

@@ -18,23 +18,22 @@ def client():
 
 
 def test_nav_flattened_and_sticky(client, pid):
-    """The seven working pages are visible links, not hidden behind a menu;
+    """The five pipeline stages are visible links, not hidden behind a menu;
     the nav carries the live label counters exactly once."""
-    r = client.get(f"/p/{pid}/clusters")
+    r = client.get(f"/p/{pid}?lens=rules")
     assert r.status_code == 200
     body = r.text
     assert 'class="nav-links"' in body
-    for label in ("Dashboard", "Requests", "Clusters", "Hotspots", "Hunt",
-                  "Your rules", "Verdicts"):
+    for label in ("Overview", "Worklist", "Explore", "Judgments", "Coverage"):
         assert f">{label}</a>" in body
     assert 'aria-current="page"' in body        # active page announced
     assert body.count('id="nav-labels"') == 1  # counters exactly once
     assert "hx-swap-oob" not in body            # OOB only in htmx partials
 
 
-def test_hotspots_table_has_scroll_wrapper(client, pid):
-    """The wide hotspots table has its horizontal scroll container."""
-    r = client.get(f"/p/{pid}/hotspots")
+def test_worklist_endpoints_table_has_scroll_wrapper(client, pid):
+    """The wide by-endpoint worklist table has its horizontal scroll container."""
+    r = client.get(f"/p/{pid}?lens=endpoints")
     assert r.status_code == 200
     assert 'class="table-scroll"' in r.text
 
@@ -59,20 +58,20 @@ def test_cluster_and_request_pages_have_backlinks(client, pid):
     import re
 
     r = client.get(f"/p/{pid}/cluster/942100")
-    assert f'<a href="/p/{pid}/clusters">' in r.text
-    assert "All clusters" in r.text
-    r = client.get(f"/p/{pid}/requests", params={"score": "ge:171"})
+    assert f'<a href="/p/{pid}?lens=rules">' in r.text
+    assert "Back to worklist" in r.text
+    r = client.get(f"/p/{pid}/explore", params={"view": "requests", "score": "ge:171"})
     m = re.search(rf'href="/p/{pid}/req/([A-Za-z0-9_-]+)"', r.text)
     assert m
     r = client.get(f"/p/{pid}/req/{m.group(1)}")
-    assert f'<a href="/p/{pid}/requests">' in r.text
+    assert f'<a href="/p/{pid}/explore?view=requests">' in r.text
     assert "All requests" in r.text
 
 
-def test_dashboard_stat_cards_and_fallback_button(client, pid):
+def test_overview_stat_cards_and_fallback_button(client, pid):
     """The 4th stat carries avg/median/σ as a sub-line (not an uppercase
     label), and the no-JS Apply button reads as the secondary control."""
-    r = client.get(f"/p/{pid}")
+    r = client.get(f"/p/{pid}/overview")
     body = r.text
     assert "Average incoming score" in body
     assert "median" in body and "σ" in body
@@ -83,8 +82,25 @@ def test_dashboard_stat_cards_and_fallback_button(client, pid):
 
 def test_structural_icons_are_svg(client, pid):
     """No ⚠/☰/▾ text glyphs remain as structural icons on checked pages."""
-    for url in (f"/p/{pid}/hotspots", f"/p/{pid}", f"/p/{pid}/cluster/942100"):
+    for url, marker in ((f"/p/{pid}?lens=endpoints", "By endpoint"),
+                        (f"/p/{pid}", "By rule"),
+                        (f"/p/{pid}/cluster/942100", 'class="ic"')):
         response = client.get(url)
         assert response.status_code == 200
+        assert marker in response.text       # positive: the page actually rendered
         assert not any(glyph in response.text for glyph in ("⚠", "☰", "▾"))
-    assert 'class="ic"' in client.get(f"/p/{pid}/cluster/942100").text
+
+
+def test_stored_verdict_values_render_as_short_text(labeling_client):
+    """Raw stored values (false-positive) never reach the page as display
+    text: verdict badges render the short form (FP / TP). Form values keep
+    the stored strings — only display is mapped."""
+    client, pid = labeling_client
+    from app import db
+
+    alert = next(a for a in db.alerts_iter(pid) if a["unique_id"] == "u1")
+    db.bulk_set_alert_label(pid, [alert["id"]], "false-positive", "benign")
+
+    page = client.get(f"/p/{pid}/req/u1").text
+    assert '<span class="badge l-fp">FP</span>' in page
+    assert '>false-positive</span>' not in page

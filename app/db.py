@@ -102,7 +102,7 @@ CREATE TABLE IF NOT EXISTS verdicts(
   value TEXT,                         -- payload string | ip (combo: NULL)
   uri TEXT,                           -- combo: the uri half (else NULL)
   target TEXT,                        -- combo: the target half (else NULL)
-  label TEXT NOT NULL,                -- false-positive | true-positive | suspicious
+  label TEXT NOT NULL,                -- false-positive | true-positive
   note TEXT,
   created_at TEXT NOT NULL,
   deleted_at TEXT                     -- tombstone: withdrawal keeps the reason

@@ -36,14 +36,14 @@ def test_plain_post_still_redirects(client_with_demo):
     client, pid = client_with_demo
     r = client.post(f"/p/{pid}/cluster/942100/label-value",
                     data={"value": "union select from users",
-                          "label": "false-positive", "note": ""},
+                          "label": "false-positive", "note": "owner's search term"},
                     follow_redirects=False)
     assert r.status_code == 303         # no-JS fallback intact
 
 
 def test_htmx_request_verdict_returns_partial(client_with_demo):
     client, pid = client_with_demo
-    r = client.get(f"/p/{pid}/requests", params={"score": "ge:171"})
+    r = client.get(f"/p/{pid}/explore", params={"view": "requests", "score": "ge:171"})
     import re
     uid = re.search(r'href="/p/%d/req/([A-Za-z0-9_-]+)"' % pid, r.text).group(1)
     r = client.post(f"/p/{pid}/req/{uid}/label",

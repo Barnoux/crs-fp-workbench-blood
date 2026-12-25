@@ -8,6 +8,8 @@
 <p class="small">Everything in this project sharing that {{ rep.why }} — the pivot from one
 datum to every connected request, across <b>all</b> rules (not just one cluster).</p>
 
+{% include "partials/verdict_card.html" %}
+
 <div class="grid">
   <div class="card">
     <h2>Scope</h2>
@@ -21,7 +23,6 @@ datum to every connected request, across <b>all</b> rules (not just one cluster)
         {% if rep.verdicts.get('false-positive') %}<span class="badge l-fp">clean {{ rep.verdicts.get('false-positive') }}</span>{% endif %}
         {% if rep.verdicts.get('partial') %}<span class="badge v-yellow">partial {{ rep.verdicts.get('partial') }}</span>{% endif %}
         {% if rep.verdicts.get('true-positive') %}<span class="badge l-tp">TP {{ rep.verdicts.get('true-positive') }}</span>{% endif %}
-        {% if rep.verdicts.get('suspicious') %}<span class="badge l-susp">susp {{ rep.verdicts.get('suspicious') }}</span>{% endif %}
         {% if rep.verdicts.get('unreviewed') %}<span class="badge l-unrev">unrev {{ rep.verdicts.get('unreviewed') }}</span>{% endif %}
         {% if rep.verdicts.get('no-alerts') %}<span class="badge l-unrev">no-alerts {{ rep.verdicts.get('no-alerts') }}</span>{% endif %}
       </dd>
@@ -35,9 +36,9 @@ datum to every connected request, across <b>all</b> rules (not just one cluster)
   <div class="card">
     <h2>Jump</h2>
     <p>
-      <a class="btn" href="/p/{{ project.id }}/hunt?view=pivot&dim=value&q={{ rep.value | urlencode }}">Hunt this value</a>
-      {% if rep.kind != 'ip' %}<a class="btn" href="/p/{{ project.id }}/hunt?view=ips">Source IPs</a>{% endif %}
-      <a class="btn" href="/p/{{ project.id }}/requests">All requests</a>
+      <a class="btn" href="/p/{{ project.id }}/explore?view=pivot&amp;dim=value&amp;q={{ rep.value | urlencode }}">Explore this value</a>
+      {% if rep.kind != 'ip' %}<a class="btn" href="/p/{{ project.id }}/explore?view=ips">Source IPs</a>{% endif %}
+      <a class="btn" href="/p/{{ project.id }}/explore?view=requests">All requests</a>
     </p>
     <p class="small">Label from here with the usual per-match-group precision on each request page —
     or on a cluster page for the rule-wide pattern.</p>
@@ -64,7 +65,6 @@ datum to every connected request, across <b>all</b> rules (not just one cluster)
         {% if r.verdict == 'false-positive' %}<span class="badge l-fp">clean</span>
         {% elif r.verdict == 'partial' %}<span class="badge v-yellow">partial</span>
         {% elif r.verdict == 'true-positive' %}<span class="badge l-tp">TP</span>
-        {% elif r.verdict == 'suspicious' %}<span class="badge l-susp">suspicious</span>
         {% elif r.verdict == 'no-alerts' %}<span class="badge l-unrev">no alerts</span>
         {% else %}<span class="badge l-unrev">unreviewed</span>{% endif %}
       </td>
@@ -95,7 +95,7 @@ datum to every connected request, across <b>all</b> rules (not just one cluster)
       <td class="mono">{{ a.target }}</td>
       <td class="mono">{{ a.uri[:70] }}</td>
       <td class="mono">{{ ((a.full_value if a.full_value is not none else a.matched_value) or '')[:80] }}</td>
-      <td>{% if a.label %}<span class="badge {{ 'l-fp' if a.label == 'false-positive' else 'l-tp' if a.label == 'true-positive' else 'l-susp' }}">{{ a.label }}</span>{% endif %}</td>
+      <td>{% if a.label %}<span class="badge {{ 'l-fp' if a.label == 'false-positive' else 'l-tp' if a.label == 'true-positive' else 'l-unrev' }}">{{ a.label | verdict }}</span>{% endif %}</td>
       <td class="mono"><a href="/p/{{ project.id }}/req/{{ a.unique_id }}">{{ a.unique_id }}</a></td>
     </tr>
     {% endfor %}

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import time
 from urllib.parse import urlencode
@@ -15,6 +16,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from markupsafe import Markup, escape
 
 from . import analysis, db, kb
 from .parsers import caddy_apps, ingest, ingest_caddy, is_caddy_log, parse_access_line
@@ -50,7 +52,36 @@ def _num(value):
     return f"{value:,}" if isinstance(value, int) and abs(value) >= 1000 else value
 
 
+def _verdict_text(value):
+    """Stored verdict value -> short display text (FP / TP). Unknown or
+    legacy values pass through unchanged so old data stays readable."""
+    if value is None:
+        return ""
+    return {"false-positive": "FP", "true-positive": "TP"}.get(value, value)
+
+
 templates.env.filters["num"] = _num
+templates.env.filters["verdict"] = _verdict_text
+
+
+def _highlight(value, match):
+    """Render log-controlled `value` with every occurrence of `match` wrapped
+    in <mark>. Both parts are HTML-escaped first — the <mark> tags are the
+    only raw HTML, so a WAF payload can never inject markup into the
+    analyst's browser (escape first, mark second)."""
+    if not value:
+        return Markup("")
+    if not match or match not in value:
+        return escape(value)
+    out = Markup("")
+    for i, part in enumerate(value.split(match)):
+        if i:
+            out += Markup("<mark>") + escape(match) + Markup("</mark>")
+        out += escape(part)
+    return out
+
+
+templates.env.filters["highlight"] = _highlight
 
 app.mount("/static", StaticFiles(directory=os.path.join(APP_DIR, "static")), name="static")
 
@@ -60,15 +91,35 @@ db.init_db()
 
 LABELS = [("false-positive", "False positive"), ("true-positive", "True positive"),
           (None, "Unreviewed")]
+VERDICT_VALUES = {value for value, _ in LABELS if value}
 
 
 # ------------------------------------------------------------- helpers
+
+# Which nav stage a path belongs to — detail pages highlight the stage they
+# are reached from, so the analyst always sees where they are in the pipeline.
+_SECTION_BY_PREFIX = {"overview": "overview", "explore": "explore",
+                      "judgments": "judgments", "coverage": "coverage",
+                      "req": "worklist", "cluster": "worklist",
+                      "correlate": "explore"}
+
+
+def _section(path: str, pid: int) -> str:
+    prefix = f"/p/{pid}"
+    if path == prefix:
+        return "worklist"
+    if not path.startswith(prefix + "/"):
+        return ""
+    head = path[len(prefix) + 1:].split("/")[0]
+    return _SECTION_BY_PREFIX.get(head, "")
+
 
 def ctx(request: Request, pid: int | None = None, **extra):
     base = {"request": request, "labels": LABELS, "path": request.url.path}
     if pid is not None:
         base["project"] = db.get_project(pid)
         base["label_summary"] = analysis.label_summary(pid)
+        base["section"] = _section(request.url.path, pid)
     base.update(extra)
     return base
 
@@ -76,6 +127,17 @@ def ctx(request: Request, pid: int | None = None, **extra):
 def _clean_label(label: str) -> str | None:
     """Form label -> stored label ('' / 'unreviewed' / 'none' mean: clear)."""
     return None if label in ("", "unreviewed", "none") else label
+
+
+def _justification_error(note: str) -> str | None:
+    """Broad/pattern verdicts must carry a justification — the note is the
+    audit trail for every alert the action labels (UX plan 0.3). Precise
+    single-group labels stay note-optional; clearing needs none (the
+    tombstone keeps the original justification). Returns an error or None."""
+    if note and note.strip():
+        return None
+    return ("A justification is required for pattern and broad verdicts — "
+            "it is the audit trail for every alert this action labels.")
 
 
 def _redirect_back(request: Request, fallback: str):
@@ -267,20 +329,65 @@ def delete_project(pid: int, request: Request):
     return RedirectResponse("/", status_code=303)
 
 
-# ----------------------------------------------------------- dashboard
+# ------------------------------------------------- worklist & overview
+
+def _worklist_rank(c: dict) -> tuple:
+    """By-rule worklist order: rules with unreviewed alerts first (heaviest
+    unreviewed mass — the owed judgment), then confirmed-FP rules (tuning
+    candidates), then fully judged rules by total mass."""
+    if c["n_unreviewed"]:
+        return (0, -c["mass_unreviewed"], -c["mass"])
+    if c["n_fp"]:
+        return (1, -c["mass_fp"], -c["mass"])
+    return (2, -c["mass"], -c["n"])
+
 
 @app.get("/p/{pid}", response_class=HTMLResponse)
-def dashboard(request: Request, pid: int, threshold: int = 5, label: str = "all"):
+def worklist(request: Request, pid: int, lens: str = "rules",
+             threshold: int = 5, show: str = ""):
+    """The project home: one queue answering 'what needs my judgment next?'
+
+    Two lenses on the same question — by rule (clusters ranked by owed
+    judgment, then tuning candidates) and by endpoint ((endpoint, target)
+    tuples, blind spots first)."""
+    if lens not in ("rules", "endpoints"):
+        return HTMLResponse("Unknown worklist lens", status_code=400)
+    project = db.get_project(pid)
+    if project is None:
+        return HTMLResponse("Unknown project", status_code=404)
+    extra: dict = {}
+    if lens == "rules":
+        cs = analysis.clusters(pid)
+        cs.sort(key=_worklist_rank)
+        next_up = sorted((c for c in cs if c["n_fp"]),
+                         key=lambda c: -c["mass_fp"])[:5]
+        extra = {"clusters": cs, "next_up": next_up}
+    else:
+        extra = {"rows": analysis.hotspots(pid, threshold),
+                 "gaps": analysis.coverage_gaps(pid, threshold),
+                 "show": show if show == "all" else ""}
+    return templates.TemplateResponse(request, "worklist.html", ctx(
+        request, pid, lens=lens, threshold=threshold,
+        summary=analysis.worklist_summary(pid, threshold),
+        verify=project["verify"], **extra))
+
+
+@app.get("/p/{pid}/overview", response_class=HTMLResponse)
+def overview(request: Request, pid: int, threshold: int = 5, label: str = "all"):
+    """Where the noise is: score distribution, blocking threshold, and the
+    ingest verification record."""
+    project = db.get_project(pid)
+    if project is None:
+        return HTMLResponse("Unknown project", status_code=404)
     derived = analysis.request_stats(pid)
     rows = _filter_by_verdict(list(db.requests_iter(pid)), derived, label)
     dist = analysis.distribution(rows)
     blocked = analysis.blocked_count(rows, threshold)
-    return templates.TemplateResponse(request, "dashboard.html", ctx(
+    return templates.TemplateResponse(request, "overview.html", ctx(
         request, pid,
         dist=dist, blocked=blocked, threshold=threshold, label=label,
-        clusters=analysis.clusters(pid)[:12],
         dist_json=json.dumps(sorted(dist["freq"].items())),
-        verify=db.get_project(pid)["verify"],
+        verify=project["verify"],
     ))
 
 
@@ -293,27 +400,24 @@ def _filter_by_verdict(rows: list[dict], derived: dict, label: str) -> list[dict
             if derived.get(r["unique_id"], {}).get("verdict", "no-alerts") == want]
 
 
-@app.get("/p/{pid}/partial/blocked", response_class=HTMLResponse)
-def partial_blocked(request: Request, pid: int, threshold: int = 5, label: str = "all"):
-    derived = analysis.request_stats(pid)
-    rows = _filter_by_verdict(list(db.requests_iter(pid)), derived, label)
-    blocked = analysis.blocked_count(rows, threshold)
-    pct = 100.0 * blocked / len(rows) if rows else 0
-    return templates.TemplateResponse(request, "partials/blocked.html", {
-        "request": request, "blocked": blocked, "pct": round(pct, 2),
-        "threshold": threshold, "total": len(rows)})
-
-
 # ------------------------------------------------------------ requests
 
+_SCORE_FILTER_RE = re.compile(r"^(ge:)?(\d+)$")
+
+
 def _score_filter(rows: list[dict], score: str) -> list[dict]:
-    """'' = all; 'ge:N' = score at least N; 'N' = exact score."""
+    """'' = all; 'ge:N' = score at least N; 'N' = exact score.
+
+    Anything else raises ValueError — the route answers 400 with syntax
+    guidance instead of a 500 (the value comes from a free-text field)."""
     if not score:
         return rows
-    if score.startswith("ge:"):
-        want = int(score[3:])
+    m = _SCORE_FILTER_RE.match(score)
+    if m is None:
+        raise ValueError(f"invalid score filter: {score!r}")
+    want = int(m.group(2))
+    if m.group(1):
         return [r for r in rows if (r["score_in"] or 0) >= want]
-    want = int(score)
     return [r for r in rows if r["score_in"] == want]
 
 
@@ -329,19 +433,27 @@ def _enrich_verdicts(rows: list[dict], derived: dict) -> list[dict]:
     return rows
 
 
-@app.get("/p/{pid}/requests", response_class=HTMLResponse)
-def requests_list(request: Request, pid: int, score: str = "", label: str = "",
-                  q: str = "", limit: int = 100):
+def _request_rows(pid: int, score: str, label: str, q: str,
+                  limit: int) -> tuple[list[dict], int]:
+    """The filtered request table rows (Explore's 'requests' view)."""
     derived = analysis.request_stats(pid)
     rows = _score_filter(list(db.requests_iter(pid)), score)
     rows = _filter_by_verdict(rows, derived, label)
     if q:
         ql = q.lower()
-        rows = [r for r in rows if ql in (r["uri"] or "").lower() or ql in (r["unique_id"] or "").lower()]
+        rows = [r for r in rows
+                if ql in (r["uri"] or "").lower()
+                or ql in (r["unique_id"] or "").lower()]
     total = len(rows)
-    rows = _enrich_verdicts(rows[:limit], derived)
-    return templates.TemplateResponse(request, "requests.html", ctx(
-        request, pid, rows=rows, total=total, score=score, label=label, q=q, limit=limit))
+    return _enrich_verdicts(rows[:limit], derived), total
+
+
+@app.get("/p/{pid}/requests")
+def requests_redirect(request: Request, pid: int):
+    """Old bookmark: the raw request table now lives in Explore."""
+    query = request.url.query
+    target = f"/p/{pid}/explore?view=requests" + (f"&{query}" if query else "")
+    return RedirectResponse(target, status_code=302)
 
 
 @app.get("/p/{pid}/req/{uid}", response_class=HTMLResponse)
@@ -383,7 +495,7 @@ def _request_ctx(request: Request, pid: int, req: dict, sig_rule: int,
                                                sig_target, sig_value or None)
     derived = analysis.request_stats(pid)
     stats = derived.get(req["unique_id"], {"verdict": "no-alerts", "total": 0,
-                                           "tp": 0, "suspicious": 0, "fp": 0,
+                                           "tp": 0, "fp": 0,
                                            "unreviewed": 0})
     # known payload verdict patterns touching this request (the "relate" hints)
     values = _request_values(evidence)
@@ -429,10 +541,16 @@ def label_request(pid: int, uid: str, request: Request,
     if not _request_exists(pid, uid):
         return HTMLResponse("Unknown request id", status_code=404)
     lab = _clean_label(label)
+    if lab is not None and lab not in VERDICT_VALUES:
+        return HTMLResponse(f"Unknown verdict: {label}", status_code=400)
     if propagate:
         source = _signature_source(pid, uid, sig_rule, sig_target, sig_value)
         if source is None:
             return HTMLResponse("Unknown or incomplete signature", status_code=400)
+        if lab is not None:
+            err = _justification_error(note)
+            if err:
+                return HTMLResponse(err, status_code=400)
         _propagate_signature_label(pid, uid, sig_rule, sig_target,
                                    sig_value, lab, note or None, source)
     else:
@@ -532,6 +650,8 @@ def label_alert_group_route(pid: int, uid: str, request: Request,
     if not _request_exists(pid, uid):
         return HTMLResponse("Unknown request id", status_code=404)
     lab = _clean_label(label)
+    if lab is not None and lab not in VERDICT_VALUES:
+        return HTMLResponse(f"Unknown verdict: {label}", status_code=400)
     mv = None if matched_value == "" or matched_value == "None" else matched_value
     fv = None if full_value == "" or full_value == "None" else full_value
     db.label_alert_group(pid, uid, rule_id, target, mv, fv, lab, note or None)
@@ -540,18 +660,12 @@ def label_alert_group_route(pid: int, uid: str, request: Request,
 
 # ------------------------------------------------------------ clusters
 
-@app.get("/p/{pid}/clusters", response_class=HTMLResponse)
-def clusters(request: Request, pid: int):
-    cs = analysis.clusters(pid)
-    next_up = []
-    for c in cs:
-        if c["n_fp"]:
-            next_up.append({"rule_id": c["rule_id"], "msg": c["msg"],
-                            "n_fp": c["n_fp"], "mass_fp": c["mass_fp"]})
-    next_up.sort(key=lambda x: -x["mass_fp"])
-    return templates.TemplateResponse(request, "clusters.html", ctx(
-        request, pid, clusters=cs, next_up=next_up,
-        has_fp_labels=any(c["n_fp"] for c in cs)))
+@app.get("/p/{pid}/clusters")
+def clusters_redirect(request: Request, pid: int):
+    """Old bookmark: the by-rule ranking is the Worklist's 'by rule' lens."""
+    query = request.url.query
+    target = f"/p/{pid}?lens=rules" + (f"&{query}" if query else "")
+    return RedirectResponse(target, status_code=302)
 
 
 @app.get("/p/{pid}/cluster/{rid}", response_class=HTMLResponse)
@@ -646,6 +760,12 @@ def cluster_label_combo(pid: int, rid: int, request: Request,
     if not _cluster_exists(pid, rid):
         return HTMLResponse("No alerts for this rule", status_code=404)
     lab = _clean_label(label)
+    if lab is not None and lab not in VERDICT_VALUES:
+        return HTMLResponse(f"Unknown verdict: {label}", status_code=400)
+    if lab is not None:
+        err = _justification_error(note)
+        if err:
+            return HTMLResponse(err, status_code=400)
     pattern = f"{uri}\t{target}"
     previous = _live_verdict(pid, "combo", pattern)
     source = None
@@ -695,6 +815,12 @@ def cluster_label_value(pid: int, rid: int, request: Request,
     if not _cluster_exists(pid, rid):
         return HTMLResponse("No alerts for this rule", status_code=404)
     lab = _clean_label(label)
+    if lab is not None and lab not in VERDICT_VALUES:
+        return HTMLResponse(f"Unknown verdict: {label}", status_code=400)
+    if lab is not None:
+        err = _justification_error(note)
+        if err:
+            return HTMLResponse(err, status_code=400)
     kind = "param" if as_param else "payload"
     previous = _live_verdict(pid, kind, value)
     source = None
@@ -709,29 +835,69 @@ def cluster_label_value(pid: int, rid: int, request: Request,
     return _cluster_respond(request, pid, rid, show=show)
 
 
+@app.post("/p/{pid}/label-value")
+def label_value_project(pid: int, request: Request,
+                        value: str = Form(...), label: str = Form(...),
+                        note: str = Form(""), as_param: bool = Form(False)):
+    """Project-scoped payload/parameter verdict — the pivot-flow entry point
+    (the verdict card on Explore/Correlate posts here).
+
+    Broad by construction, like the cluster form with "all occurrences":
+    fills unreviewed matches and alerts owned by the previous pattern under
+    ANY rule; explicit judgments are preserved. Last judgment wins for the
+    pattern; clearing withdraws it into the Deleted-verdicts ledger."""
+    lab = _clean_label(label)
+    if lab is not None and lab not in VERDICT_VALUES:
+        return HTMLResponse(f"Unknown verdict: {label}", status_code=400)
+    if not value:
+        return HTMLResponse("Missing value", status_code=400)
+    if lab is not None:
+        err = _justification_error(note)
+        if err:
+            return HTMLResponse(err, status_code=400)
+    kind = "param" if as_param else "payload"
+    previous = _live_verdict(pid, kind, value)
+    source = None
+    if lab:
+        verdict_id = db.add_verdict(pid, kind, value, lab, note or None)
+        source = f"verdict:{verdict_id}"
+    alerts = _broad_action_alerts(
+        analysis.alerts_for_pattern(pid, kind, value), lab, previous)
+    db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note or None, source)
+    if lab is None and previous is not None:
+        db.delete_verdict(pid, previous["id"])
+    return _redirect_back(request, f"/p/{pid}/judgments")
+
+
 # -------------------------------------------------------------- hotspots
 
-@app.get("/p/{pid}/hotspots", response_class=HTMLResponse)
-def hotspots(request: Request, pid: int, threshold: int = 5, show: str = ""):
-    """The tuning worklist: (endpoint, target) tuples by CRS alert mass,
-    with the analyst's own custom-rule coverage."""
-    return templates.TemplateResponse(request, "hotspots.html", ctx(
-        request, pid, rows=analysis.hotspots(pid, threshold),
-        gaps=analysis.coverage_gaps(pid, threshold),
-        threshold=threshold,
-        show=show if show == "all" else ""))
+@app.get("/p/{pid}/hotspots")
+def hotspots_redirect(request: Request, pid: int):
+    """Old bookmark: the (endpoint, target) worklist is the Worklist's
+    'by endpoint' lens."""
+    query = request.url.query
+    target = f"/p/{pid}?lens=endpoints" + (f"&{query}" if query else "")
+    return RedirectResponse(target, status_code=302)
 
 
-# -------------------------------------------------------------- your rules
+# -------------------------------------------------------------- coverage
 
-@app.get("/p/{pid}/custom-rules", response_class=HTMLResponse)
-def custom_rules(request: Request, pid: int, threshold: int = 5):
-    """The analyst's own (900-series) rules: what each covers, and whether
-    CRS still fires on the same endpoints — a rule that fires there monitors
-    but silences nothing."""
-    return templates.TemplateResponse(request, "custom_rules.html", ctx(
+@app.get("/p/{pid}/coverage", response_class=HTMLResponse)
+def coverage(request: Request, pid: int, threshold: int = 5):
+    """What the analyst's own (900-series) rules cover, and whether CRS still
+    fires on the same endpoints — a rule that fires there monitors but
+    silences nothing."""
+    return templates.TemplateResponse(request, "coverage.html", ctx(
         request, pid, rules=analysis.custom_rules(pid, threshold),
         gaps=analysis.coverage_gaps(pid, threshold), threshold=threshold))
+
+
+@app.get("/p/{pid}/custom-rules")
+def custom_rules_redirect(request: Request, pid: int):
+    """Old bookmark: 'Your rules' is now the Coverage stage."""
+    query = request.url.query
+    target = f"/p/{pid}/coverage" + (f"?{query}" if query else "")
+    return RedirectResponse(target, status_code=302)
 
 
 # ----------------------------------------------------------- correlate
@@ -747,41 +913,98 @@ def correlate(request: Request, pid: int, kind: str = "value", value: str = "",
         return HTMLResponse("Nothing to correlate — give a value (?kind=…&value=…)",
                             status_code=400)
     return templates.TemplateResponse(request, "correlate.html", ctx(
-        request, pid, rep=rep, threshold=threshold))
+        request, pid, rep=rep, threshold=threshold,
+        pivot_card=_pivot_card(pid, value) if kind == "value" else None))
 
 
-# --------------------------------------------------------------- hunt
+# --------------------------------------------------------------- explore
 
-@app.get("/p/{pid}/hunt", response_class=HTMLResponse)
-def hunt(request: Request, pid: int, dim: str = "target", q: str = "",
-         view: str = "pivot", threshold: int = 5):
-    if view not in ("pivot", "outliers", "duplicates", "ips"):
-        return HTMLResponse("Unknown hunt view", status_code=400)
+def _pivot_card(pid: int, value: str) -> dict | None:
+    """Context for the pivot verdict card: the pivoted value, its live
+    verdict pattern (payload/param, with coverage) if one exists, and
+    whether the value is a parameter name (so the form can offer parameter
+    scope). Parameter names surface as values via ARGS_NAMES echoes, so
+    both verdict kinds are matched."""
+    if not value:
+        return None
+    verdict = None
+    for v in analysis.verdicts_with_coverage(pid):
+        if v["value"] == value and v["kind"] in ("payload", "param"):
+            verdict = v
+            break
+    return {"value": value, "verdict": verdict,
+            "is_param": analysis.is_param_name(pid, value)}
+
+
+@app.get("/p/{pid}/explore", response_class=HTMLResponse)
+def explore(request: Request, pid: int, view: str = "pivot", dim: str = "target",
+            q: str = "", threshold: int = 5, score: str = "", label: str = "",
+            limit: int = 100):
+    """The same evidence from another angle: the raw request table, the
+    pivot explorer, outliers, duplicates, and source-IP overview."""
+    if view not in ("requests", "pivot", "outliers", "duplicates", "ips"):
+        return HTMLResponse("Unknown explore view", status_code=400)
     if view == "pivot" and dim not in analysis.DIMENSIONS:
         return HTMLResponse("Unknown pivot dimension", status_code=400)
-    return templates.TemplateResponse(request, "hunt.html", ctx(
-        request, pid,
-        dims=analysis.DIMENSIONS, dim=dim, q=q, view=view,
-        pivot=analysis.pivot(pid, dim, q or None, threshold) if view == "pivot" else [],
-        outliers=analysis.outliers(pid) if view == "outliers" else [],
-        dups=analysis.duplicates_report(pid) if view == "duplicates" else None,
-        ips=analysis.ip_overview(pid, threshold) if view == "ips" else [],
-        threshold=threshold))
+    extra: dict = {"pivot": [], "outliers": [], "dups": None, "ips": [],
+                   "rows": [], "total": 0}
+    if view == "requests":
+        try:
+            rows, total = _request_rows(pid, score, label, q, limit)
+        except ValueError:
+            return HTMLResponse(
+                f"Invalid score filter {score!r} — use ge:N (score at least N) "
+                "or N (exact score).", status_code=400)
+        extra.update(rows=rows, total=total, score=score, label=label,
+                     limit=limit)
+    elif view == "pivot":
+        extra["pivot"] = analysis.pivot(pid, dim, q or None, threshold)
+    elif view == "outliers":
+        extra["outliers"] = analysis.outliers(pid)
+    elif view == "duplicates":
+        extra["dups"] = analysis.duplicates_report(pid)
+    else:
+        extra["ips"] = analysis.ip_overview(pid, threshold)
+    return templates.TemplateResponse(request, "explore.html", ctx(
+        request, pid, dims=analysis.DIMENSIONS, dim=dim, q=q, view=view,
+        threshold=threshold, dim_help=analysis.DIMENSION_HELP.get(dim, ""),
+        pivot_card=(
+            _pivot_card(pid, q)
+            if view == "pivot" and dim == "value" and q else None),
+        **extra))
 
 
+@app.get("/p/{pid}/hunt")
+def hunt_redirect(request: Request, pid: int):
+    """Old bookmark: the hunt views are now Explore views."""
+    query = request.url.query
+    target = f"/p/{pid}/explore" + (f"?{query}" if query else "")
+    return RedirectResponse(target, status_code=302)
 
-@app.get("/p/{pid}/verdicts", response_class=HTMLResponse)
-def verdicts_page(request: Request, pid: int):
+
+# ------------------------------------------------------------- judgments
+
+@app.get("/p/{pid}/judgments", response_class=HTMLResponse)
+def judgments(request: Request, pid: int):
     """All recorded verdict patterns with their live cross-rule coverage."""
-    return templates.TemplateResponse(request, "verdicts.html", ctx(
+    return templates.TemplateResponse(request, "judgments.html", ctx(
         request, pid, verdicts=analysis.verdicts_with_coverage(pid),
         deleted=analysis.deleted_verdicts_with_coverage(pid)))
 
 
+@app.get("/p/{pid}/verdicts")
+def verdicts_redirect(request: Request, pid: int):
+    """Old bookmark: the verdict patterns page is now Judgments."""
+    query = request.url.query
+    target = f"/p/{pid}/judgments" + (f"?{query}" if query else "")
+    return RedirectResponse(target, status_code=302)
+
+
+@app.post("/p/{pid}/judgments/{vid}/delete")
 @app.post("/p/{pid}/verdicts/{vid}/delete")
 def verdict_delete(pid: int, vid: int, request: Request):
     """Withdraw a verdict pattern. The labels it applied stay operative, and
     the recorded judgment moves to the Deleted-verdicts ledger with its
     reason and the live count of what it left behind — nothing is orphaned."""
     db.delete_verdict(pid, vid)
-    return _redirect_back(request, f"/p/{pid}/verdicts")
+    return _redirect_back(request, f"/p/{pid}/judgments")

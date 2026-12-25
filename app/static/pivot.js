@@ -2,10 +2,10 @@
  *
  * Any element with data-pv-kind="ip|value|uri|combo|target" (and optionally
  * data-pv-value / data-pv-target, defaulting to the element's text) opens a
- * menu of analyst actions on click (or right-click): Hunt the value, Correlate
- * everything sharing it, Copy it. Mirrors the pivot-menu approach of the
- * SO-CRATES analyst UI, wired with addEventListener/data-action dispatch only
- * (no inline handlers).
+ * menu of analyst actions on click (or right-click): Explore the value,
+ * Correlate everything sharing it, Copy it. Mirrors the pivot-menu approach
+ * of the SO-CRATES analyst UI, wired with addEventListener/data-action
+ * dispatch only (no inline handlers).
  *
  * Requires <body data-pid="…"> (set by base.html when a project is open).
  */
@@ -47,22 +47,22 @@
       items.push({ label: el.getAttribute("data-pv-label") || "Open", href: ownHref });
     }
     if (kind === "ip") {
-      items.push({ label: "Source-IP overview (all IPs)", href: p + "/hunt?view=ips" });
+      items.push({ label: "Source-IP overview (all IPs)", href: p + "/explore?view=ips" });
       items.push({ label: "Correlate — every request from " + short(value), href: p + "/correlate?kind=ip&value=" + v });
     } else if (kind === "rule") {
       items.push({ label: "Cluster of rule " + value, href: p + "/cluster/" + v });
-      items.push({ label: "Hunt this rule", href: p + "/hunt?view=pivot&dim=rule_id&q=" + v });
+      items.push({ label: "Explore this rule (pivot)", href: p + "/explore?view=pivot&dim=rule_id&q=" + v });
     } else if (kind === "value") {
-      items.push({ label: "Hunt this value", href: p + "/hunt?view=pivot&dim=value&q=" + v });
+      items.push({ label: "Explore this value (pivot)", href: p + "/explore?view=pivot&dim=value&q=" + v });
       items.push({ label: "Correlate — every request carrying it", href: p + "/correlate?kind=value&value=" + v });
     } else if (kind === "uri") {
       items.push({ label: "Correlate — every request on this endpoint", href: p + "/correlate?kind=uri&value=" + v });
-      items.push({ label: "Hunt this endpoint", href: p + "/hunt?view=pivot&dim=uri&q=" + v });
+      items.push({ label: "Explore this endpoint (pivot)", href: p + "/explore?view=pivot&dim=uri&q=" + v });
     } else if (kind === "combo") {
       items.push({ label: "Correlate — this (endpoint, target) across ALL rules", href: p + "/correlate?kind=combo&value=" + v + "&target=" + t });
       items.push({ label: "Correlate — this endpoint only", href: p + "/correlate?kind=uri&value=" + v });
     } else if (kind === "target") {
-      items.push({ label: "Hunt this target", href: p + "/hunt?view=pivot&dim=target&q=" + v });
+      items.push({ label: "Explore this target (pivot)", href: p + "/explore?view=pivot&dim=target&q=" + v });
       items.push({ label: "Correlate — every request hitting it", href: p + "/correlate?kind=target&value=" + v });
     }
     items.push({ label: "Copy to clipboard", copy: value });

@@ -19,15 +19,15 @@ def test_full_demo_flow(project_cleanup):
     pid = int(re.search(r"/p/(\d+)", r.headers["location"]).group(1))
     project_cleanup.append(pid)
 
-    # dashboard shows verified numbers
-    r = client.get(f"/p/{pid}")
+    # overview shows verified numbers
+    r = client.get(f"/p/{pid}/overview")
     assert r.status_code == 200
     normalized = r.text.replace(",", "")
     assert "10000" in normalized
     assert "126065" in normalized
 
     # clusters list and detail
-    r = client.get(f"/p/{pid}/clusters")
+    r = client.get(f"/p/{pid}?lens=rules")
     assert r.status_code == 200
     assert "920273" in r.text
     r = client.get(f"/p/{pid}/cluster/942431")
@@ -36,7 +36,7 @@ def test_full_demo_flow(project_cleanup):
     assert "ARGS:ajax_page_state[libraries]" in r.text
 
     # requests list + inspector
-    r = client.get(f"/p/{pid}/requests", params={"score": "ge:171"})
+    r = client.get(f"/p/{pid}/explore", params={"view": "requests", "score": "ge:171"})
     assert r.status_code == 200
     m = re.search(r'href="/p/%d/req/([A-Za-z0-9_-]+)"' % pid, r.text)
     assert m
@@ -64,31 +64,26 @@ def test_full_demo_flow(project_cleanup):
     assert all(a["label"] == "false-positive" and a["label_note"] == "structural"
                for a in labeled)
 
-    # the FP worklist shows the cluster with confirmed FP mass
-    r = client.get(f"/p/{pid}/clusters")
-    assert "942431" in r.text and "confirmed FP clusters" in r.text
+    # the by-rule worklist shows the cluster with confirmed FP mass
+    r = client.get(f"/p/{pid}?lens=rules")
+    assert "942431" in r.text and "Tuning candidates" in r.text
 
-    # hotspots: tuples by alert mass, with coverage badges
-    r = client.get(f"/p/{pid}/hotspots")
+    # worklist by endpoint: tuples by alert mass, with coverage badges
+    r = client.get(f"/p/{pid}?lens=endpoints")
     assert r.status_code == 200
-    assert "Tuning hotspots" in r.text
+    assert "By endpoint" in r.text
     assert "not covered" in r.text or "covered" in r.text
 
     # custom-rules page renders (demo logs carry no 900-series rules)
-    r = client.get(f"/p/{pid}/custom-rules")
+    r = client.get(f"/p/{pid}/coverage")
     assert r.status_code == 200
     assert "No custom" in r.text
 
-    # hunt views
-    r = client.get(f"/p/{pid}/hunt", params={"view": "outliers"})
+    # explore views
+    r = client.get(f"/p/{pid}/explore", params={"view": "outliers"})
     assert r.status_code == 200 and "ARGS:date" in r.text
-    r = client.get(f"/p/{pid}/hunt", params={"dim": "value", "q": "union select"})
+    r = client.get(f"/p/{pid}/explore", params={"dim": "value", "q": "union select"})
     assert r.status_code == 200 and "union select from users" in r.text
-
-    # partial
-    r = client.get(f"/p/{pid}/partial/blocked", params={"threshold": 5})
-    assert r.status_code == 200 and "blocked" in r.text
-
 
 def test_cluster_page_shows_rule_dependency_warning(client_with_shared_demo):
     """921180 fires only because 921170 (pass,nolog) counted the parameters.
@@ -99,3 +94,20 @@ def test_cluster_page_shows_rule_dependency_warning(client_with_shared_demo):
     assert r.status_code == 200
     assert "Depends on" in r.text
     assert "921170" in r.text and "silently disarms" in r.text
+
+
+def test_explore_score_filter_rejects_invalid_input(client_with_shared_demo):
+    """A malformed score filter answers in the app's own voice (400 with
+    syntax guidance), never a 500 — the input comes from a free-text field."""
+    client, pid = client_with_shared_demo
+    for bad in ("abc", "ge:abc", "ge:", "-5", "ge:-5", "5.5"):
+        r = client.get(f"/p/{pid}/explore", params={"view": "requests", "score": bad})
+        assert r.status_code == 400, f"score={bad!r}: expected 400, got {r.status_code}"
+        assert "ge:N" in r.text
+
+
+def test_explore_score_filter_accepts_valid_input(client_with_shared_demo):
+    client, pid = client_with_shared_demo
+    for good in ("", "0", "5", "ge:5", "ge:171"):
+        r = client.get(f"/p/{pid}/explore", params={"view": "requests", "score": good})
+        assert r.status_code == 200, f"score={good!r}: expected 200, got {r.status_code}"

@@ -246,9 +246,9 @@ def test_custom_rules_flagged_and_hotspots_coverage(client_with_demo):
     assert uncovered and uncovered[0]["covered_by"] == []
 
     # and the pages render the badges (top-40 window: not all tuples shown)
-    page = client.get(f"/p/{pid}/hotspots").text
-    assert "not covered" in page and "Tuning hotspots" in page
-    page = client.get(f"/p/{pid}/custom-rules").text
+    page = client.get(f"/p/{pid}?lens=endpoints").text
+    assert "not covered" in page and "By endpoint" in page
+    page = client.get(f"/p/{pid}/coverage").text
     assert "User is modifying a element in the vault." in page
     assert "CRS still fires" in page
 
@@ -306,10 +306,10 @@ def test_custom_rule_covering_a_true_positive_is_red(client_with_demo):
     assert gap["top_tuples"] and gap["top_tuples"][0][0] == "ARGS:json.notes"
 
     # and both pages surface it
-    page = client.get(f"/p/{pid}/custom-rules").text
+    page = client.get(f"/p/{pid}/coverage").text
     assert "covers TP" in page and "covers what looks like a real attack" in page
     assert "Too narrow?" in page and "ARGS:json.notes" in page
-    hs = client.get(f"/p/{pid}/hotspots").text
+    hs = client.get(f"/p/{pid}?lens=endpoints").text
     assert "Your own rule covers what looks like a real attack" in hs
 
 

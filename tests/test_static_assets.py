@@ -81,7 +81,7 @@ def test_inflight_feedback_present(client_with_shared_demo):
     _assert_label_forms_disable_while_inflight(body)
 
     # The request detail has the same double-submit protection.
-    listing = client.get(f"/p/{pid}/requests", params={"score": "ge:93"})
+    listing = client.get(f"/p/{pid}/explore", params={"view": "requests", "score": "ge:93"})
     match = re.search(rf'href="/p/{pid}/req/([A-Za-z0-9_-]+)"', listing.text)
     assert match
     detail = client.get(f"/p/{pid}/req/{match.group(1)}")

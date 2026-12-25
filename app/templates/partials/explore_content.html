@@ -1,21 +1,71 @@
 {% from "_icons.html" import chev %}
-<div id="hunt-content">
-<h1>Hunt <span class="small">group alerts by any dimension, chase the nitty-gritty</span></h1>
+<div id="explore-content">
+<h1>Explore <span class="small">the same evidence from another angle</span></h1>
 
 <div class="filterbar card">
-  {% set view_names = {'pivot': 'Pivot', 'outliers': 'Outliers', 'duplicates': 'Duplicates', 'ips': 'Source IPs'} %}
+  {% set view_names = {'requests': 'Requests', 'pivot': 'Pivot', 'outliers': 'Outliers', 'duplicates': 'Duplicates', 'ips': 'Source IPs'} %}
   <details class="dropdown">
-    <summary class="btn" title="Switch hunt view">{{ view_names.get(view, 'Pivot') }} {{ chev() }}</summary>
+    <summary class="btn" title="Switch explore view">{{ view_names.get(view, 'Pivot') }} {{ chev() }}</summary>
     <div class="menu">
-      <a href="/p/{{ project.id }}/hunt?view=pivot&dim={{ dim }}&q={{ q }}"{% if view == 'pivot' %} class="active"{% endif %}>Pivot</a>
-      <a href="/p/{{ project.id }}/hunt?view=outliers"{% if view == 'outliers' %} class="active"{% endif %}>Outliers</a>
-      <a href="/p/{{ project.id }}/hunt?view=duplicates"{% if view == 'duplicates' %} class="active"{% endif %}>Duplicates</a>
-      <a href="/p/{{ project.id }}/hunt?view=ips"{% if view == 'ips' %} class="active"{% endif %}>Source IPs</a>
+      <a href="/p/{{ project.id }}/explore?view=requests"{% if view == 'requests' %} class="active"{% endif %}>Requests</a>
+      <a href="/p/{{ project.id }}/explore?view=pivot&amp;dim={{ dim }}&amp;q={{ q }}"{% if view == 'pivot' %} class="active"{% endif %}>Pivot</a>
+      <a href="/p/{{ project.id }}/explore?view=outliers"{% if view == 'outliers' %} class="active"{% endif %}>Outliers</a>
+      <a href="/p/{{ project.id }}/explore?view=duplicates"{% if view == 'duplicates' %} class="active"{% endif %}>Duplicates</a>
+      <a href="/p/{{ project.id }}/explore?view=ips"{% if view == 'ips' %} class="active"{% endif %}>Source IPs</a>
     </div>
   </details>
 </div>
 
-{% if view == 'ips' %}
+{% if view == 'requests' %}
+<div class="card">
+  <h2>Requests <span class="small">({{ total | num }} matching, showing {{ rows|length }})</span></h2>
+  <div class="filterbar">
+    <form method="get" action="/p/{{ project.id }}/explore">
+      <input type="hidden" name="view" value="requests">
+      <label>Score <input type="text" name="score" value="{{ score }}" placeholder="171 or ge:100" style="width:110px"></label>
+      <label>Verdict
+        <select name="label">
+          <option value="">any</option>
+          <option value="false-positive" {% if label == 'false-positive' %}selected{% endif %}>confirmed clean</option>
+          <option value="partial" {% if label == 'partial' %}selected{% endif %}>partial</option>
+          <option value="true-positive" {% if label == 'true-positive' %}selected{% endif %}>true positive</option>
+          <option value="unreviewed" {% if label == 'unreviewed' %}selected{% endif %}>unreviewed</option>
+        </select>
+      </label>
+      <label>Search <input type="text" name="q" value="{{ q }}" placeholder="URI or unique id" style="width:220px"></label>
+      <button type="submit">Filter</button>
+    </form>
+  </div>
+  <div class="table-scroll">
+  <table>
+    <thead>
+    <tr><th class="num">Score</th><th>Method</th><th>URI</th><th class="num">Status</th>
+        <th>Label</th><th>Unique ID</th><th>Timestamp</th></tr>
+    </thead>
+    <tbody>
+    {% for r in rows %}
+    <tr>
+      <td class="num"><b>{{ r.score_in }}</b></td>
+      <td>{{ r.method }}</td>
+      <td class="mono"><a href="/p/{{ project.id }}/req/{{ r.unique_id }}">{{ r.uri[:90] }}</a></td>
+      <td class="num">{{ r.status }}</td>
+      <td>
+        {% if r.verdict == 'false-positive' %}<span class="badge l-fp">clean</span>
+        {% elif r.verdict == 'partial' %}<span class="badge v-yellow">partial {{ r.alert_fp }}/{{ r.alert_total }}</span>
+        {% elif r.verdict == 'true-positive' %}<span class="badge l-tp">TP</span>
+        {% elif r.verdict == 'no-alerts' %}<span class="badge l-unrev">no alerts</span>
+        {% else %}<span class="badge l-unrev">unreviewed</span>{% endif %}
+      </td>
+      <td class="mono"><a href="/p/{{ project.id }}/req/{{ r.unique_id }}">{{ r.unique_id }}</a></td>
+      <td class="small">{{ r.ts }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+
+{% elif view == 'ips' %}
 <div class="card">
   <h2>Source IPs</h2>
   <p class="small">Where the score mass comes from. There is deliberately <b>no
@@ -42,7 +92,6 @@
         {% if s.labels.get('false-positive') %}<span class="badge l-fp">clean {{ s.labels.get('false-positive') }}</span>{% endif %}
         {% if s.labels.get('partial') %}<span class="badge v-yellow">partial {{ s.labels.get('partial') }}</span>{% endif %}
         {% if s.labels.get('true-positive') %}<span class="badge l-tp">TP {{ s.labels.get('true-positive') }}</span>{% endif %}
-        {% if s.labels.get('suspicious') %}<span class="badge l-susp">susp {{ s.labels.get('suspicious') }}</span>{% endif %}
         {% if s.labels.get('unreviewed') %}<span class="badge l-unrev">unrev {{ s.labels.get('unreviewed') }}</span>{% endif %}
         {% if s.labels.get('no-alerts') %}<span class="badge l-unrev">no-alerts {{ s.labels.get('no-alerts') }}</span>{% endif %}
       </td>
@@ -71,7 +120,7 @@
     {% for d in dups.identical %}
     <tr>
       <td><a href="/p/{{ project.id }}/cluster/{{ d.rule_id }}">{{ d.rule_id }}</a></td>
-      <td class="mono"><span data-pv-kind="target" data-pv-value="{{ d.target }}" title="Click for the pivot menu (hunt / correlate this target / copy)">{{ d.target }}</span></td>
+      <td class="mono"><span data-pv-kind="target" data-pv-value="{{ d.target }}" title="Click for the pivot menu (explore / correlate this target / copy)">{{ d.target }}</span></td>
       <td class="num">{{ d.groups }}</td>
       <td class="num">{{ d.requests }}</td>
       <td class="num">×{{ d.max_instances }}</td>
@@ -130,10 +179,10 @@
     <tr>
       <td><a href="/p/{{ project.id }}/cluster/{{ o.rule_id }}"><b>{{ o.rule_id }}</b></a></td>
       <td>{{ o.msg[:60] }}</td>
-      <td class="mono"><span data-pv-kind="target" data-pv-value="{{ o.target }}" title="Click for the pivot menu (hunt / correlate this target / copy)">{{ o.target }}</span></td>
+      <td class="mono"><span data-pv-kind="target" data-pv-value="{{ o.target }}" title="Click for the pivot menu (explore / correlate this target / copy)">{{ o.target }}</span></td>
       <td class="num">{{ o.count }}</td>
-      <td class="mono"><span data-pv-kind="uri" data-pv-value="{{ o.uri }}" title="Click for the pivot menu (correlate this endpoint / hunt / copy)">{{ o.uri[:80] }}</span></td>
-      <td class="mono">{% if o.full_value %}<span data-pv-kind="value" data-pv-value="{{ o.full_value }}" title="Click for the pivot menu (hunt / correlate / copy this value)">{{ o.full_value[:80] }}</span>{% endif %}</td>
+      <td class="mono"><span data-pv-kind="uri" data-pv-value="{{ o.uri }}" title="Click for the pivot menu (correlate this endpoint / explore / copy)">{{ o.uri[:80] }}</span></td>
+      <td class="mono">{% if o.full_value %}<span data-pv-kind="value" data-pv-value="{{ o.full_value }}" title="Click for the pivot menu (explore / correlate / copy this value)">{{ o.full_value[:80] }}</span>{% endif %}</td>
       <td><a href="/p/{{ project.id }}/req/{{ o.unique_id }}">inspect</a></td>
     </tr>
     {% endfor %}
@@ -143,7 +192,7 @@
 </div>
 {% else %}
 <div class="filterbar card">
-  <form method="get" action="/p/{{ project.id }}/hunt">
+  <form method="get" action="/p/{{ project.id }}/explore">
     <input type="hidden" name="view" value="pivot">
     <label>Group by
       <select name="dim">
@@ -155,16 +204,19 @@
     <label>Filter <input type="text" name="q" value="{{ q }}" placeholder="substring: uri, msg, value…" style="width:240px"></label>
     <button type="submit">Pivot</button>
   </form>
+  {% if dim_help %}<p class="small" style="margin:8px 0 0">{{ dim_help }}</p>{% endif %}
 </div>
 
+{% include "partials/verdict_card.html" %}
+
 <div class="card">
-  <h2>{{ dims.get(dim, ('Grouping',))[0] }} — {{ pivot | length }} groups</h2>
+  <h2>{{ dims.get(dim, ('Grouping',))[0] }} — {{ pivot | length }} group{{ '' if pivot | length == 1 else 's' }}</h2>
   <p class="small">{{ pivot | map(attribute='n') | sum }} alerts ·
     {{ pivot | map(attribute='mass') | sum }} score mass ·
     {{ pivot | map(attribute='reqs') | sum }} requests ·
     {{ pivot | map(attribute='blocked') | sum }} blocked ≥ {{ threshold }}.
-    Click any value for the pivot menu (hunt / correlate / copy), like on the
-    requests and clusters pages.</p>
+    Click any value for the pivot menu (explore / correlate / copy), like on the
+    worklist and request pages.</p>
   <div class="table-scroll">
   <table>
     <thead>
@@ -176,10 +228,10 @@
     <tbody>
     {% for row in pivot %}
     <tr>
-      <td class="mono">{% if dim == 'rule_id' %}<span data-pv-kind="rule" data-pv-value="{{ row.key }}" title="Click for the pivot menu (cluster / hunt this rule / copy)">{{ row.key }}</span>
-        {% elif dim == 'uri' %}<span data-pv-kind="uri" data-pv-value="{{ row.key }}" title="Click for the pivot menu (correlate this endpoint / hunt / copy)">{{ row.key[:120] }}</span>
-        {% elif dim == 'target' %}<span data-pv-kind="target" data-pv-value="{{ row.key }}" title="Click for the pivot menu (hunt / correlate this target / copy)">{{ row.key[:120] }}</span>
-        {% elif dim == 'value' %}<span data-pv-kind="value" data-pv-value="{{ row.key }}" title="Click for the pivot menu (hunt / correlate / copy this value)">{{ row.key[:120] }}</span>
+      <td class="mono">{% if dim == 'rule_id' %}<span data-pv-kind="rule" data-pv-value="{{ row.key }}" title="Click for the pivot menu (cluster / explore this rule / copy)">{{ row.key }}</span>
+        {% elif dim == 'uri' %}<span data-pv-kind="uri" data-pv-value="{{ row.key }}" title="Click for the pivot menu (correlate this endpoint / explore / copy)">{{ row.key[:120] }}</span>
+        {% elif dim == 'target' %}<span data-pv-kind="target" data-pv-value="{{ row.key }}" title="Click for the pivot menu (explore / correlate this target / copy)">{{ row.key[:120] }}</span>
+        {% elif dim == 'value' %}<span data-pv-kind="value" data-pv-value="{{ row.key }}" title="Click for the pivot menu (explore / correlate / copy this value)">{{ row.key[:120] }}</span>
         {% else %}{{ row.key[:120] }}{% endif %}</td>
       <td class="small">{% for rid, n in row.rules[:5] %}<a href="/p/{{ project.id }}/cluster/{{ rid }}">{{ rid }}</a>{% if n > 1 %} <span class="badge pl">×{{ n }}</span>{% endif %}{{ ", " if not loop.last }}{% endfor %}{% if row.rules | length > 5 %} +{{ row.rules | length - 5 }}{% endif %}</td>
       <td class="num">{{ row.n }}</td>
@@ -190,7 +242,6 @@
       <td>
         {% if row.labels.get('false-positive') %}<span class="badge l-fp">FP {{ row.labels.get('false-positive') }}</span>{% endif %}
         {% if row.labels.get('true-positive') %}<span class="badge l-tp">TP {{ row.labels.get('true-positive') }}</span>{% endif %}
-        {% if row.labels.get('suspicious') %}<span class="badge l-susp">susp {{ row.labels.get('suspicious') }}</span>{% endif %}
         {% if row.labels.get('unreviewed') %}<span class="badge l-unrev">unrev {{ row.labels.get('unreviewed') }}</span>{% endif %}
       </td>
       <td><a href="/p/{{ project.id }}/req/{{ row.sample }}">inspect</a></td>

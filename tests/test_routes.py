@@ -1,4 +1,5 @@
 """Route contracts not covered by the demo acceptance flow."""
+import pytest
 
 
 def _record(uid, rule_id=942460, uri="/api/other", target="ARGS:x", value="alpha"):
@@ -23,7 +24,7 @@ def test_delete_project_route(labeling_client):
     assert db.get_project(pid) is None
 
 
-def test_dashboard_and_requests_filter_by_derived_verdict(labeling_client):
+def test_overview_and_requests_filter_by_derived_verdict(labeling_client):
     client, pid = labeling_client
     from app import db
 
@@ -48,11 +49,11 @@ def test_dashboard_and_requests_filter_by_derived_verdict(labeling_client):
 
     for verdict, expected_uid in (("true-positive", "u1"), ("partial", "u2"),
                                   ("false-positive", "u3"), ("unreviewed", "u4")):
-        dashboard = client.get(f"/p/{pid}", params={"label": f"label:{verdict}"})
-        assert dashboard.status_code == 200
-        assert "across 1 filtered requests" in dashboard.text
+        overview = client.get(f"/p/{pid}/overview", params={"label": f"label:{verdict}"})
+        assert overview.status_code == 200
+        assert "across 1 filtered requests" in overview.text
 
-        listing = client.get(f"/p/{pid}/requests", params={"label": verdict})
+        listing = client.get(f"/p/{pid}/explore", params={"view": "requests", "label": verdict})
         assert listing.status_code == 200
         assert "(1 matching, showing 1)" in listing.text
         assert f"/req/{expected_uid}" in listing.text
@@ -217,14 +218,82 @@ def test_missing_signature_uri_returns_400_without_mutation(labeling_client):
     assert all(a["label"] is None for a in db.alerts_iter(pid))
 
 
-def test_hunt_validates_view_and_dimension(labeling_client):
+def test_explore_validates_view_and_dimension(labeling_client):
     client, pid = labeling_client
 
-    valid = client.get(f"/p/{pid}/hunt", params={"view": "pivot", "dim": "target"})
-    unknown_view = client.get(f"/p/{pid}/hunt", params={"view": "bogus"})
-    unknown_dim = client.get(f"/p/{pid}/hunt",
+    valid = client.get(f"/p/{pid}/explore", params={"view": "pivot", "dim": "target"})
+    unknown_view = client.get(f"/p/{pid}/explore", params={"view": "bogus"})
+    unknown_dim = client.get(f"/p/{pid}/explore",
                              params={"view": "pivot", "dim": "bogus"})
 
     assert valid.status_code == 200
     assert unknown_view.status_code == 400
     assert unknown_dim.status_code == 400
+
+
+def test_overview_unknown_project_is_404(client_with_shared_demo):
+    """A stale or deleted project id must not 500 — worklist already 404s,
+    overview must answer the same way."""
+    client, _ = client_with_shared_demo
+    r = client.get("/p/999999/overview")
+    assert r.status_code == 404
+
+
+@pytest.mark.parametrize("old_path,new_path", [
+    ("/p/{pid}/requests", "/p/{pid}/explore?view=requests"),
+    ("/p/{pid}/clusters", "/p/{pid}?lens=rules"),
+    ("/p/{pid}/hotspots", "/p/{pid}?lens=endpoints"),
+    ("/p/{pid}/custom-rules", "/p/{pid}/coverage"),
+    ("/p/{pid}/hunt", "/p/{pid}/explore"),
+    ("/p/{pid}/verdicts", "/p/{pid}/judgments"),
+])
+def test_legacy_bookmark_redirects_preserve_query(client_with_shared_demo,
+                                                 old_path, new_path):
+    """Old bookmarks keep working AND keep their query string — a redirect
+    that drops it strands every filtered link an analyst bookmarked."""
+    client, pid = client_with_shared_demo
+    old = old_path.format(pid=pid)
+    new = new_path.format(pid=pid)
+    r = client.get(old, follow_redirects=False)
+    assert r.status_code == 302
+    assert r.headers["location"] == new
+    query = "score=ge:5&x=1"
+    r = client.get(f"{old}?{query}", follow_redirects=False)
+    assert r.status_code == 302
+    sep = "&" if "?" in new else "?"
+    assert r.headers["location"] == f"{new}{sep}{query}"
+
+
+def test_verdict_delete_legacy_alias_matches_judgments_route(labeling_client):
+    """POST /p/{pid}/verdicts/{vid}/delete is an alias of the judgments route."""
+    client, pid = labeling_client
+    a = client.post(f"/p/{pid}/judgments/999/delete", follow_redirects=False)
+    b = client.post(f"/p/{pid}/verdicts/999/delete", follow_redirects=False)
+    assert a.status_code == b.status_code
+    assert a.headers.get("location") == b.headers.get("location")
+
+
+def test_worklist_renders_when_all_cluster_mass_is_zero(project_cleanup):
+    """Zero-point alerts (Coraza 'emergency' severity scores 0) must not
+    divide by zero in the worklist's Mass % column."""
+    from fastapi.testclient import TestClient
+    from app import db
+    from app.main import app
+    from app.parsers import AccessRecord, AlertRecord
+
+    db.init_db()
+    pid = db.create_project("zero-mass", {})
+    project_cleanup.append(pid)
+    uri = "/api/monitor"
+    request = AccessRecord(unique_id="z1", client_ip="9.9.9.9",
+                           ts="2026-01-01 00:00:00", method="GET", uri=uri,
+                           protocol="HTTP/2.0", status=200, score_in=0)
+    alert = AlertRecord(unique_id="z1", rule_id=942100, msg="m",
+                        severity="emergency", uri=uri, target="ARGS:x",
+                        matched_value="a", full_value="alpha", data="d",
+                        pl=1, attack_class="attack-sqli")
+    db.insert_dataset(pid, [request], [alert])
+    client = TestClient(app)
+    r = client.get(f"/p/{pid}?lens=rules")
+    assert r.status_code == 200
+    assert "0.0%" in r.text

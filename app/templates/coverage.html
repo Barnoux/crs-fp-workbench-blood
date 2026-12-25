@@ -1,8 +1,8 @@
 {% extends "base.html" %}
 {% from "_icons.html" import alert %}
-{% block title %}Your rules — {{ project.name }}{% endblock %}
+{% block title %}Coverage — {{ project.name }}{% endblock %}
 {% block content %}
-<h1>Your rules <span class="small">local 900-series tuning conf, kept at ingest</span></h1>
+<h1>Coverage <span class="small">what your own rules cover</span></h1>
 
 {% set bad = rules | selectattr('verdict', 'equalto', 'red') | list %}
 {% if bad %}
@@ -10,8 +10,7 @@
   <b>{{ alert() }} A custom rule covers what looks like a real attack.</b>
   {% for r in bad %}
   Rule <b>{{ r.rule_id }}</b> fires on {{ r.tp_reqs }} request(s) whose CRS alerts
-  you labeled <b>true positive</b> ({{ r.tp_alerts }} alert(s)){% if r.susp_reqs %},
-  and on {{ r.susp_reqs }} suspicious request(s){% endif %}. If that rule carries an
+  you labeled <b>true positive</b> ({{ r.tp_alerts }} alert(s)). If that rule carries an
   exclusion action, it is silencing live attacks — the rule is wrong.
   {% endfor %}
 </div>
@@ -20,7 +19,7 @@
 <p class="small">What your own rules cover. The honest check is the last column:
 <b>CRS alerts on the same endpoint</b> — when CRS still fires where your rule does,
 your rule monitors that traffic but silences nothing; the noise is still yours to
-tune. See also the <a href="/p/{{ project.id }}/hotspots">hotspots</a> worklist.</p>
+tune. See also the <a href="/p/{{ project.id }}?lens=endpoints">worklist</a>.</p>
 
 {% if rules %}
 <div class="card">
@@ -36,7 +35,7 @@ tune. See also the <a href="/p/{{ project.id }}/hotspots">hotspots</a> worklist.
       <td class="mono"><b>{{ r.rule_id }}</b></td>
       <td>
         {% if r.verdict == 'red' %}
-        <span class="badge v-red" title="Fires on TP/suspicious requests — if it excludes, it covers attacks">covers TP</span>
+        <span class="badge v-red" title="Fires on TP requests — if it excludes, it covers attacks">covers TP</span>
         {% elif r.verdict == 'amber' %}
         <span class="badge v-yellow" title="Fires on requests blocked at {{ threshold }} but not yet judged — review owed">blocked requests</span>
         {% else %}
@@ -50,7 +49,7 @@ tune. See also the <a href="/p/{{ project.id }}/hotspots">hotspots</a> worklist.
       <td class="num">{{ r.alerts | num }}</td>
       <td class="num">{{ r.reqs | num }}</td>
       <td class="small">
-        {{ r.tp_reqs }} TP{% if r.susp_reqs %}, {{ r.susp_reqs }} susp{% endif %}
+        {{ r.tp_reqs }} TP
         {% if r.blocked_reqs %}, {{ r.blocked_reqs }} blocked{% endif %}
         {% if r.verdict == 'green' %}— benign traffic only{% endif %}
       </td>

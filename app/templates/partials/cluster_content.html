@@ -5,7 +5,7 @@
 <div id="cluster-content">
 <h1>Cluster {{ rid }}: {{ detail.msg }}</h1>
 
-<p class="backlink"><a href="/p/{{ project.id }}/clusters">{{ back() }} All clusters</a></p>
+<p class="backlink"><a href="/p/{{ project.id }}?lens=rules">{{ back() }} Back to worklist</a></p>
 
 <div class="card summary">
   <h2>Summary</h2>
@@ -34,8 +34,7 @@
           ({{ detail.mass_fp }} of {{ detail.mass }} score points)
           {% else %}no FP labels yet — {{ detail.n_unreviewed }} of {{ detail.n }} alert(s) still await judgment
           {% endif %}
-          {% if detail.n_tp or detail.n_susp %}<br>{{ detail.n_tp }} TP,
-          {{ detail.n_susp }} suspicious{% endif %}</dd>
+          {% if detail.n_tp %}<br>{{ detail.n_tp }} TP{% endif %}</dd>
       <dt>Paranoia level</dt><dd><span class="badge pl">PL{{ detail.pl }}</span></dd>
       <dt>Attack class</dt><dd class="mono">{{ detail.attack_class }}</dd>
       <dt>URIs</dt><dd>{{ detail.uris | length }} distinct literal →
@@ -82,14 +81,13 @@
     <tbody>
     {% for p in payloads %}
     <tr>
-      <td class="mono"><span data-pv-kind="value" data-pv-value="{{ p.value }}" title="Click for the pivot menu (hunt / correlate / copy)">{{ p.value[:160] }}</span></td>
+      <td class="mono"><span data-pv-kind="value" data-pv-value="{{ p.value }}" title="Click for the pivot menu (explore / correlate / copy)">{{ p.value[:160] }}</span></td>
       <td class="num">{{ p.count | num }}</td>
       <td class="num">{{ p.reqs | num }}</td>
       <td class="num">{{ '%.1f'|format(100 * p.count / detail.n) }}%</td>
       <td>
         {% if p.labels.get('false-positive') %}<span class="badge l-fp">FP {{ p.labels.get('false-positive') }}</span>{% endif %}
         {% if p.labels.get('true-positive') %}<span class="badge l-tp">TP {{ p.labels.get('true-positive') }}</span>{% endif %}
-        {% if p.labels.get('suspicious') %}<span class="badge l-susp">susp {{ p.labels.get('suspicious') }}</span>{% endif %}
         {% if p.labels.get('unreviewed') %}<span class="badge l-unrev">unrev {{ p.labels.get('unreviewed') }}</span>{% endif %}
       </td>
       <td class="small">
@@ -100,7 +98,7 @@
         {% elif not p.params and not p.is_param %}<i>this rule only</i>{% endif %}
       </td>
       <td>
-        {% if p.verdict %}<span class="badge {{ 'l-fp' if p.verdict.label == 'false-positive' else 'l-tp' if p.verdict.label == 'true-positive' else 'l-susp' }}" title="{{ p.verdict.note or '' }}">pattern: {{ p.verdict.label }}</span>
+        {% if p.verdict %}<span class="badge {{ 'l-fp' if p.verdict.label == 'false-positive' else 'l-tp' if p.verdict.label == 'true-positive' else 'l-unrev' }}" title="{{ p.verdict.note or '' }}">pattern: {{ p.verdict.label | verdict }}</span>
         {% endif %}
         {% if p.is_param %}<span class="badge pl" title="This value is a parameter name (ARGS_NAMES echo) — parameter scope covers ARGS:{{ p.value }} and ARGS_NAMES:{{ p.value }} alerts, i.e. the name AND its values">parameter name</span>{% endif %}
         <details class="rowlabel">
@@ -153,7 +151,7 @@
     <tbody>
     {% for c in combos %}
     <tr>
-      <td class="mono"><a href="/p/{{ project.id }}/cluster/{{ rid }}/combo?uri={{ c.uri | urlencode }}&amp;target={{ c.target | urlencode }}" data-pv-kind="combo" data-pv-value="{{ c.uri }}" data-pv-target="{{ c.target }}" title="See every alert and payload behind this row — click for the pivot menu">{{ c.uri }}</a>{% if c.n_uris > 1 %}
+      <td class="mono"><a href="/p/{{ project.id }}/cluster/{{ rid }}/combo?uri={{ c.uri | urlencode }}&amp;target={{ c.target | urlencode }}" data-pv-kind="combo" data-pv-value="{{ c.uri }}" data-pv-target="{{ c.target }}" data-pv-href="/p/{{ project.id }}/cluster/{{ rid }}/combo?uri={{ c.uri | urlencode }}&amp;target={{ c.target | urlencode }}" data-pv-label="Drill into this (endpoint, target) combo" title="See every alert and payload behind this row — click for the pivot menu">{{ c.uri }}</a>{% if c.n_uris > 1 %}
         <details class="dropdown uridrop">
           <summary class="badge cls" title="{{ c.n_uris }} literal URI{{ 's' if c.n_uris > 1 }} collapsed into this pattern row">{{ c.n_uris }} URIs {{ chev() }}</summary>
           <div class="menu">
@@ -163,13 +161,12 @@
             {% if c.n_uris > c.uri_list | length %}<span class="small" style="padding:4px 10px">… {{ c.n_uris - (c.uri_list | length) }} more</span>{% endif %}
           </div>
         </details>{% endif %}</td>
-      <td class="mono">{% if c.target %}<span data-pv-kind="target" data-pv-value="{{ c.target }}" title="Click for the pivot menu (hunt / correlate)">{{ c.target }}</span>{% else %}<i title="The rule matched without inspecting a specific variable (chain/anomaly rule) — the verdict covers the whole request for this rule">(no variable)</i>{% endif %}</td>
+      <td class="mono">{% if c.target %}<span data-pv-kind="target" data-pv-value="{{ c.target }}" title="Click for the pivot menu (explore / correlate)">{{ c.target }}</span>{% else %}<i title="The rule matched without inspecting a specific variable (chain/anomaly rule) — the verdict covers the whole request for this rule">(no variable)</i>{% endif %}</td>
       <td class="num">{{ c.count | num }}</td>
       <td class="num">{{ c.reqs | num }}</td>
       <td>
         {% if c.labels.get('false-positive') %}<span class="badge l-fp">FP {{ c.labels.get('false-positive') }}</span>{% endif %}
         {% if c.labels.get('true-positive') %}<span class="badge l-tp">TP {{ c.labels.get('true-positive') }}</span>{% endif %}
-        {% if c.labels.get('suspicious') %}<span class="badge l-susp">susp {{ c.labels.get('suspicious') }}</span>{% endif %}
         {% if c.labels.get('unreviewed') or not c.labels %}<span class="badge l-unrev">unrev {{ c.labels.get('unreviewed', c.count) }}</span>{% endif %}
       </td>
       <td class="small">
@@ -177,7 +174,7 @@
         {% else %}<i>this rule only</i>{% endif %}
       </td>
       <td>
-        {% if c.verdict %}<span class="badge {{ 'l-fp' if c.verdict.label == 'false-positive' else 'l-tp' if c.verdict.label == 'true-positive' else 'l-susp' }}" title="{{ c.verdict.note or '' }}">pattern: {{ c.verdict.label }}</span>
+        {% if c.verdict %}<span class="badge {{ 'l-fp' if c.verdict.label == 'false-positive' else 'l-tp' if c.verdict.label == 'true-positive' else 'l-unrev' }}" title="{{ c.verdict.note or '' }}">pattern: {{ c.verdict.label | verdict }}</span>
         {% endif %}
         <details class="rowlabel">
           <summary>Label…</summary>

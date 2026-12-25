@@ -25,13 +25,13 @@
       <td class="mono">{{ a.uri }}</td>
       <td class="mono">
         {% if a.full_value and a.matched_value and a.matched_value|length > 0 and a.matched_value in a.full_value %}
-          {{ a.full_value | replace(a.matched_value, '<mark>' ~ a.matched_value ~ '</mark>') | safe }}
+          {{ a.full_value | highlight(a.matched_value) }}
         {% elif a.full_value %}{{ a.full_value }}
         {% elif a.matched_value %}matched: <mark>{{ a.matched_value }}</mark>
         {% else %}<i>no payload captured</i>{% endif %}
       </td>
       <td>
-        {% if a.label %}<span class="badge {{ 'l-fp' if a.label == 'false-positive' else 'l-tp' if a.label == 'true-positive' else 'l-susp' }}">{{ a.label }}</span>
+        {% if a.label %}<span class="badge {{ 'l-fp' if a.label == 'false-positive' else 'l-tp' if a.label == 'true-positive' else 'l-unrev' }}">{{ a.label | verdict }}</span>
         {% else %}<span class="badge l-unrev">unreviewed</span>{% endif %}
       </td>
     </tr>

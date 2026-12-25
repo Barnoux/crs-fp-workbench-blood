@@ -4,9 +4,9 @@
 {% if nav_oob %}{% with oob = true %}{% include "partials/nav_labels.html" %}{% endwith %}{% endif %}
 <div id="request-content">
 <h1 class="mono" style="font-size:18px">{{ req.method }}
-  <span data-pv-kind="uri" data-pv-value="{{ uri_pat }}" title="Click for the pivot menu (correlate this endpoint / hunt / copy)">{{ req.uri }}</span></h1>
+  <span data-pv-kind="uri" data-pv-value="{{ uri_pat }}" title="Click for the pivot menu (correlate this endpoint / explore / copy)">{{ req.uri }}</span></h1>
 
-<p class="backlink"><a href="/p/{{ project.id }}/requests">{{ back() }} All requests</a></p>
+<p class="backlink"><a href="/p/{{ project.id }}/explore?view=requests">{{ back() }} All requests</a></p>
 
 <div class="grid">
   <div class="card">
@@ -31,7 +31,6 @@
       <span class="small">{{ rstats.fp }}/{{ rstats.total }} alerts confirmed FP,
       {{ rstats.unreviewed }} unreviewed — label the remaining match groups below</span></p>
     {% elif rstats.verdict == 'true-positive' %}<p><span class="badge l-tp">TRUE POSITIVE</span></p>
-    {% elif rstats.verdict == 'suspicious' %}<p><span class="badge l-susp">SUSPICIOUS</span></p>
     {% elif rstats.verdict == 'no-alerts' %}<p><span class="badge l-unrev">NO ALERTS</span></p>
     {% else %}<p><span class="badge l-unrev">UNREVIEWED</span>
       <span class="small">{{ rstats.total }} alerts to judge</span></p>{% endif %}
@@ -58,7 +57,7 @@
         preserving explicit judgments and other match groups</label>
       </p>
       {% endif %}
-      <button type="submit">Save verdict</button>
+      <button type="submit">apply</button>
     </form>
   </div>
 </div>
@@ -85,12 +84,12 @@
       <td class="mono"><a href="/p/{{ project.id }}/req/{{ req.unique_id }}?sig_rule={{ a.rule_id }}&sig_target={{ a.target | urlencode }}&sig_value={{ (a.full_value or a.matched_value or '') | urlencode }}" data-pv-kind="combo" data-pv-value="{{ uri_pat }}" data-pv-target="{{ a.target }}" data-pv-href="/p/{{ project.id }}/req/{{ req.unique_id }}?sig_rule={{ a.rule_id }}&amp;sig_target={{ a.target | urlencode }}&amp;sig_value={{ (a.full_value or a.matched_value or '') | urlencode }}" data-pv-label="Drill into same-signature siblings" title="Click for the pivot menu (or use the first item to drill into siblings)">{{ a.target }}</a></td>
       <td class="mono">
         {% if a.full_value and a.matched_value and a.matched_value|length > 0 and a.matched_value in a.full_value %}
-          <span data-pv-kind="value" data-pv-value="{{ a.full_value }}" title="Click for the pivot menu (hunt / correlate / copy this payload)">{{ a.full_value | replace(a.matched_value, '<mark>' ~ a.matched_value ~ '</mark>') | safe }}</span>
+          <span data-pv-kind="value" data-pv-value="{{ a.full_value }}" title="Click for the pivot menu (explore / correlate / copy this payload)">{{ a.full_value | highlight(a.matched_value) }}</span>
         {% elif a.full_value %}<span data-pv-kind="value" data-pv-value="{{ a.full_value }}">{{ a.full_value }}</span>
         {% elif a.matched_value %}<span data-pv-kind="value" data-pv-value="{{ a.matched_value }}">matched: <mark>{{ a.matched_value }}</mark></span>{% endif %}
       </td>
       <td>
-        {% if a.label %}<span class="badge {{ 'l-fp' if a.label == 'false-positive' else 'l-tp' if a.label == 'true-positive' else 'l-susp' }}">{{ a.label }}</span>{% endif %}
+        {% if a.label %}<span class="badge {{ 'l-fp' if a.label == 'false-positive' else 'l-tp' if a.label == 'true-positive' else 'l-unrev' }}">{{ a.label | verdict }}</span>{% endif %}
         <form class="inline" method="post" action="/p/{{ project.id }}/req/{{ req.unique_id }}/label-group"
               hx-post="/p/{{ project.id }}/req/{{ req.unique_id }}/label-group" hx-target="#request-content" hx-swap="outerHTML" hx-disabled-elt="find button">
           <input type="hidden" name="rule_id" value="{{ a.rule_id }}">
@@ -102,7 +101,7 @@
             <option value="true-positive">TP</option>
             <option value="none">clear</option>
           </select>
-          <button type="submit" title="Label only this match group — other groups stay as they are">label</button>
+          <button type="submit" title="Label only this match group — other groups stay as they are">apply</button>
         </form>
       </td>
     </tr>
@@ -123,13 +122,13 @@
     <tbody>
     {% for p in evidence.params %}
     <tr>
-      <td class="mono"><span data-pv-kind="target" data-pv-value="{{ p.name }}" title="Click for the pivot menu (hunt / correlate this parameter)">{{ p.name }}</span></td>
+      <td class="mono"><span data-pv-kind="target" data-pv-value="{{ p.name }}" title="Click for the pivot menu (explore / correlate this parameter)">{{ p.name }}</span></td>
       <td class="num">{% if p.instances > 1 %}<span class="badge v-yellow">×{{ p.instances }}</span>{% else %}1{% endif %}</td>
       <td class="mono">{{ p['values'] | join(' | ') }}
         {% for val in p['values'] %}{% if payload_verdicts.get(val) %}
-          <span class="badge {{ 'l-fp' if payload_verdicts[val].label == 'false-positive' else 'l-tp' if payload_verdicts[val].label == 'true-positive' else 'l-susp' }}"
-                title="payload verdict pattern: {{ payload_verdicts[val].label }}{% if payload_verdicts[val].note %} — {{ payload_verdicts[val].note }}{% endif %}">
-            {{ 'FP payload' if payload_verdicts[val].label == 'false-positive' else 'TP payload' if payload_verdicts[val].label == 'true-positive' else 'suspicious payload' }}</span>
+          <span class="badge {{ 'l-fp' if payload_verdicts[val].label == 'false-positive' else 'l-tp' if payload_verdicts[val].label == 'true-positive' else 'l-unrev' }}"
+                title="payload verdict pattern: {{ payload_verdicts[val].label | verdict }}{% if payload_verdicts[val].note %} — {{ payload_verdicts[val].note }}{% endif %}">
+            {{ 'FP payload' if payload_verdicts[val].label == 'false-positive' else 'TP payload' if payload_verdicts[val].label == 'true-positive' else (payload_verdicts[val].label | verdict) ~ ' payload' }}</span>
         {% endif %}{% endfor %}</td>
       <td>{% for r in p.rules %}<a href="/p/{{ project.id }}/cluster/{{ r }}"><span class="badge pl">{{ r }}</span></a> {% endfor %}</td>
     </tr>
@@ -141,7 +140,7 @@
   <p class="small">{{ alert() }} Parameters with ×N instances were submitted several times in the same
   request (array syntax or query string + body). If the instances carry <i>different</i>
   values, this is parameter pollution — see the
-  <a href="/p/{{ project.id }}/hunt?view=duplicates">Duplicates hunt</a>.</p>
+  <a href="/p/{{ project.id }}/explore?view=duplicates">Duplicates explore view</a>.</p>
   {% endif %}
 </div>
 {% endif %}
@@ -165,7 +164,7 @@
     {% for s in siblings %}
     <tr>
       <td class="num">{{ s.score_in }}</td>
-      <td>{{ s.label or 'unreviewed' }}</td>
+      <td>{{ (s.label or 'unreviewed') | verdict }}</td>
       <td class="mono"><a href="/p/{{ project.id }}/req/{{ s.unique_id }}">{{ s.unique_id }}</a></td>
     </tr>
     {% endfor %}

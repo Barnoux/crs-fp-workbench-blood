@@ -32,10 +32,10 @@ def test_label_ip_route_is_gone(client_with_shared_demo):
     assert r.status_code == 404
 
 
-def test_hunt_ips_view_is_analytics_only(client_with_shared_demo):
-    """The IP hunt view renders its table but offers no verdict shortcut."""
+def test_explore_ips_view_is_analytics_only(client_with_shared_demo):
+    """The IP explore view renders its table but offers no verdict shortcut."""
     client, pid = client_with_shared_demo
-    r = client.get(f"/p/{pid}/hunt?view=ips")
+    r = client.get(f"/p/{pid}/explore?view=ips")
     assert r.status_code == 200
     assert "127.0.0.1" in r.text
     assert "10000" in r.text.replace(",", "")
@@ -45,9 +45,10 @@ def test_hunt_ips_view_is_analytics_only(client_with_shared_demo):
 def test_request_page_has_no_ip_label_form(client_with_shared_demo):
     client, pid = client_with_shared_demo
     import re
-    page = client.get(f"/p/{pid}/requests", params={"score": "ge:171"}).text
+    page = client.get(f"/p/{pid}/explore", params={"view": "requests", "score": "ge:171"}).text
     uid = re.search(r'href="/p/%d/req/([A-Za-z0-9_-]+)"' % pid, page).group(1)
     r = client.get(f"/p/{pid}/req/{uid}")
     assert r.status_code == 200
+    assert "Score breakdown" in r.text       # positive: the inspector rendered
     assert "label-ip" not in r.text
     assert "Known-good IP" not in r.text

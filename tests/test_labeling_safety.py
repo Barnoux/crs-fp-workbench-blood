@@ -52,19 +52,22 @@ def _payload(client, pid, label, propagate=True, value=VALUE, as_param=False,
                        follow_redirects=False)
 
 
-def test_combo_propagation_preserves_tp_and_suspicious(labeling_client):
+def test_combo_propagation_preserves_explicit_judgments(labeling_client):
     client, pid = labeling_client
     _judge(pid, "u1", "true-positive", "confirmed attack")
-    _judge(pid, "u2", "suspicious", "needs review")
+    _judge(pid, "u2", "false-positive", "already judged")
 
     response = _combo(client, pid, "false-positive")
 
     assert response.status_code == 303
     assert _alert(pid, "u1")["label"] == "true-positive"
     assert _alert(pid, "u1")["label_note"] == "confirmed attack"
-    assert _alert(pid, "u2")["label"] == "suspicious"
-    assert _alert(pid, "u2")["label_note"] == "needs review"
+    # an explicit same-label judgment keeps its own note: the broad action
+    # fills only unreviewed alerts, it never rewrites an existing judgment
+    assert _alert(pid, "u2")["label"] == "false-positive"
+    assert _alert(pid, "u2")["label_note"] == "already judged"
     assert _alert(pid, "u3")["label"] == "false-positive"
+    assert _alert(pid, "u3")["label_note"] == "pattern judgment"
 
 
 def test_payload_propagation_preserves_explicit_judgment(labeling_client):
@@ -107,12 +110,12 @@ def test_combo_clear_propagates_and_preserves_different_judgments(labeling_clien
 def test_payload_clear_propagates_and_preserves_different_judgments(labeling_client):
     client, pid = labeling_client
     assert _payload(client, pid, "false-positive").status_code == 303
-    _judge(pid, "u1", "suspicious", "separate suspicion")
+    _judge(pid, "u1", "true-positive", "separate judgment")
 
     response = _payload(client, pid, "none")
 
     assert response.status_code == 303
-    assert _alert(pid, "u1")["label"] == "suspicious"
+    assert _alert(pid, "u1")["label"] == "true-positive"
     assert _alert(pid, "u2")["label"] is None
     assert _alert(pid, "u3")["label"] is None
 
@@ -124,7 +127,6 @@ def test_payload_clear_propagates_and_preserves_different_judgments(labeling_cli
 def test_literal_combo_remains_an_explicit_rejudgment(labeling_client):
     client, pid = labeling_client
     _judge(pid, "u1", "true-positive")
-    _judge(pid, "u2", "suspicious")
 
     response = _combo(client, pid, "false-positive", uri=URI_ONE, propagate=False)
 
@@ -297,21 +299,26 @@ def test_param_clear_is_kind_aware_and_withdraws_the_pattern(labeling_client):
     assert len([v for v in db.deleted_verdicts(pid) if v["kind"] == "param"]) == 1
 
 
-def test_request_routes_derive_tp_and_suspicious(labeling_client):
+def test_request_routes_derive_verdicts_and_reject_unknown_ones(labeling_client):
     client, pid = labeling_client
     from app import analysis
 
     tp = client.post(f"/p/{pid}/req/u1/label",
                      data={"label": "true-positive", "note": "attack"},
                      follow_redirects=False)
-    suspicious = client.post(f"/p/{pid}/req/u2/label",
-                             data={"label": "suspicious", "note": "review"},
-                             follow_redirects=False)
+    fp = client.post(f"/p/{pid}/req/u2/label",
+                     data={"label": "false-positive", "note": "benign"},
+                     follow_redirects=False)
+    unknown = client.post(f"/p/{pid}/req/u3/label",
+                          data={"label": "suspicious", "note": "retired verdict"},
+                          follow_redirects=False)
 
-    assert tp.status_code == 303 and suspicious.status_code == 303
+    assert tp.status_code == 303 and fp.status_code == 303
+    assert unknown.status_code == 400      # 'suspicious' is no longer a verdict
     stats = analysis.request_stats(pid)
     assert stats["u1"]["verdict"] == "true-positive"
-    assert stats["u2"]["verdict"] == "suspicious"
+    assert stats["u2"]["verdict"] == "false-positive"
+    assert stats["u3"]["verdict"] == "unreviewed"   # the rejected post changed nothing
 
 
 def test_request_label_normalizes_an_empty_note(labeling_client):
@@ -514,3 +521,105 @@ def test_signature_owner_normalizes_value_scope_and_unicode():
     assert _signature_owner(source(VALUE)) == expected
     assert _signature_owner(None) == ""
     assert _signature_owner("verdict:7") == "verdict:7"
+
+
+def test_pattern_verdicts_require_a_justification(labeling_client):
+    """UX plan 0.3: broad/pattern verdicts must carry a note — it is the audit
+    trail for every alert the action labels. Blank notes are rejected with 400
+    and mutate nothing."""
+    client, pid = labeling_client
+    from app import db
+
+    # combo pattern, whitespace-only note -> 400, nothing recorded or labeled
+    r = client.post(f"/p/{pid}/cluster/942460/label-combo",
+                    data={"uri": URI_ONE, "target": TARGET,
+                          "label": "false-positive", "note": "   "},
+                    follow_redirects=False)
+    assert r.status_code == 400
+    assert "justification" in r.text.lower()
+    assert db.verdicts(pid) == []
+    assert _alert(pid, "u1")["label"] is None
+
+    # cluster payload pattern, no note -> 400
+    r = client.post(f"/p/{pid}/cluster/942460/label-value",
+                    data={"value": VALUE, "label": "false-positive"},
+                    follow_redirects=False)
+    assert r.status_code == 400
+    assert db.verdicts(pid) == []
+
+    # project-scoped value verdict, no note -> 400
+    r = client.post(f"/p/{pid}/label-value",
+                    data={"value": VALUE, "label": "false-positive"},
+                    follow_redirects=False)
+    assert r.status_code == 400
+    assert db.verdicts(pid) == []
+
+    # signature propagation, no note -> 400
+    r = client.post(f"/p/{pid}/req/u1/label",
+                    data={"label": "false-positive", "propagate": "true",
+                          "sig_rule": "942460", "sig_target": TARGET},
+                    follow_redirects=False)
+    assert r.status_code == 400
+    assert _alert(pid, "u1")["label"] is None
+
+
+def test_precise_labels_stay_note_optional(labeling_client):
+    """Documented policy (UX plan 0.3): the precise judgment units — one match
+    group on one request, or a whole-request label without propagation — remain
+    note-optional. Only pattern/broad actions require the justification."""
+    client, pid = labeling_client
+
+    r = client.post(f"/p/{pid}/req/u1/label-group",
+                    data={"rule_id": "942460", "target": TARGET,
+                          "matched_value": "a", "full_value": VALUE,
+                          "label": "false-positive"},
+                    follow_redirects=False)
+    assert r.status_code == 303
+
+    r = client.post(f"/p/{pid}/req/u2/label",
+                    data={"label": "false-positive"},
+                    follow_redirects=False)
+    assert r.status_code == 303
+
+
+def test_pattern_verdict_with_note_still_works(labeling_client):
+    client, pid = labeling_client
+    from app import db
+
+    r = client.post(f"/p/{pid}/cluster/942460/label-combo",
+                    data={"uri": URI_ONE, "target": TARGET,
+                          "label": "false-positive",
+                          "note": "structural bracket syntax"},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    vs = db.verdicts(pid)
+    assert len(vs) == 1 and vs[0]["note"] == "structural bracket syntax"
+
+
+def test_legacy_suspicious_labels_stay_readable_and_clearable(labeling_client):
+    """Legacy 'suspicious' labels (a removed verdict value) display as stored,
+    count as unreviewed in derived verdicts, and can be cleared or re-judged —
+    never silently rewritten (README: 'Legacy labels')."""
+    client, pid = labeling_client
+    from app import analysis, db
+
+    # simulate a row labeled by an older version of the tool
+    db.bulk_set_alert_label(pid, [_alert(pid, "u1")["id"]],
+                            "suspicious", "legacy note", None)
+
+    # derived verdicts: legacy values count as unreviewed, not as TP
+    assert analysis.request_stats(pid)["u1"]["verdict"] == "unreviewed"
+
+    # display: the stored value passes through readable
+    r = client.get(f"/p/{pid}/req/u1")
+    assert r.status_code == 200
+    assert "suspicious" in r.text
+
+    # clearing works like any open alert (no justification needed to clear)
+    r = client.post(f"/p/{pid}/req/u1/label-group",
+                    data={"rule_id": "942460", "target": TARGET,
+                          "matched_value": "a", "full_value": VALUE,
+                          "label": "unreviewed"},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    assert _alert(pid, "u1")["label"] is None
