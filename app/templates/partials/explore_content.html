@@ -210,13 +210,14 @@
 {% include "partials/verdict_card.html" %}
 
 <div class="card">
-  <h2>{{ dims.get(dim, ('Grouping',))[0] }} — {{ pivot | length }} group{{ '' if pivot | length == 1 else 's' }}</h2>
-  <p class="small">{{ pivot | map(attribute='n') | sum }} alerts ·
-    {{ pivot | map(attribute='mass') | sum }} score mass ·
-    {{ pivot | map(attribute='reqs') | sum }} requests ·
-    {{ pivot | map(attribute='blocked') | sum }} blocked ≥ {{ threshold }}.
-    Click any value for the pivot menu (explore / correlate / copy), like on the
-    worklist and request pages.</p>
+  <h2>{{ dims.get(dim, ('Grouping',))[0] }} — {{ pivot.rows | length }} group{{ '' if pivot.rows | length == 1 else 's' }}</h2>
+  <p class="small">{{ pivot.alerts | num }} alerts ·
+    {{ pivot.mass | num }} score mass ·
+    {{ pivot.requests | num }} requests ·
+    {{ pivot.blocked | num }} blocked ≥ {{ threshold }}.
+    Request totals count each request once, even when it appears in several
+    groups. Click any value for the pivot menu (explore / correlate / copy),
+    like on the worklist and request pages.</p>
   <div class="table-scroll">
   <table>
     <thead>
@@ -226,7 +227,7 @@
         <th>Labels</th><th>Sample</th></tr>
     </thead>
     <tbody>
-    {% for row in pivot %}
+    {% for row in pivot.rows %}
     <tr>
       <td class="mono">{% if dim == 'rule_id' %}<span data-pv-kind="rule" data-pv-value="{{ row.key }}" title="Click for the pivot menu (cluster / explore this rule / copy)">{{ row.key }}</span>
         {% elif dim == 'uri' %}<span data-pv-kind="uri" data-pv-value="{{ row.key }}" title="Click for the pivot menu (correlate this endpoint / explore / copy)">{{ row.key[:120] }}</span>

@@ -14,7 +14,14 @@ def test_sweep_staging_removes_only_expired_files(tmp_path, monkeypatch):
     boundary = staging / "boundary.json"
     boundary.write_text("{}")
     broken = staging / "broken.json"
-    broken.symlink_to(tmp_path / "missing.json")
+    try:
+        broken.symlink_to(tmp_path / "missing.json")
+    except OSError:
+        # Windows without the symlink privilege (Developer Mode off) refuses
+        # symlink creation (WinError 1314). The unreadable-entry case cannot
+        # be constructed there; the non-file case below still exercises the
+        # sweep's OSError tolerance.
+        broken = None
     old_directory = staging / "old-directory.json"
     old_directory.mkdir()
     old_text = staging / "notes.txt"
@@ -35,7 +42,8 @@ def test_sweep_staging_removes_only_expired_files(tmp_path, monkeypatch):
     assert not expired.exists()
     assert boundary.exists()  # exactly max_age_s is not yet expired
     # Unreadable entries and non-files are ignored rather than crashing startup.
-    assert broken.is_symlink()
+    if broken is not None:
+        assert broken.is_symlink()
     assert old_directory.exists()
     assert old_text.exists()  # only JSON picker stashes are disposable
 

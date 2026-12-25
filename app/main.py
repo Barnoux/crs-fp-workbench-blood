@@ -946,7 +946,9 @@ def explore(request: Request, pid: int, view: str = "pivot", dim: str = "target"
         return HTMLResponse("Unknown explore view", status_code=400)
     if view == "pivot" and dim not in analysis.DIMENSIONS:
         return HTMLResponse("Unknown pivot dimension", status_code=400)
-    extra: dict = {"pivot": [], "outliers": [], "dups": None, "ips": [],
+    extra: dict = {"pivot": {"rows": [], "alerts": 0, "mass": 0,
+                             "requests": 0, "blocked": 0},
+                   "outliers": [], "dups": None, "ips": [],
                    "rows": [], "total": 0}
     if view == "requests":
         try:

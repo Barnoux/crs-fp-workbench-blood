@@ -69,12 +69,16 @@ def test_param_reconstruction(pid):
 
 
 def test_pivot(pid):
-    rows = analysis.pivot(pid, "value", q="union select")
+    result = analysis.pivot(pid, "value", q="union select")
+    rows = result["rows"]
     keys = {r["key"]: r for r in rows}
     # 6 SQLi rules x152 + 920273 ARGS:keys evidence (152)
     assert keys["union select from users"]["n"] == 1064
     # 5 SQLi rules x152 (no libinjection on the * variant) + 920273 (152)
     assert keys["union select * from users"]["n"] == 912
+    # totals count DISTINCT requests, never the sum of per-group counts
+    assert result["alerts"] == sum(r["n"] for r in rows)
+    assert result["requests"] <= sum(r["reqs"] for r in rows)
 
 
 def test_value_uids(pid):
