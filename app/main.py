@@ -125,8 +125,20 @@ def ctx(request: Request, pid: int | None = None, **extra):
 
 
 def _clean_label(label: str) -> str | None:
-    """Form label -> stored label ('' / 'unreviewed' / 'none' mean: clear)."""
+    """Form label -> stored label ('unreviewed' / 'none' mean: clear).
+    '' never reaches here from the routes — _missing_label_error rejects
+    it first (UX plan 1.1: no selection is not a clear)."""
     return None if label in ("", "unreviewed", "none") else label
+
+
+def _missing_label_error(label: str) -> str | None:
+    """UX plan 1.1: no verdict is preselected in the forms, so an empty
+    label means the analyst submitted without choosing — reject it visibly
+    instead of silently treating it as a clear. 'none'/'unreviewed' remain
+    the explicit clear values."""
+    if label == "":
+        return "Choose a verdict first — false positive, true positive, or clear."
+    return None
 
 
 def _justification_error(note: str) -> str | None:
@@ -530,7 +542,7 @@ def _request_exists(pid: int, uid: str) -> bool:
 
 @app.post("/p/{pid}/req/{uid}/label")
 def label_request(pid: int, uid: str, request: Request,
-                  label: str = Form(...), note: str = Form(""),
+                  label: str = Form(""), note: str = Form(""),
                   propagate: bool = Form(False),
                   sig_rule: int = Form(0), sig_target: str = Form(""),
                   sig_value: str = Form("")):
@@ -538,6 +550,9 @@ def label_request(pid: int, uid: str, request: Request,
 
     For finer judgment use the per-match-group forms in the score breakdown —
     labeling one parameter does NOT confirm the others."""
+    err = _missing_label_error(label)
+    if err:
+        return HTMLResponse(err, status_code=400)
     if not _request_exists(pid, uid):
         return HTMLResponse("Unknown request id", status_code=404)
     lab = _clean_label(label)
@@ -644,9 +659,12 @@ def label_alert_group_route(pid: int, uid: str, request: Request,
                              rule_id: int = Form(...), target: str = Form(""),
                              matched_value: str = Form(""),
                              full_value: str = Form(""),
-                             label: str = Form(...), note: str = Form("")):
+                             label: str = Form(""), note: str = Form("")):
     """Per-match-group verdict: label only this (rule, target, value) alert group
     on this request — the precise, parameter-scoped judgment unit."""
+    err = _missing_label_error(label)
+    if err:
+        return HTMLResponse(err, status_code=400)
     if not _request_exists(pid, uid):
         return HTMLResponse("Unknown request id", status_code=404)
     lab = _clean_label(label)
@@ -749,7 +767,7 @@ def _combo_alerts_to_label(pid: int, rid: int, uri: str, target: str,
 @app.post("/p/{pid}/cluster/{rid}/label-combo")
 def cluster_label_combo(pid: int, rid: int, request: Request,
                         uri: str = Form(""), target: str = Form(""),
-                        label: str = Form(...), note: str = Form(""),
+                        label: str = Form(""), note: str = Form(""),
                         apply_matches: bool = Form(False), show: str = Form("")):
     """Fine-grained labeling: label the alerts of one (URI, target) sub-split.
 
@@ -757,6 +775,9 @@ def cluster_label_combo(pid: int, rid: int, request: Request,
     UNREVIEWED alerts. Re-judgment updates alerts owned by the previous pattern;
     explicit judgments are preserved. Clearing withdraws the pattern and removes
     only labels owned by it, within this rule or across ANY rule when propagated."""
+    err = _missing_label_error(label)
+    if err:
+        return HTMLResponse(err, status_code=400)
     if not _cluster_exists(pid, rid):
         return HTMLResponse("No alerts for this rule", status_code=404)
     lab = _clean_label(label)
@@ -798,7 +819,7 @@ def _value_alerts_to_label(pid: int, rid: int, value: str, kind: str,
 @app.post("/p/{pid}/cluster/{rid}/label-value")
 def cluster_label_value(pid: int, rid: int, request: Request,
                         value: str = Form(""),
-                        label: str = Form(...), note: str = Form(""),
+                        label: str = Form(""), note: str = Form(""),
                         apply_matches: bool = Form(False),
                         as_param: bool = Form(False), show: str = Form("")):
     """Fine-grained labeling: label the alerts carrying one payload value.
@@ -812,6 +833,9 @@ def cluster_label_value(pid: int, rid: int, request: Request,
     New broad actions fill only unreviewed matches. Re-judgment updates only
     alerts owned by the previous pattern; explicit judgments are preserved.
     Clearing withdraws the pattern and removes only its owned labels."""
+    err = _missing_label_error(label)
+    if err:
+        return HTMLResponse(err, status_code=400)
     if not _cluster_exists(pid, rid):
         return HTMLResponse("No alerts for this rule", status_code=404)
     lab = _clean_label(label)
@@ -837,7 +861,7 @@ def cluster_label_value(pid: int, rid: int, request: Request,
 
 @app.post("/p/{pid}/label-value")
 def label_value_project(pid: int, request: Request,
-                        value: str = Form(...), label: str = Form(...),
+                        value: str = Form(...), label: str = Form(""),
                         note: str = Form(""), as_param: bool = Form(False)):
     """Project-scoped payload/parameter verdict — the pivot-flow entry point
     (the verdict card on Explore/Correlate posts here).
@@ -846,6 +870,9 @@ def label_value_project(pid: int, request: Request,
     fills unreviewed matches and alerts owned by the previous pattern under
     ANY rule; explicit judgments are preserved. Last judgment wins for the
     pattern; clearing withdraws it into the Deleted-verdicts ledger."""
+    err = _missing_label_error(label)
+    if err:
+        return HTMLResponse(err, status_code=400)
     lab = _clean_label(label)
     if lab is not None and lab not in VERDICT_VALUES:
         return HTMLResponse(f"Unknown verdict: {label}", status_code=400)

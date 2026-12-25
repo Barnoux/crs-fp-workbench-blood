@@ -43,14 +43,14 @@
       <input type="hidden" name="sig_target" value="{{ sig_target }}">
       <input type="hidden" name="sig_value" value="{{ sig_value }}">
       <p>
-        <label><input type="radio" name="label" value="false-positive" checked> false positive</label><br>
+        <label><input type="radio" name="label" value="false-positive"> false positive</label><br>
         <label><input type="radio" name="label" value="true-positive"> true positive</label><br>
         <label><input type="radio" name="label" value="none"> clear labels</label>
       </p>
       <p><label>Justification / note<br><textarea name="note" placeholder="Why is this a false positive (or an attack)?"></textarea></label></p>
       {% if siblings %}
       <p>
-        <label><input type="checkbox" name="propagate" value="true" checked>
+        <label><input type="checkbox" name="propagate" value="true">
         Fill open matching alerts on this request and the <b>{{ siblings|length }}</b> sibling request(s)
         with the same signature (rule {{ sig_rule }}, {{ sig_target }}{% if sig_value %}, value {{ sig_value }}{% endif %});
         re-judgment and clear affect only matching alerts owned by this signature,
@@ -97,6 +97,7 @@
           <input type="hidden" name="matched_value" value="{{ a.matched_value or '' }}">
           <input type="hidden" name="full_value" value="{{ a.full_value or '' }}">
           <select name="label">
+            <option value="" selected>verdict…</option>
             <option value="false-positive">FP</option>
             <option value="true-positive">TP</option>
             <option value="none">clear</option>

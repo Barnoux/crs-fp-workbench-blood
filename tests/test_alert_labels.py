@@ -96,7 +96,9 @@ def test_fields_param_scope_covers_the_whole_parameter(client_with_demo):
     # the payload hunt marks the row as a parameter name (the UI affordance)
     assert any(p["is_param"] for p in d["payloads"] if p["value"] == "fields[]")
     r = client.get(f"/p/{pid}/cluster/920273")
-    assert 'name="as_param" value="true" checked' in r.text
+    # UX plan 1.1: the parameter scope is offered but opt-in, not pre-checked
+    assert 'name="as_param" value="true"' in r.text
+    assert 'name="as_param" value="true" checked' not in r.text
     assert "parameter name" in r.text
 
 

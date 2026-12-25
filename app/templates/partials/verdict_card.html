@@ -22,11 +22,12 @@
       {% if pivot_card.verdict.kind == 'param' %}<input type="hidden" name="as_param" value="true">{% endif %}
       <label class="small">Re-judge
         <select name="label">
-          <option value="false-positive" {% if pivot_card.verdict.label == 'false-positive' %}selected{% endif %}>FP</option>
-          <option value="true-positive" {% if pivot_card.verdict.label == 'true-positive' %}selected{% endif %}>TP</option>
+          <option value="" selected>verdict…</option>
+          <option value="false-positive">FP</option>
+          <option value="true-positive">TP</option>
         </select>
       </label>
-      <input type="text" name="note" value="{{ pivot_card.verdict.note or '' }}" placeholder="justification" style="width:240px">
+      <input type="text" name="note" value="{{ pivot_card.verdict.note or '' }}" placeholder="justification (required for FP/TP)" style="width:240px">
       <button type="submit" class="btn-sm">apply</button>
     </form>
     <form method="post" action="/p/{{ project.id }}/judgments/{{ pivot_card.verdict.id }}/delete"
@@ -47,11 +48,12 @@
     <div class="filterbar">
       <label class="small">Verdict
         <select name="label">
+          <option value="" selected>verdict…</option>
           <option value="false-positive">FP</option>
           <option value="true-positive">TP</option>
         </select>
       </label>
-      <input type="text" name="note" placeholder="justification" style="width:240px">
+      <input type="text" name="note" placeholder="justification (required for FP/TP)" style="width:240px">
       {% if pivot_card.is_param %}
       <label class="small" title="Scope the verdict to the whole parameter: ARGS:{{ pivot_card.value }} + ARGS_NAMES:{{ pivot_card.value }} — the name echo AND its value alerts"><input type="checkbox" name="as_param" value="true"> as parameter</label>
       {% endif %}

@@ -105,6 +105,30 @@ def test_htmx_failed_actions_surface_inline(client, pid):
     assert 'className = "riskbox"' in body   # the existing red-box style, reused
 
 
+def test_no_verdict_is_preselected(labeling_client):
+    """UX plan 1.1: the forms must not anchor the analyst toward FP — no
+    verdict radio arrives pre-checked, broad propagation ('all occurrences',
+    'as parameter', signature propagate) is opt-in, and every verdict select
+    starts on an explicit 'choose' placeholder instead of FP as the first
+    option. Source-token check on the rendered HTML (u1 has sibling u2, so
+    the propagate checkbox really renders)."""
+    client, pid = labeling_client
+    # signature context in the URL — that is what renders the propagate control
+    body = client.get(f"/p/{pid}/req/u1",
+                      params={"sig_rule": "942460", "sig_target": "ARGS:x",
+                              "sig_value": "alpha"}).text
+    assert 'value="false-positive" checked' not in body
+    assert 'name="propagate" value="true" checked' not in body
+    assert "name=\"propagate\"" in body          # the opt-in control is there
+    assert '<option value=""' in body             # choose-placeholder, not FP-first
+
+    body = client.get(f"/p/{pid}/cluster/942460").text
+    assert 'value="false-positive" checked' not in body
+    assert 'name="apply_matches" value="true" checked' not in body
+    assert 'name="as_param" value="true" checked' not in body
+    assert '<option value=""' in body
+
+
 def test_stored_verdict_values_render_as_short_text(labeling_client):
     """Raw stored values (false-positive) never reach the page as display
     text: verdict badges render the short form (FP / TP). Form values keep

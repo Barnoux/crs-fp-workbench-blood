@@ -107,13 +107,14 @@
             <input type="hidden" name="value" value="{{ p.value }}">
             <input type="hidden" name="show" value="{{ show }}">
             <select name="label">
+              <option value="" selected>verdict…</option>
               <option value="false-positive">FP</option>
               <option value="true-positive">TP</option>
               <option value="none">clear</option>
             </select>
-            <input type="text" name="note" placeholder="justification (required)" style="width:170px">
-            <label class="small" title="Fill open matches under ANY rule; re-judgment and clear affect only alerts owned by this pattern, preserving explicit judgments"><input type="checkbox" name="apply_matches" value="true" checked> all occurrences</label>
-            {% if p.is_param %}<label class="small" title="Scope the verdict to the whole parameter: ARGS:{{ p.value }} + ARGS_NAMES:{{ p.value }} — the name echo AND the value alerts"><input type="checkbox" name="as_param" value="true" checked> as parameter</label>{% endif %}
+            <input type="text" name="note" placeholder="justification (required for FP/TP)" style="width:170px">
+            <label class="small" title="Fill open matches under ANY rule; re-judgment and clear affect only alerts owned by this pattern, preserving explicit judgments"><input type="checkbox" name="apply_matches" value="true"> all occurrences</label>
+            {% if p.is_param %}<label class="small" title="Scope the verdict to the whole parameter: ARGS:{{ p.value }} + ARGS_NAMES:{{ p.value }} — the name echo AND the value alerts"><input type="checkbox" name="as_param" value="true"> as parameter</label>{% endif %}
             <button type="submit">apply</button>
           </form>
         </details>
@@ -183,12 +184,13 @@
             <input type="hidden" name="target" value="{{ c.target }}">
             <input type="hidden" name="show" value="{{ show }}">
             <select name="label">
+              <option value="" selected>verdict…</option>
               <option value="false-positive">FP</option>
               <option value="true-positive">TP</option>
               <option value="none">clear</option>
             </select>
-            <input type="text" name="note" placeholder="justification (required)" style="width:170px">
-            <label class="small" title="Fill open matches under ANY rule; re-judgment and clear affect only alerts owned by this pattern, preserving explicit judgments"><input type="checkbox" name="apply_matches" value="true" checked> all occurrences</label>
+            <input type="text" name="note" placeholder="justification (required for FP/TP)" style="width:170px">
+            <label class="small" title="Fill open matches under ANY rule; re-judgment and clear affect only alerts owned by this pattern, preserving explicit judgments"><input type="checkbox" name="apply_matches" value="true"> all occurrences</label>
             <button type="submit">apply</button>
           </form>
         </details>

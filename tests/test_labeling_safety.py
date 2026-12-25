@@ -563,6 +563,39 @@ def test_pattern_verdicts_require_a_justification(labeling_client):
     assert _alert(pid, "u1")["label"] is None
 
 
+def test_missing_verdict_selection_is_rejected_not_treated_as_clear(labeling_client):
+    """UX plan 1.1: no verdict is preselected, so an empty label means the
+    analyst submitted without choosing. That must be rejected with a visible
+    message and mutate nothing — never silently interpreted as 'clear'.
+    'none'/'unreviewed' remain the explicit clear values."""
+    client, pid = labeling_client
+    from app import db
+
+    posts = (
+        (f"/p/{pid}/req/u1/label", {"note": "x"}),
+        (f"/p/{pid}/req/u1/label-group", {"rule_id": "942460", "target": TARGET,
+                                          "matched_value": "a", "full_value": VALUE}),
+        (f"/p/{pid}/cluster/942460/label-combo", {"uri": URI_ONE, "target": TARGET,
+                                                  "note": "x"}),
+        (f"/p/{pid}/cluster/942460/label-value", {"value": VALUE, "note": "x"}),
+        (f"/p/{pid}/label-value", {"value": VALUE, "note": "x"}),
+    )
+    for url, data in posts:
+        r = client.post(url, data=data, follow_redirects=False)
+        assert r.status_code == 400, url
+        assert "choose a verdict" in r.text.lower(), url
+    assert db.verdicts(pid) == []
+    assert all(a["label"] is None for a in db.alerts_iter(pid))
+
+    # the explicit clear values still work
+    r = client.post(f"/p/{pid}/req/u1/label-group",
+                    data={"rule_id": "942460", "target": TARGET,
+                          "matched_value": "a", "full_value": VALUE,
+                          "label": "none"},
+                    follow_redirects=False)
+    assert r.status_code == 303
+
+
 def test_precise_labels_stay_note_optional(labeling_client):
     """Documented policy (UX plan 0.3): the precise judgment units — one match
     group on one request, or a whole-request label without propagation — remain
