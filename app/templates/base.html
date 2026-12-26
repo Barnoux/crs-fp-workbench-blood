@@ -10,6 +10,9 @@
   <script src="/static/htmx.min.js"></script>
   <script src="/static/chart.umd.min.js"></script>
   <script src="/static/pivot.js" defer></script>
+  <script src="/static/quickjump.js" defer></script>
+  <script src="/static/requestkeys.js" defer></script>
+  <script src="/static/undo.js" defer></script>
   <script>
     // Chart.js text/grid colors must follow the browser theme too — the CSS
     // palette switches via prefers-color-scheme; the chart cannot.
@@ -36,6 +39,19 @@
         try { sessionStorage.setItem(k(), JSON.stringify({ y: window.scrollY, t: Date.now() })); } catch (e) {}
       });
       window.addEventListener("DOMContentLoaded", function () {
+        // One-time handoff params (the undo toast) must not break the
+        // scroll-keeper's URL key — strip them before any position is
+        // stored or restored. The toast itself was rendered server-side.
+        try {
+          if (window.history && history.replaceState) {
+            var u = new URL(location.href);
+            var dirty = false;
+            ["fpwb_undo", "fpwb_n", "fpwb_desc"].forEach(function (k) {
+              if (u.searchParams.has(k)) { u.searchParams.delete(k); dirty = true; }
+            });
+            if (dirty) history.replaceState(null, "", u.pathname + u.search + u.hash);
+          }
+        } catch (e) {}
         try {
           var raw = sessionStorage.getItem(k());
           if (raw !== null) {
@@ -143,12 +159,44 @@
       <a href="/p/{{ project.id }}/judgments" title="What have I judged? — verdict patterns and their live coverage"{% if section == 'judgments' %} class="active" aria-current="page"{% endif %}>Judgments</a>
       <a href="/p/{{ project.id }}/coverage" title="What do my own rules cover? — custom-rule coverage against CRS evidence"{% if section == 'coverage' %} class="active" aria-current="page"{% endif %}>Coverage</a>
     </div>
+    <button type="button" id="fpwb-jump-btn" class="jump-btn" hidden
+            title="Quick jump — rule ID, URI, payload value, or request ID (Ctrl+K)">
+      Jump to… <kbd>Ctrl K</kbd>
+    </button>
     {% include "partials/nav_labels.html" %}
   {% endif %}
 </nav>
 <main>
 {% block content %}{% endblock %}
 </main>
+{% if project %}
+{# Quick-jump palette (Ctrl+K). Hidden until quickjump.js runs — without
+   JavaScript the trigger stays hidden and nothing dead appears. #}
+<div id="fpwb-jump" class="jump-overlay" hidden>
+  <div class="jump-box" role="dialog" aria-modal="true" aria-label="Quick jump">
+    <input type="text" id="fpwb-jump-input" autocomplete="off" spellcheck="false"
+           placeholder="Rule ID, URI, payload value, request ID…"
+           aria-label="Quick jump search query">
+    <div id="fpwb-jump-results" class="jump-results"></div>
+    <p class="jump-hint small">↑↓ navigate · Enter open · Esc close</p>
+  </div>
+</div>
+{# Undo toast, server-rendered when a plain-POST labeling redirect carries
+   the one-time fpwb_undo handoff params (htmx actions deliver the same
+   toast via the X-FPWB-Undo header + undo.js). #}
+{% set fpwb_undo = request.query_params.get('fpwb_undo') %}
+{% if fpwb_undo %}
+<div class="fpwb-toast" id="fpwb-toast" role="status">
+  <span>Verdict recorded — {{ request.query_params.get('fpwb_desc', '') }} ·
+    {{ request.query_params.get('fpwb_n', '') }} alert(s) labeled.</span>
+  <form method="post" class="inline"
+        action="/p/{{ project.id }}/judgments/{{ fpwb_undo | urlencode }}/undo">
+    <button type="submit" class="btn-sm">Undo</button>
+  </form>
+  <button type="button" class="fpwb-toast-x" id="fpwb-toast-x" aria-label="Dismiss">×</button>
+</div>
+{% endif %}
+{% endif %}
 {% block scripts %}{% endblock %}
 </body>
 </html>

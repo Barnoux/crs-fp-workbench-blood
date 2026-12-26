@@ -150,6 +150,26 @@ Run the tests:
    a labeling form also withdraws the pattern, but removes only labels owned by
    that action; explicit Judgments-page withdrawal leaves those labels operative.
 
+## Keyboard & speed
+
+- **Quick jump (Ctrl+K / Cmd+K)** — from any project page, search rule IDs,
+  request URIs/unique IDs, and payload values; arrow keys navigate, Enter opens,
+  Esc closes. The trigger button stays hidden without JavaScript.
+- **Request inspector keyboard labeling** — Tab to a score-breakdown row, then
+  **F** (false positive), **T** (true positive), **C** (clear), **↑↓** to move
+  between rows. The keys drive the row's own per-match-group form — the same
+  narrow judgment scope as the select + apply, without the mouse trips. Focus
+  returns to the same row after each in-place swap.
+- **Undo toast** — applying a NEW payload/parameter/combo verdict pattern shows
+  a brief "Verdict recorded … [Undo]" toast. Undo clears only the labels owned
+  by that verdict and withdraws the pattern; explicit judgments are never
+  touched. Re-judgments offer no undo (the previous verdict record is replaced,
+  so no prior state exists to restore). Without JavaScript the same toast is
+  rendered server-side from the redirect's one-time handoff params.
+- **Request list pagination** — Explore's request table pages through all
+  matching requests (100 per page by default, `?limit=` overrides); out-of-range
+  pages clamp into the valid range.
+
 ## Roadmap — not implemented in the current tree
 
 These design goals are retained for a future iteration. The current app has no

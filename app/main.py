@@ -152,8 +152,17 @@ def _justification_error(note: str) -> str | None:
             "it is the audit trail for every alert this action labels.")
 
 
-def _redirect_back(request: Request, fallback: str):
+def _redirect_back(request: Request, fallback: str,
+                   undo: dict | None = None):
+    """Redirect back to the referring page. With `undo` (a just-applied new
+    verdict pattern), the handoff travels as one-time query params — the
+    base template renders the undo toast from them and strips them from the
+    URL before the scroll-keeper computes its key."""
     ref = request.headers.get("referer") or fallback
+    if undo:
+        sep = "&" if "?" in ref else "?"
+        ref += sep + urlencode({"fpwb_undo": undo["vid"], "fpwb_n": undo["n"],
+                                "fpwb_desc": undo["desc"]})
     return RedirectResponse(ref, status_code=303)
 
 
@@ -446,8 +455,11 @@ def _enrich_verdicts(rows: list[dict], derived: dict) -> list[dict]:
 
 
 def _request_rows(pid: int, score: str, label: str, q: str,
-                  limit: int) -> tuple[list[dict], int]:
-    """The filtered request table rows (Explore's 'requests' view)."""
+                  limit: int, page: int = 1) -> tuple[list[dict], int, int, int]:
+    """The filtered request table rows (Explore's 'requests' view).
+
+    Returns (rows, total, page, pages): the page is clamped into the valid
+    range so an out-of-range ?page= never renders an empty table."""
     derived = analysis.request_stats(pid)
     rows = _score_filter(list(db.requests_iter(pid)), score)
     rows = _filter_by_verdict(rows, derived, label)
@@ -457,7 +469,10 @@ def _request_rows(pid: int, score: str, label: str, q: str,
                 if ql in (r["uri"] or "").lower()
                 or ql in (r["unique_id"] or "").lower()]
     total = len(rows)
-    return _enrich_verdicts(rows[:limit], derived), total
+    pages = max(1, -(-total // max(1, limit)))
+    page = min(max(1, page), pages)
+    start = (page - 1) * limit
+    return _enrich_verdicts(rows[start:start + limit], derived), total, page, pages
 
 
 @app.get("/p/{pid}/requests")
@@ -715,17 +730,30 @@ def cluster_detail(request: Request, pid: int, rid: int, threshold: int = 5,
 
 
 def _cluster_respond(request: Request, pid: int, rid: int, threshold: int = 5,
-                     show: str = ""):
+                     show: str = "", undo: dict | None = None):
     """After a labeling action: HTMX gets the re-rendered partial (in-place
-    swap, scroll position preserved); plain POSTs get the redirect fallback."""
+    swap, scroll position preserved); plain POSTs get the redirect fallback.
+
+    `undo` describes a just-applied NEW verdict pattern: htmx responses
+    carry it in an X-FPWB-Undo header (the toast script reads it after the
+    swap), plain redirects carry it as one-time query params."""
     if _is_htmx(request):
         cctx = _cluster_ctx(pid, rid, threshold, show)
         if cctx is None:
             return HTMLResponse("No alerts for this rule", status_code=404)
         c = ctx(request, pid, **cctx)
         c["nav_oob"] = True   # also refresh the top-nav label counters (OOB)
-        return templates.TemplateResponse(request, "partials/cluster_content.html", c)
-    return _redirect_back(request, f"/p/{pid}/cluster/{rid}")
+        headers = {"X-FPWB-Undo": _undo_header(undo)} if undo else None
+        return templates.TemplateResponse(request, "partials/cluster_content.html",
+                                          c, headers=headers)
+    return _redirect_back(request, f"/p/{pid}/cluster/{rid}", undo)
+
+
+def _undo_header(undo: dict) -> str:
+    """Header format: vid;n;urlencoded-desc (semicolons in desc are escaped
+    by the quoting, so splitting on ';' is safe)."""
+    from urllib.parse import quote
+    return f"{undo['vid']};{undo['n']};{quote(str(undo['desc']), safe='')}"
 
 
 @app.get("/p/{pid}/cluster/{rid}/combo", response_class=HTMLResponse)
@@ -843,7 +871,12 @@ def cluster_label_combo(pid: int, rid: int, request: Request,
     db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note or None, source)
     if lab is None and previous is not None:
         db.delete_verdict(pid, previous["id"])
-    return _cluster_respond(request, pid, rid, show=show)
+    # Undo is offered only for a NEW pattern: a re-judgment replaces the
+    # previous verdict record, so there is no prior state left to restore.
+    undo = ({"vid": verdict_id, "n": len(alerts),
+             "desc": f"{uri} {target}".strip()}
+            if lab and previous is None else None)
+    return _cluster_respond(request, pid, rid, show=show, undo=undo)
 
 
 def _value_alerts_to_label(pid: int, rid: int, value: str, kind: str,
@@ -908,7 +941,9 @@ def cluster_label_value(pid: int, rid: int, request: Request,
     db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note or None, source)
     if lab is None and previous is not None:
         db.delete_verdict(pid, previous["id"])
-    return _cluster_respond(request, pid, rid, show=show)
+    undo = ({"vid": verdict_id, "n": len(alerts), "desc": value}
+            if lab and previous is None else None)
+    return _cluster_respond(request, pid, rid, show=show, undo=undo)
 
 
 @app.post("/p/{pid}/label-value")
@@ -952,7 +987,9 @@ def label_value_project(pid: int, request: Request,
     db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note or None, source)
     if lab is None and previous is not None:
         db.delete_verdict(pid, previous["id"])
-    return _redirect_back(request, f"/p/{pid}/judgments")
+    undo = ({"vid": verdict_id, "n": len(alerts), "desc": value}
+            if lab and previous is None else None)
+    return _redirect_back(request, f"/p/{pid}/judgments", undo)
 
 
 # -------------------------------------------------------------- hotspots
@@ -1025,7 +1062,7 @@ def _pivot_card(pid: int, value: str) -> dict | None:
 @app.get("/p/{pid}/explore", response_class=HTMLResponse)
 def explore(request: Request, pid: int, view: str = "pivot", dim: str = "target",
             q: str = "", threshold: int = 5, score: str = "", label: str = "",
-            limit: int = 100):
+            limit: int = 100, page: int = 1):
     """The same evidence from another angle: the raw request table, the
     pivot explorer, outliers, duplicates, and source-IP overview."""
     if view not in ("requests", "pivot", "outliers", "duplicates", "ips"):
@@ -1035,20 +1072,21 @@ def explore(request: Request, pid: int, view: str = "pivot", dim: str = "target"
     extra: dict = {"pivot": {"rows": [], "alerts": 0, "mass": 0,
                              "requests": 0, "blocked": 0},
                    "outliers": [], "dups": None, "ips": [],
-                   "rows": [], "total": 0}
+                   "rows": [], "total": 0, "page": 1, "pages": 1}
     if view == "requests":
         try:
-            rows, total = _request_rows(pid, score, label, q, limit)
+            rows, total, page, pages = _request_rows(pid, score, label, q,
+                                                     limit, page)
         except ValueError:
             # UX plan 0.4: never a 500, never a bare error page — re-render
             # the view with the syntax guidance inline, the analyst's other
             # filters preserved, and the invalid value echoed back.
-            rows, total = [], 0
+            rows, total, page, pages = [], 0, 1, 1
             extra["filter_error"] = (
                 f"Invalid score filter {score!r} — use ge:N (score at least N) "
                 "or N (exact score).")
         extra.update(rows=rows, total=total, score=score, label=label,
-                     limit=limit)
+                     limit=limit, page=page, pages=pages)
     elif view == "pivot":
         extra["pivot"] = analysis.pivot(pid, dim, q or None, threshold)
     elif view == "outliers":
@@ -1072,6 +1110,21 @@ def hunt_redirect(request: Request, pid: int):
     query = request.url.query
     target = f"/p/{pid}/explore" + (f"?{query}" if query else "")
     return RedirectResponse(target, status_code=302)
+
+
+# ----------------------------------------------------------- quick jump
+
+@app.get("/p/{pid}/search")
+def quick_search(request: Request, pid: int, q: str = ""):
+    """Quick-jump (Ctrl+K) backend: substring search across rules, requests,
+    and payload values. JSON for the palette; fewer than 2 characters
+    answers empty (no scan on every keystroke)."""
+    if db.get_project(pid) is None:
+        return HTMLResponse("Unknown project", status_code=404)
+    q = q.strip()
+    if len(q) < 2:
+        return {"q": q, "rules": [], "requests": [], "values": []}
+    return db.search_project(pid, q)
 
 
 # ------------------------------------------------------------- judgments
@@ -1098,5 +1151,20 @@ def verdict_delete(pid: int, vid: int, request: Request):
     """Withdraw a verdict pattern. The labels it applied stay operative, and
     the recorded judgment moves to the Deleted-verdicts ledger with its
     reason and the live count of what it left behind — nothing is orphaned."""
+    db.delete_verdict(pid, vid)
+    return _redirect_back(request, f"/p/{pid}/judgments")
+
+
+@app.post("/p/{pid}/judgments/{vid}/undo")
+def verdict_undo(pid: int, vid: int, request: Request):
+    """Undo a just-applied pattern verdict (the toast's Undo button):
+    clear the labels this verdict owns and withdraw the pattern.
+
+    Unlike plain withdrawal, undo removes the labels too — but only the
+    ones owned by this verdict (label_source = verdict:<id>). Explicit
+    judgments and other patterns' labels are never touched."""
+    if db.get_project(pid) is None:
+        return HTMLResponse("Unknown project", status_code=404)
+    db.clear_verdict_labels(pid, vid)
     db.delete_verdict(pid, vid)
     return _redirect_back(request, f"/p/{pid}/judgments")

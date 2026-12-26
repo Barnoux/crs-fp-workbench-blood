@@ -564,6 +564,46 @@ def delete_verdict(pid: int, vid: int):
                    (_now(), pid, vid))
 
 
+def clear_verdict_labels(pid: int, vid: int) -> int:
+    """Undo a pattern action: withdraw the labels this verdict applied.
+
+    Only alerts OWNED by this verdict (label_source = verdict:<id>) are
+    cleared — explicit judgments (NULL source) and other patterns' labels
+    are untouched, so undo can never erase a judgment it did not make."""
+    with get_db() as db:
+        cur = db.execute(
+            "UPDATE alerts SET label=NULL, label_note=NULL, label_source=NULL"
+            " WHERE project_id=? AND label_source=?",
+            (pid, f"verdict:{vid}"))
+        return cur.rowcount
+
+
+def search_project(pid: int, q: str, limit: int = 8) -> dict:
+    """Quick-jump (Ctrl+K) search across rules, requests, and payload values.
+
+    Substring match, LIKE wildcards in the query escaped. SQL-side scans keep
+    this fast on the full demo dataset (28k alerts) — no per-row Python."""
+    like = ("%" + q.replace("\\", "\\\\").replace("%", "\\%")
+            .replace("_", "\\_") + "%")
+    esc = " ESCAPE '\\'"
+    with get_db() as db:
+        rules = [dict(r) for r in db.execute(
+            "SELECT rule_id, msg FROM rules WHERE project_id=? AND "
+            f"(CAST(rule_id AS TEXT) LIKE ?{esc} OR msg LIKE ?{esc}) "
+            "ORDER BY rule_id LIMIT ?", (pid, like, like, limit))]
+        reqs = [dict(r) for r in db.execute(
+            "SELECT unique_id, uri, score_in FROM requests WHERE project_id=? AND "
+            f"(unique_id LIKE ?{esc} OR uri LIKE ?{esc}) "
+            "ORDER BY score_in DESC, id ASC LIMIT ?", (pid, like, like, limit))]
+        vals = [r["v"] for r in db.execute(
+            "SELECT v FROM ("
+            f"  SELECT full_value AS v FROM alerts WHERE project_id=? AND full_value LIKE ?{esc}"
+            f"  UNION SELECT matched_value AS v FROM alerts WHERE project_id=? AND matched_value LIKE ?{esc}"
+            ") WHERE v IS NOT NULL AND v <> '' LIMIT ?",
+            (pid, like, pid, like, limit))]
+    return {"rules": rules, "requests": reqs, "values": vals}
+
+
 def _now() -> str:
     from datetime import datetime, timezone
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")

@@ -64,6 +64,15 @@
     </tbody>
   </table>
   </div>
+  {% if total > limit %}
+  <p class="small" style="margin:8px 0 0">
+    Page {{ page }} of {{ pages }} — showing {{ (page - 1) * limit + 1 }}–{{ (page - 1) * limit + rows|length }}
+    of {{ total | num }} matching.
+    {% if page > 1 %}<a href="/p/{{ project.id }}/explore?view=requests&amp;score={{ score | urlencode }}&amp;label={{ label | urlencode }}&amp;q={{ q | urlencode }}&amp;threshold={{ threshold }}&amp;limit={{ limit }}&amp;page={{ page - 1 }}">← previous</a>{% endif %}
+    {% if page > 1 and page < pages %} · {% endif %}
+    {% if page < pages %}<a href="/p/{{ project.id }}/explore?view=requests&amp;score={{ score | urlencode }}&amp;label={{ label | urlencode }}&amp;q={{ q | urlencode }}&amp;threshold={{ threshold }}&amp;limit={{ limit }}&amp;page={{ page + 1 }}">next →</a>{% endif %}
+  </p>
+  {% endif %}
 </div>
 
 {% elif view == 'ips' %}

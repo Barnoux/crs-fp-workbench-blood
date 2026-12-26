@@ -73,6 +73,9 @@
   <p class="small">Identical alerts are grouped: they are one alert per <b>parameter instance</b>
   (e.g. a request submitting <span class="mono">ids[]</span> 9× produces 9 identical alerts —
   each one scores). ×N shows the instance count.</p>
+  <p class="small"><b>Keyboard:</b> Tab to a row, then <b>F</b> false positive ·
+    <b>T</b> true positive · <b>C</b> clear · <b>↑↓</b> move between rows — the same
+    per-group judgment as the row's form, without the mouse trips.</p>
   <div class="table-scroll">
   <table>
     <thead>
@@ -81,7 +84,7 @@
     </thead>
     <tbody>
     {% for a in evidence.score_breakdown %}
-    <tr>
+    <tr data-lg-row tabindex="0" title="Row focused: F = false positive, T = true positive, C = clear, ↑↓ = move">
       <td><a href="/p/{{ project.id }}/cluster/{{ a.rule_id }}"><b>{{ a.rule_id }}</b></a>{% if a.count > 1 %} <span class="badge pl">×{{ a.count }}</span>{% endif %}</td>
       <td>{{ a.msg[:80] }}</td>
       <td>{{ a.severity }}</td>

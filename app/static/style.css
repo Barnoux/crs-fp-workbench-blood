@@ -254,3 +254,35 @@ ol.questions li { margin-bottom: 4px; }
         line-height: 1; padding: 0 4px; border-radius: 4px; font-family: inherit; }
 .dz-x:hover { color: var(--red); }
 button:disabled { opacity: .5; cursor: not-allowed; }
+
+/* ---- quick jump (Ctrl+K) ------------------------------------------------ */
+.jump-btn { background: none; border: 1px solid #1d3a63; color: #cdd9ea;
+            border-radius: 6px; padding: 3px 10px; font-size: var(--fs-small);
+            cursor: pointer; font-family: inherit; }
+.jump-btn:hover { background: #1d3a63; }
+.jump-btn kbd { font-family: inherit; font-size: 11px; opacity: .75; }
+.jump-overlay { position: fixed; inset: 0; z-index: 900;
+                background: rgba(2, 6, 23, .45); display: flex;
+                align-items: flex-start; justify-content: center; padding-top: 12vh; }
+.jump-overlay[hidden] { display: none; }
+.jump-box { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+            width: min(640px, 92vw); max-height: 70vh; display: flex; flex-direction: column;
+            box-shadow: 0 16px 48px rgba(2, 6, 23, .35); padding: 12px; }
+.jump-box input { width: 100%; font-size: 15px; padding: 8px 10px; }
+.jump-results { overflow: auto; margin-top: 8px; }
+.jump-group { margin: 10px 0 2px; font-size: var(--fs-small); color: var(--muted);
+              text-transform: uppercase; letter-spacing: .04em; }
+a.jump-item { display: block; padding: 6px 8px; border-radius: 6px; color: var(--ink); }
+a.jump-item:hover, a.jump-item:focus-visible { background: var(--hover); text-decoration: none; }
+.jump-hint { margin: 8px 0 0; color: var(--muted); }
+
+/* ---- undo toast ---------------------------------------------------------- */
+.fpwb-toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+              z-index: 950; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+              background: var(--card); color: var(--ink); border: 1px solid var(--line);
+              border-radius: 8px; padding: 10px 14px;
+              box-shadow: 0 8px 28px rgba(2, 6, 23, .25);
+              font-size: 14px; max-width: min(720px, 94vw); }
+.fpwb-toast-x { background: none; border: 0; color: var(--muted); font-size: 16px;
+                cursor: pointer; padding: 0 2px; line-height: 1; font-family: inherit; }
+.fpwb-toast-x:hover { color: var(--red); }
