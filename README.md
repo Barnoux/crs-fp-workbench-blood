@@ -10,8 +10,10 @@ Core Rule Set](https://www.netnea.com/cms/apache-tutorial-8_handling-false-posit
 
 The current emphasis is on **evidence and judgment integrity**: alert-level
 labels, cross-rule pattern coverage, derived request verdicts, and custom-rule
-coverage. Broad labeling preserves existing judgments; exclusion costing,
-simulation, and export are roadmap items, not current features.
+coverage — carried through to **exclusion candidates** (each live
+false-positive pattern as the ModSecurity exclusion it implies, costed live
+from the analyst's own labels) and the **conf export**. Simulation and the
+remaining scope-ladder rungs are roadmap items, not current features.
 
 ## Log formats
 
@@ -61,7 +63,7 @@ Then click **"Load tutorial-8 demo"** on the home page. The demo dataset
 Run the tests:
 
 ```sh
-.venv/bin/python -m pytest tests/ -q     # 165 tests
+.venv/bin/python -m pytest tests/ -q     # 281 tests
 ```
 
 ## The workflow the app walks you through
@@ -71,19 +73,48 @@ Run the tests:
    the sum of its alert contributions (CRITICAL=5 / ERROR=4 / WARNING=3 / NOTICE=2)
    and refuses to trust data that doesn't reconstruct.
 2. **Overview** — score distribution (table + chart), threshold slider showing
-   blocked requests, label filter. Tutorial demo: 4,986 of 10,000 requests are
+   blocked requests, label filter. The chart shows the decision, not just the
+   data: the blocked side of the threshold is a shaded, labeled zone, and
+   every bar stacks the requests' analyst verdicts (confirmed clean / true
+   positives / partial / unreviewed / no-alerts, in the app's badge hues) —
+   the score where the clean traffic ends and the judged attacks begin is
+   visible at a glance. Each segment clicks through to exactly those
+   requests in Explore (score + verdict filter); the tooltip carries the
+   table's numbers (count, %, cumulative) and shows the hovered score's
+   whole verdict breakdown; colors follow the browser theme
+   live; an empty filter answers an inline message instead of an empty
+   chart. Bars auto-fit the gap between adjacent scores — a bar never
+   paints over its neighbor (close scores touch, histogram-style) — and
+   every segment is outlined, with true positives hatched, so the verdict
+   split survives color-blind viewing; the legend is a key, not a filter
+   (hiding a series would silently shorten the stacks). Dragging the
+   threshold slider moves the blocked zone and recomputes the blocked
+   count live, and the chart script is swap-safe, so the canvas keeps
+   rendering through every live filter change. The ordinate is logarithmic — the dominant low-score mass and the
+   thin attack tail both stay readable (the axis says "log scale", and the
+   table keeps the exact numbers). After the verdicts are done, the
+   **suppress confirmed-FP noise**
+   switch recomputes every score with its confirmed-FP alert points removed
+   — the distribution the exclusions would leave, with the still-blocked
+   count as the residual; the simulated table drops its drill links (they
+   filter raw scores) rather than point at the wrong requests.
+   Tutorial demo: 4,986 of 10,000 requests are
    blocked at the default threshold of 5.
 3. **Worklist** (the project home) — one queue answering "what needs my judgment
    next?", in two lenses: *by rule* (one cluster per rule, owed judgment first,
    then confirmed-FP tuning candidates, with FP / TP / unreviewed
    counts) and *by endpoint* ((endpoint, target) tuples ranked by alert mass,
-   blind spots first). Each cluster page exposes its payload, sub-split,
-   residual-rule, and rule-dependency evidence.
+   blind spots first). Each cluster page exposes its payload and sub-split
+   evidence and its rule dependencies; the summary states which rules stay
+   armed on the same requests if the cluster is excluded (residual detection).
 4. **Explore** — the nitty-gritty workbench (raw request table, pivot explorer,
    outliers, duplicates, source-IP overview):
    - *Request inspector*: score breakdown per alert **grouped by match** (identical
      alerts — one per parameter instance — collapse into a ×N row that still scores),
-     matched data highlighted in its full value, reconstructed parameter table
+     matched data highlighted in its full value, raw alert lines per group
+     (reconstructed in ModSecurity log order from the stored fields — the
+     untruncated [msg]/[data], severity, tags; the ingest keeps parsed fields,
+     not the original bytes), reconstructed parameter table
      (with per-parameter instance counts and the 921180 cross-link) and full
      urlencoded POST bodies, referer/UA/context.
    - *Sub-split patterns*: (URI, target) combos group by endpoint pattern —
@@ -92,7 +123,20 @@ Run the tests:
      Labeling a pattern row fills only its unreviewed alerts; the literal URI
      count and drill-down keep the grouped evidence inspectable.
    - *Payload hunt*: distinct values with counts (`0x034` × 4,646 ⇒ structural;
-     `union select * from users` ⇒ content — judgment required).
+     `union select * from users` ⇒ content — judgment required) and sample
+     request links per value, so a suspicious payload can be inspected in
+     its request without re-filtering. A REQUEST_BODY value lists the
+     parameters inside the body ("request body — parameters inside: `fields[]`,
+     `entities[]`") instead of "no parameter evidence" — and when a live
+     parameter verdict exists for one of them, the endpoint's (URI, body)
+     sub-split row states that it doesn't reach body alerts and points at
+     the combo label, the scope that does. A `TX:paramcounter_ARGS_NAMES:<p>`
+     value is shown as the repetition counter for parameter `<p>`, and when
+     a parameter verdict on `<p>` exists, one click applies that same
+     judgment to the counter. When the cluster carries several
+     parameter-name echoes, one bulk action labels them all — parameter-
+     scoped, no preselection, justification required, the preview shows
+     the whole batch's blast radius first.
    - *Outliers*: rare (rule, target) pairs where unusual FPs or real attacks hide.
    - *Duplicates*: two distinct multiplicity phenomena, both real WAF behaviour
      (never dropped — every alert counts toward the anomaly score):
@@ -102,21 +146,27 @@ Run the tests:
        one request (query string + body), cross-checked against rule 921180
        (the tutorial data has 76 such `keys` requests: `union select * from users`
        in the query, `union select from users` in the body).
-   - *Pivot explorer*: group alerts by any dimension, with substring filter.
+   - *Pivot explorer*: group alerts by any dimension, with substring filter —
+     each group links up to three sample requests so a pivot can be
+     inspected, not just counted.
 5. **Label** — **alerts are the judgment unit**: a verdict applies to the match
    groups you actually judged, never to the rest of the request. Label:
    - *per match group* (request inspector): one (rule, target, value) group at a
      time — labeling `fields[]` leaves `entities[]` on the same POST unreviewed
    - *per payload value* (one search term is legit, another is a probe) — with
      **two scopes**: *content* (the exact string) or, when the value is a
-     **parameter name** (ARGS_NAMES echo), *as parameter* — covering
+     **parameter name** (ARGS_NAMES echo), *whole parameter* — covering
      `ARGS:<name>` + `ARGS_NAMES:<name>`, i.e. the name AND its values, so
      FPing `fields[]` confirms the whole `fields[]` parameter
    - *per (URI, parameter) sub-split* (one endpoint's usage is benign, another's isn't)
-   - *whole request* — the convenience button when the entire request is
-     obviously legitimate (labels all its alerts)
+   - *per signature* (request inspector): one (rule, target, value) group and its
+     same-signature sibling requests, from a match group's drill-down — the broadest
+     action the inspector offers.
 
-   There is deliberately **no labeling by source IP**: an IP is not an identity
+   There is deliberately **no whole-request labeling**: a request's verdict is
+   derived (computed from its alert labels), never judged — the exclusion
+   candidates are built from alert/pattern labels. There is also deliberately
+   **no labeling by source IP**: an IP is not an identity
    (one NAT address can be ten laptops) and an IP-wide verdict is the broadest
    shortcut in the tool. The Source IPs hunt view is analytics only — its alerts
    are judged like everything else. (Legacy IP verdicts migrate to the
@@ -130,8 +180,14 @@ Run the tests:
    verdicts, and can be cleared or re-judged like any open alert — they are
    never silently rewritten.
    **Verdict patterns**: a payload/parameter/combo verdict records the judgment
-   about the *pattern*. With "all occurrences" (default), a new broad action fills
-   only matching **unreviewed** alerts under ANY rule. Re-judgment updates only
+   about the *pattern*. A cluster-scoped label confirms only what that cluster
+   shows; the row then displays the pattern's **open remainder** — "912 open
+   alerts remain across all rules" — with a **fill** action that confirms the
+   pattern's remaining occurrences, so the broad step is taken with the
+   evidence visible, never guessed at label time. The fill (like the "all
+   occurrences" checkbox, like every broad action) fills only matching
+   **unreviewed** alerts under ANY rule; it is safe by construction — explicit
+   judgments are never touched — and idempotent. Re-judgment updates only
    alerts owned by the previous pattern; clearing withdraws that pattern and
    removes only labels owned by it. Explicit judgments are preserved even when
    they carry the same label, because `alerts.label_source` records ownership.
@@ -139,7 +195,8 @@ Run the tests:
    ownership, while value only filters each action. Other alerts on the same
    requests stay unreviewed, so nothing is confirmed by inheritance. Cluster pages
    show cross-rule relations, the request inspector badges known payloads, and
-   **Judgments** lists live coverage.
+   **Judgments** lists live coverage — including each pattern's open matches,
+   with the same fill affordance on the ledger.
 6. **Review & correlate** — the Worklist's by-endpoint lens ranks endpoint/parameter
    tuples by alert mass and blind spots; **Coverage** shows custom-rule coverage;
    pivot and correlate views follow a payload, endpoint, parameter, combo, or
@@ -149,23 +206,72 @@ Run the tests:
    queryable and the alert labels it left behind remain operative. Clearing from
    a labeling form also withdraws the pattern, but removes only labels owned by
    that action; explicit Judgments-page withdrawal leaves those labels operative.
+8. **Write the exclusions** — the Judgments page's *Exclusion candidates* lens
+   turns each live false-positive pattern into the ModSecurity exclusion it
+   implies, **costed live from the analyst's own labels** before a single conf
+   line is written, and costed the way CRS decides: FP mass removed, requests
+   unblocked at the threshold, blocked attack requests that would slip below
+   the threshold once the scope's points come off (red — never written), TP
+   alerts silenced on requests that stay blocked (green — but the export
+   notes them), unreviewed alerts also matching the scope (amber — judge
+   them first or keep the narrow lines), and the other rules still firing on
+   the same requests (residual detection). Verdicts whose whole scope is one parameter fold into a
+   single **consolidated** parameter-scoped candidate, costed on the
+   *broader* scope's traffic — broadening is proposed only when it is
+   earned. The lens is also a **what-if workbench**: select candidates
+   (`?sel=`) and they are treated as written — every other candidate is
+   re-costed in the selection's margin (what writing it now would add,
+   given the already-silenced alerts), and the joint line costs the
+   composed set itself: deduped silencing, the real unblocked count, and
+   the attack requests the composition would let through that no single
+   member would — two individually-green exclusions can compose into an
+   attack that passes. The lens marks the greedy **next pick** (the
+   unselected green buying the most — marginal unblocked requests, then
+   FP mass) and carries the verified feeder-chain flags: covering a
+   feeder rule (921170 → 921180, `kb.FEEDERS`, chains proven against the
+   CRS source) silently disarms its dependents with no log evidence,
+   while covering only the dependent is contained — its feeder stays
+   armed. The conf itself is the engineer's to write.
+   **Export conf** writes the green candidates as a runtime-exclusion
+   file with justifications as audit comments (tutorial-8 placement: include
+   before the CRS include); held-back candidates are counted in the header,
+   never silently dropped. Directives target what the alerts actually hit:
+   a payload that only ever fired on `REQUEST_COOKIES` is scoped by the
+   observed cookie name (`SecRule REQUEST_COOKIES_NAMES "@streq …"`,
+   `ruleRemoveTargetById=…;REQUEST_COOKIES:<name>`, phase 1), never an ARGS
+   condition that cannot match. The Coverage page is the feedback half of
+   the same loop: it audits the deployed rules against the CRS evidence.
 
 ## Keyboard & speed
 
 - **Quick jump (Ctrl+K / Cmd+K)** — from any project page, search rule IDs,
   request URIs/unique IDs, and payload values; arrow keys navigate, Enter opens,
   Esc closes. The trigger button stays hidden without JavaScript.
-- **Request inspector keyboard labeling** — Tab to a score-breakdown row, then
-  **F** (false positive), **T** (true positive), **C** (clear), **↑↓** to move
-  between rows. The keys drive the row's own per-match-group form — the same
-  narrow judgment scope as the select + apply, without the mouse trips. Focus
-  returns to the same row after each in-place swap.
+- **Request inspector keyboard labeling** — with focus anywhere in a
+  score-breakdown row (the row, a link, a pivot value), **F** (false
+  positive), **T** (true positive), **C** (clear), **↑↓** move between rows.
+  A focused verdict select keeps all of its native keys — its type-ahead
+  letters must not apply verdicts by accident, so F/T/C wait until focus
+  leaves the select. The keys drive the row's own per-match-group form — the
+  same narrow judgment scope as the select + apply, without the mouse trips.
+  After each judgment, focus advances to the next unreviewed row.
+- **Cluster page keyboard labeling (assist mode)** — payload-hunt and
+  sub-split rows work the same way, except pattern verdicts require a
+  justification note, so **F**/**T**/**C** open the row's Label… form with
+  the verdict preselected and the cursor in the note field; type the
+  justification and press Enter to apply. **Esc** closes the form, **↑↓**
+  move between rows, and focus advances to the next row that still has
+  unreviewed alerts after each applied verdict.
 - **Undo toast** — applying a NEW payload/parameter/combo verdict pattern shows
   a brief "Verdict recorded … [Undo]" toast. Undo clears only the labels owned
   by that verdict and withdraws the pattern; explicit judgments are never
   touched. Re-judgments offer no undo (the previous verdict record is replaced,
   so no prior state exists to restore). Without JavaScript the same toast is
   rendered server-side from the redirect's one-time handoff params.
+  A pattern that matches **0 alerts anywhere** is still recorded but the toast
+  turns into a warning — "matched 0 alerts — check the value and scope"
+  (role=alert, Undo still offered): a dead pattern is almost always a typo'd
+  value or a mangled scope, not a judgment.
 - **Request list pagination** — Explore's request table pages through all
   matching requests (100 per page by default, `?limit=` overrides); out-of-range
   pages clamp into the valid range.
@@ -175,14 +281,16 @@ Run the tests:
 These design goals are retained for a future iteration. The current app has no
 routes, pages, or behavioral tests that present them as working features:
 
-- **Scope ladder and exclusion cost model** — candidate exclusions from narrow
-  per-(URI, parameter) removals to global rules, measured for FP benefit,
-  exposure, collateral, residual detection, paranoia level, and armed siblings.
+- **Remaining scope-ladder rungs** — the candidates lens costs
+  payload/parameter/endpoint candidates and one consolidation rung (verdicts
+  sharing a parameter → parameter scope). Remaining: rule-global candidates
+  with exposure measured across URIs, paranoia-level weighting, and
+  armed-sibling warnings carried from the cluster pages into the export.
 - **Simulation** — apply proposed exclusions and recompute the score
-  distribution without re-running traffic, including treatment-gap reporting.
-- **Export** — generate the exclusion configuration with justifications as
-  audit comments, using the tutorial's placement convention (runtime exclusions
-  before the CRS include, startup exclusions after).
+  distribution without re-running traffic, including treatment-gap reporting
+  (the candidates lens already computes the exact per-candidate blocking
+  outcome — requests unblocked, and blocked attack requests slipping below
+  the threshold; the aggregate before/after distribution is not recomputed).
 
 ## Data model
 
