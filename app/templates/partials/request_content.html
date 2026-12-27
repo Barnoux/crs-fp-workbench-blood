@@ -15,7 +15,7 @@
       <dt>Unique ID</dt><dd class="mono">{{ req.unique_id }}</dd>
       <dt>Score in / out</dt><dd><b>{{ req.score_in }}</b> / {{ req.score_out }}</dd>
       <dt>Status</dt><dd>{{ req.status }}</dd>
-      <dt>Time</dt><dd>{{ req.ts }}</dd>
+      <dt>Time</dt><dd>{{ req.ts | ts }}</dd>
       <dt>Client</dt><dd class="mono"><span data-pv-kind="ip" data-pv-value="{{ req.client_ip }}" title="Click for the pivot menu (correlate this IP / source-IP overview / copy)">{{ req.client_ip }}</span></dd>
       <dt>Referer</dt><dd class="mono">{{ req.referer }}</dd>
       <dt>User agent</dt><dd class="mono">{{ req.user_agent }}</dd>
@@ -26,75 +26,84 @@
   <div class="card">
     <h2>Analyst verdict</h2>
     {% if rstats.verdict == 'false-positive' %}<p><span class="badge l-fp">CONFIRMED CLEAN</span>
-      <span class="small">{{ rstats.total }}/{{ rstats.total }} alerts confirmed FP</span></p>
+      <span class="small">{{ rstats.total | num }}/{{ rstats.total | num }} alerts confirmed FP</span></p>
     {% elif rstats.verdict == 'partial' %}<p><span class="badge v-yellow">PARTIAL</span>
-      <span class="small">{{ rstats.fp }}/{{ rstats.total }} alerts confirmed FP,
-      {{ rstats.unreviewed }} unreviewed — label the remaining match groups below</span></p>
+      <span class="small">{{ rstats.fp | num }}/{{ rstats.total | num }} alerts confirmed FP,
+      {{ rstats.unreviewed | num }} unreviewed — label the remaining match groups below</span></p>
     {% elif rstats.verdict == 'true-positive' %}<p><span class="badge l-tp">TRUE POSITIVE</span></p>
     {% elif rstats.verdict == 'no-alerts' %}<p><span class="badge l-unrev">NO ALERTS</span></p>
     {% else %}<p><span class="badge l-unrev">UNREVIEWED</span>
-      <span class="small">{{ rstats.total }} alerts to judge</span></p>{% endif %}
+      <span class="small">{{ rstats.total | pc('alert') }} to judge</span></p>{% endif %}
     <p class="small"><b>Alerts are the judgment unit:</b> label one match group at a time in the
     score breakdown below — labeling one parameter does <u>not</u> confirm the others.
-    With propagation off, the form is the whole-request convenience (labels ALL of this request's alerts).
-    With propagation on, only matching open/owned alerts in the selected signature change.</p>
+    A request's verdict is derived from its alert labels, never judged directly.</p>
+    {% if sig_rule %}
     <form method="post" action="/p/{{ project.id }}/req/{{ req.unique_id }}/label" hx-post="/p/{{ project.id }}/req/{{ req.unique_id }}/label" hx-target="#request-content" hx-swap="outerHTML" hx-disabled-elt="find button">
       <input type="hidden" name="sig_rule" value="{{ sig_rule }}">
       <input type="hidden" name="sig_target" value="{{ sig_target }}">
       <input type="hidden" name="sig_value" value="{{ sig_value }}">
+      <p class="small"><b>Signature verdict</b> — rule {{ sig_rule }},
+      {{ sig_target }}{% if sig_value %}, value {{ sig_value }}{% endif %}: fills or clears
+      the matching alerts of this one signature on this request{% if siblings %} and its
+      <b>{{ siblings|length | pc('sibling request') }}</b>{% endif %}. Re-judgment and clear
+      affect only matching alerts owned by this signature, preserving explicit judgments
+      and other match groups.</p>
       <p>
         <label><input type="radio" name="label" value="false-positive"> false positive</label><br>
         <label><input type="radio" name="label" value="true-positive"> true positive</label><br>
         <label><input type="radio" name="label" value="none"> clear labels</label>
       </p>
-      <p><label>Justification / note<br><textarea name="note" placeholder="Why is this a false positive (or an attack)?"></textarea></label></p>
-      {% if siblings %}
-      <p>
-        <label><input type="checkbox" name="propagate" value="true">
-        Fill open matching alerts on this request and the <b>{{ siblings|length }}</b> sibling request(s)
-        with the same signature (rule {{ sig_rule }}, {{ sig_target }}{% if sig_value %}, value {{ sig_value }}{% endif %});
-        re-judgment and clear affect only matching alerts owned by this signature,
-        preserving explicit judgments and other match groups</label>
-      </p>
-      {% endif %}
+      <p><label>Justification / note (required for a verdict)<br><textarea name="note" placeholder="Why is this signature a false positive (or an attack)?"></textarea></label></p>
       <button type="submit">apply</button>
+      {# htmx resolves hx-disabled-elt from the TRIGGER: without this
+         button's own "closest button", the form's "find button" would
+         querySelector("button") from the button itself -> null -> the
+         request crashes before it is issued. #}
       <button type="submit" name="preview" value="true" class="btn-ghost"
               hx-post="/p/{{ project.id }}/req/{{ req.unique_id }}/label"
               hx-target="next .preview-result" hx-swap="innerHTML"
+              hx-disabled-elt="closest button"
               title="Show what this action would touch before applying it">preview</button>
       <div class="preview-result" role="status"></div>
     </form>
+    {% else %}
+    <p class="small">No signature selected. To judge one signature across its requests,
+    open a match group's <b>Target</b> drill-down in the score breakdown below; to judge
+    a single match group, use the row's own verdict form.</p>
+    {% endif %}
   </div>
 </div>
 
 <div class="card">
   <h2>Score breakdown — where {{ req.score_in }} points come from
-    <span class="small">{{ evidence.n_alerts }} alerts, collapsed into {{ evidence.score_breakdown|length }} match groups</span></h2>
+    <span class="small">{{ evidence.n_alerts | num }} alerts, collapsed into {{ evidence.score_breakdown|length | num }} match groups</span></h2>
   <p class="small">Identical alerts are grouped: they are one alert per <b>parameter instance</b>
   (e.g. a request submitting <span class="mono">ids[]</span> 9× produces 9 identical alerts —
   each one scores). ×N shows the instance count.</p>
-  <p class="small"><b>Keyboard:</b> Tab to a row, then <b>F</b> false positive ·
-    <b>T</b> true positive · <b>C</b> clear · <b>↑↓</b> move between rows — the same
-    per-group judgment as the row's form, without the mouse trips.</p>
+  <p class="small"><b>Keyboard:</b> with focus anywhere in a row (a focused select keeps its own keys), <b>F</b> false positive ·
+    <b>T</b> true positive · <b>C</b> clear · <b>↑↓</b> move between rows — after each
+    judgment, focus jumps to the next unreviewed row. The same per-group judgment
+    as the row's form, without reaching for the mouse.</p>
   <div class="table-scroll">
-  <table>
+  <table class="stick-end">
     <thead>
     <tr><th>Rule</th><th>Message</th><th>Severity</th><th class="num">Points</th>
         <th>Target</th><th>Match in context</th><th>Group verdict</th></tr>
     </thead>
     <tbody>
     {% for a in evidence.score_breakdown %}
-    <tr data-lg-row tabindex="0" title="Row focused: F = false positive, T = true positive, C = clear, ↑↓ = move">
+    <tr data-lg-row data-lg-label="{{ a.label or '' }}" tabindex="0"
+        title="Keyboard: F = false positive, T = true positive, C = clear, ↑↓ = move between rows">
       <td><a href="/p/{{ project.id }}/cluster/{{ a.rule_id }}"><b>{{ a.rule_id }}</b></a>{% if a.count > 1 %} <span class="badge pl">×{{ a.count }}</span>{% endif %}</td>
-      <td>{{ a.msg[:80] }}</td>
+      <td title="{{ a.msg }}">{{ a.msg[:50] }}{% if a.msg | length > 50 %}…{% endif %}</td>
       <td>{{ a.severity }}</td>
       <td class="num">{% if a.count > 1 %}{{ a.total_points }} <span class="small">({{ a.points }}×{{ a.count }})</span>{% else %}{{ a.points }}{% endif %}</td>
       <td class="mono"><a href="/p/{{ project.id }}/req/{{ req.unique_id }}?sig_rule={{ a.rule_id }}&sig_target={{ a.target | urlencode }}&sig_value={{ (a.full_value or a.matched_value or '') | urlencode }}" data-pv-kind="combo" data-pv-value="{{ uri_pat }}" data-pv-target="{{ a.target }}" data-pv-href="/p/{{ project.id }}/req/{{ req.unique_id }}?sig_rule={{ a.rule_id }}&amp;sig_target={{ a.target | urlencode }}&amp;sig_value={{ (a.full_value or a.matched_value or '') | urlencode }}" data-pv-label="Drill into same-signature siblings" title="Click for the pivot menu (or use the first item to drill into siblings)">{{ a.target }}</a></td>
       <td class="mono">
         {% if a.full_value and a.matched_value and a.matched_value|length > 0 and a.matched_value in a.full_value %}
-          <span data-pv-kind="value" data-pv-value="{{ a.full_value }}" title="Click for the pivot menu (explore / correlate / copy this payload)">{{ a.full_value | highlight(a.matched_value) }}</span>
-        {% elif a.full_value %}<span data-pv-kind="value" data-pv-value="{{ a.full_value }}">{{ a.full_value }}</span>
-        {% elif a.matched_value %}<span data-pv-kind="value" data-pv-value="{{ a.matched_value }}">matched: <mark>{{ a.matched_value }}</mark></span>{% endif %}
+          <span data-pv-kind="value" data-pv-value="{{ a.full_value }}" title="Click for the pivot menu (explore / correlate / copy this payload) — full value: {{ a.full_value }}">{{ a.full_value[:48] | highlight(a.matched_value) }}{% if a.full_value | length > 48 %}…{% endif %}</span>
+        {% elif a.full_value %}<span data-pv-kind="value" data-pv-value="{{ a.full_value }}" title="{{ a.full_value }}">{{ a.full_value[:48] }}{% if a.full_value | length > 48 %}…{% endif %}</span>
+        {% elif a.matched_value %}<span data-pv-kind="value" data-pv-value="{{ a.matched_value }}" title="{{ a.matched_value }}">matched: <mark>{{ a.matched_value[:48] }}</mark>{% if a.matched_value | length > 48 %}…{% endif %}</span>{% endif %}
       </td>
       <td>
         {% if a.label %}<span class="badge {{ 'l-fp' if a.label == 'false-positive' else 'l-tp' if a.label == 'true-positive' else 'l-unrev' }}">{{ a.label | verdict }}</span>{% endif %}
@@ -104,7 +113,7 @@
           <input type="hidden" name="target" value="{{ a.target }}">
           <input type="hidden" name="matched_value" value="{{ a.matched_value or '' }}">
           <input type="hidden" name="full_value" value="{{ a.full_value or '' }}">
-          <select name="label">
+          <select name="label" aria-label="Verdict">
             <option value="" selected>verdict…</option>
             <option value="false-positive">FP</option>
             <option value="true-positive">TP</option>
@@ -120,13 +129,28 @@
   </div>
 </div>
 
+{% if evidence.raw_lines %}
+<div class="card">
+  <h2>Raw alert lines <span class="small">reconstructed from the stored alert fields</span></h2>
+  <p class="small">One line per match group, in ModSecurity log order, with the fields the
+  workbench retains — the untruncated [msg] and [data], severity, tags, URI and unique id.
+  The ingest keeps parsed fields, not the original log bytes: [file], [line], [ver],
+  [hostname] and the engine's match message are not stored. A ×N badge marks identical
+  per-instance lines — one alert per parameter instance, each one scored.</p>
+  {% for r in evidence.raw_lines %}
+  {% if r.count > 1 %}<span class="badge v-yellow">×{{ r.count }} identical lines</span>{% endif %}
+  <pre class="config">{{ r.line }}</pre>
+  {% endfor %}
+</div>
+{% endif %}
+
 {% if evidence.params %}
 <div class="card">
   <h2>Reconstructed parameters <span class="small">(from alert evidence)</span></h2>
   <div class="table-scroll">
   <table>
     <thead>
-    <tr><th>Parameter</th><th class="num">Instances</th><th>Value(s)</th><th>Rules that fired</th></tr>
+    <tr><th>Parameter</th><th class="num">Instances</th><th>Values</th><th>Rules that fired</th></tr>
     </thead>
     <tbody>
     {% for p in evidence.params %}

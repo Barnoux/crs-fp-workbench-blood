@@ -67,6 +67,63 @@ def test_scroll_keeper_present(client_with_shared_demo):
     assert "htmx:afterSwap" in body
 
 
+class _PreviewButtonGuardParser(HTMLParser):
+    """htmx 1.9.12 resolves hx-disabled-elt from the TRIGGER element. A
+    button with its own hx-post inside a form guarded by
+    hx-disabled-elt="find button" inherits the form's selector and htmx
+    runs querySelector("button") FROM THE BUTTON ITSELF -> null -> htmx
+    crashes (getInternalData(null), TypeError reading 'htmx-internal-data')
+    BEFORE the request is issued — the preview silently does nothing in
+    the browser, and no server-side test can see it. Every such button
+    must carry its own hx-disabled-elt="closest button" (closest matches
+    the button itself), which also self-disables it during the preview."""
+
+    def __init__(self):
+        super().__init__()
+        self.in_guarded_form = False
+        self.unguarded = []      # hx-post URLs of buttons missing the guard
+        self.seen = 0            # hx-post buttons the parse actually covered
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "form":
+            self.in_guarded_form = a.get("hx-disabled-elt") == "find button"
+        elif tag == "button" and self.in_guarded_form and a.get("hx-post"):
+            self.seen += 1
+            if not (a.get("hx-disabled-elt") or "").startswith("closest "):
+                self.unguarded.append(a.get("hx-post"))
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.in_guarded_form = False
+
+
+def test_preview_buttons_survive_disabled_elt_resolution(client_with_demo):
+    """The htmx null-crash fires in the browser only — pinned at the markup
+    level: no preview button may inherit "find button" unguarded."""
+    import re
+
+    client, pid = client_with_demo
+    # a live pattern verdict renders the fill forms (their previews too)
+    assert client.post(f"/p/{pid}/cluster/942190/label-value",
+                       data={"value": "union select from users",
+                             "label": "false-positive", "note": "x"},
+                       follow_redirects=False).status_code == 303
+
+    parser = _PreviewButtonGuardParser()
+    parser.feed(client.get(f"/p/{pid}/cluster/942190").text)
+    listing = client.get(f"/p/{pid}/explore",
+                         params={"view": "requests", "score": "ge:93"})
+    match = re.search(rf'href="/p/{pid}/req/([A-Za-z0-9_-]+)"', listing.text)
+    assert match
+    parser.feed(client.get(f"/p/{pid}/req/{match.group(1)}").text)
+
+    # the parse covered the preview buttons (both cluster label forms and
+    # the request inspector's form)
+    assert parser.seen >= 3
+    assert parser.unguarded == []
+
+
 def test_inflight_feedback_present(client_with_shared_demo):
     """Applying a verdict answers instantly: a progress bar runs during htmx
     requests and every labeling form disables itself (no double submits)."""

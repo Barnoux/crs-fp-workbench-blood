@@ -44,9 +44,16 @@ def test_full_demo_flow(project_cleanup):
     assert r.status_code == 200
     assert "Score breakdown" in r.text
 
-    # label a request
-    r = client.post(f"/p/{pid}/req/{m.group(1)}/label",
-                   data={"label": "false-positive", "note": "install wizard"}, follow_redirects=False)
+    # label one signature on the request (there is no whole-request action)
+    from app import db
+    uid = m.group(1)
+    anchor = next(iter(db.request_alerts(pid, uid)))
+    r = client.post(f"/p/{pid}/req/{uid}/label",
+                    data={"label": "false-positive", "note": "install wizard",
+                          "sig_rule": str(anchor["rule_id"]),
+                          "sig_target": anchor["target"],
+                          "sig_value": anchor["full_value"] or anchor["matched_value"] or ""},
+                    follow_redirects=False)
     assert r.status_code == 303
 
     # label one precise combo through the current fine-grained route

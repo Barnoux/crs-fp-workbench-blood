@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}{{ message }} — CRS FP Workbench{% endblock %}
+{% block content %}
+<h1>{% if tone == 'ok' %}Preview{% else %}Something needs attention{% endif %}</h1>
+<div class="card">
+  {% if tone == 'ok' %}
+  <div class="ok" role="status">{{ message }}</div>
+  <p class="small">Nothing was labeled — this is the blast radius the action would touch.
+  Go back and press <b>apply</b> to record it.</p>
+  {% else %}
+  <p class="riskbox" role="alert">{{ message }}</p>
+  {% endif %}
+  <p>
+    {% if back %}<a class="btn" href="{{ back }}">{{ back_label }}</a>{% endif %}
+    <a class="btn btn-ghost" href="/">All projects</a>
+    {% if project %}<a class="btn btn-ghost" href="/p/{{ project.id }}">Project worklist</a>{% endif %}
+  </p>
+</div>
+{% endblock %}

@@ -9,8 +9,8 @@
 <div class="warn">
   <b>{{ alert() }} A custom rule covers what looks like a real attack.</b>
   {% for r in bad %}
-  Rule <b>{{ r.rule_id }}</b> fires on {{ r.tp_reqs }} request(s) whose CRS alerts
-  you labeled <b>true positive</b> ({{ r.tp_alerts }} alert(s)). If that rule carries an
+  Rule <b>{{ r.rule_id }}</b> fires on {{ r.tp_reqs | pc('request') }} whose CRS alerts
+  you labeled <b>true positive</b> ({{ r.tp_alerts | pc('alert') }}). If that rule carries an
   exclusion action, it is silencing live attacks — the rule is wrong.
   {% endfor %}
 </div>
@@ -41,23 +41,23 @@ tune. See also the <a href="/p/{{ project.id }}?lens=endpoints">worklist</a>.</p
         {% else %}
         <span class="badge v-green" title="Fires only on FP-confirmed or clean traffic">clean traffic</span>
         {% endif %}
-        {% if r.tp_alerts %}<br><span class="small">{{ r.tp_alerts }} TP-labeled CRS alert(s) on its requests</span>{% endif %}
-        {% if r.blocked_reqs %}<br><span class="small">{{ r.blocked_reqs }} request(s) blocked at {{ threshold }}, unjudged</span>{% endif %}
+        {% if r.tp_alerts %}<br><span class="small">{{ r.tp_alerts | pc('TP-labeled CRS alert') }} on its requests</span>{% endif %}
+        {% if r.blocked_reqs %}<br><span class="small">{{ r.blocked_reqs | pc('request') }} blocked at {{ threshold }}, unjudged</span>{% endif %}
       </td>
-      <td>{{ r.msg[:70] }}</td>
+      <td title="{{ r.msg }}">{{ r.msg[:70] }}{% if r.msg | length > 70 %}…{% endif %}</td>
       <td class="small">{{ r.severity }} <span class="small">(0 points — never blocks)</span></td>
       <td class="num">{{ r.alerts | num }}</td>
       <td class="num">{{ r.reqs | num }}</td>
       <td class="small">
-        {{ r.tp_reqs }} TP
-        {% if r.blocked_reqs %}, {{ r.blocked_reqs }} blocked{% endif %}
+        {{ r.tp_reqs | num }} TP
+        {% if r.blocked_reqs %}, {{ r.blocked_reqs | num }} blocked{% endif %}
         {% if r.verdict == 'green' %}— benign traffic only{% endif %}
       </td>
       <td>
         {% for e in r.endpoints %}
-        <div class="mono small">{{ e.endpoint }} <span class="small">×{{ e.alerts }}</span>
+        <div class="mono small">{{ e.endpoint }} <span class="small">×{{ e.alerts | num }}</span>
           {% if e.crs_alerts %}
-          <span class="badge v-red" title="CRS still raises {{ e.crs_alerts }} alert(s) on {{ e.crs_reqs }} request(s) of this endpoint">CRS still fires: {{ e.crs_alerts }}</span>
+          <span class="badge v-red" title="CRS still raises {{ e.crs_alerts | pc('alert') }} on {{ e.crs_reqs | pc('request') }} of this endpoint">CRS still fires: {{ e.crs_alerts | num }}</span>
           {% else %}
           <span class="badge v-green" title="CRS is quiet on this endpoint">CRS quiet</span>
           {% endif %}
@@ -97,11 +97,11 @@ what they cover.</p></div>
       <td class="mono">{{ g.endpoint }}</td>
       <td class="num">{{ g.alerts | num }}</td>
       <td class="num">{{ g.mass | num }}</td>
-      <td class="num">{% if g.covered_mass %}{{ g.covered_mass }}{% else %}0{% endif %}</td>
-      <td class="num">{{ g.covered_tuples }}/{{ g.tuples }}</td>
+      <td class="num">{% if g.covered_mass %}{{ g.covered_mass | num }}{% else %}0{% endif %}</td>
+      <td class="num">{{ g.covered_tuples | num }}/{{ g.tuples | num }}</td>
       <td class="small mono">
         {% for t, m in g.top_tuples[:6] %}
-        {{ t }} <span class="badge l-unrev">{{ m }} pts</span>{{ ", " if not loop.last }}
+        {{ t }} <span class="badge l-unrev">{{ m | num }} pts</span>{{ ", " if not loop.last }}
         {% endfor %}
         {% if g.top_tuples | length > 6 %}+ {{ g.top_tuples | length - 6 }} more{% endif %}
       </td>

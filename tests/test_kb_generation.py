@@ -193,3 +193,16 @@ def test_generator_main_write_mode_uses_generated_target(tmp_path, monkeypatch, 
     assert written["path"] == Path(__file__).resolve().parents[1] / "app" / "kb_generated.py"
     assert "RULES: dict[int, dict]" in written["text"]
     assert "rules ->" in capsys.readouterr().out
+
+
+def test_feeders_map_names_rules_the_generated_layer_knows():
+    """kb.FEEDERS is hand-curated — every feeder and dependent it names
+    must exist in the generated facts. A rule the current CRS source
+    doesn't contain would be a typo or a chain gone stale (e.g. the
+    http:bl family, dropped after CRS 3.3.x, must not be listed)."""
+    from app import kb, kb_generated
+
+    for feeder, dependents in kb.FEEDERS.items():
+        assert feeder in kb_generated.RULES, feeder
+        for d in dependents:
+            assert d in kb_generated.RULES, d

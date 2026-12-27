@@ -14,7 +14,7 @@ traffic of the app you pick.</p>
   {% for host, n in apps %}
   <p><label><input type="radio" name="app_host" value="{{ host }}"
       {% if loop.first %}checked{% endif %}>
-    <code>{{ host }}</code> — {{ n }} requests in the log</label></p>
+    <code>{{ host }}</code> — {{ n | pc('request') }} in the log</label></p>
   {% endfor %}
   <button type="submit">Create project for this app</button>
 </form>

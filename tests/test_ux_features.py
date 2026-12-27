@@ -66,7 +66,7 @@ def test_quickjump_markup_and_scripts_present(client_with_shared_demo):
     assert 'id="fpwb-jump-btn"' in body          # trigger (hidden until JS runs)
     assert 'id="fpwb-jump"' in body              # dialog overlay
     assert 'role="dialog"' in body
-    for script in ("quickjump.js", "requestkeys.js", "undo.js"):
+    for script in ("quickjump.js", "labelkeys.js", "undo.js"):
         assert f"/static/{script}" in body
 
 
@@ -76,7 +76,7 @@ def test_new_static_scripts_served():
     from app.main import app
 
     client = TestClient(app)
-    for name in ("quickjump.js", "requestkeys.js", "undo.js"):
+    for name in ("quickjump.js", "labelkeys.js", "undo.js"):
         r = client.get(f"/static/{name}")
         assert r.status_code == 200
         assert "javascript" in r.headers["content-type"]
@@ -145,10 +145,25 @@ def test_request_page_rows_carry_keyboard_markers(client_with_shared_demo):
     r = client.get(f"/p/{pid}/req/{uid}")
     assert r.status_code == 200
     assert "data-lg-row" in r.text
-    assert 'data-lg-row tabindex="0"' in r.text
-    # the hint tells the analyst the keys exist
+    assert 'data-lg-row data-lg-label="' in r.text   # judged state for focus advance
+    assert 'tabindex="0"' in r.text
+    # the hint tells the analyst the keys exist and that focus advances
     assert "F</b> false positive" in r.text
     assert "T</b> true positive" in r.text
+    assert "next unreviewed row" in r.text
+
+
+def test_cluster_page_rows_carry_keyboard_markers(client_with_shared_demo):
+    """Cluster payload / sub-split rows carry the assist-mode markers: the
+    keys open the Label… form (pattern verdicts require a justification)."""
+    client, pid = client_with_shared_demo
+    r = client.get(f"/p/{pid}/cluster/942100")
+    assert r.status_code == 200
+    assert "data-kb-row" in r.text
+    assert 'data-kb-open="' in r.text
+    assert 'tabindex="0"' in r.text
+    assert "verdict preselected" in r.text      # the hint explains assist mode
+    assert "/static/labelkeys.js" in r.text
 
 
 # ------------------------------------------------------------- undo toast

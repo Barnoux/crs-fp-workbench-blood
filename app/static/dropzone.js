@@ -92,8 +92,14 @@
         return r.text().then(function (html) {
           var doc = new DOMParser().parseFromString(html, "text/html");
           var src = doc.querySelector("main") || doc.body;
-          document.querySelector("main").innerHTML = src.innerHTML;
+          var main = document.querySelector("main");
+          main.innerHTML = src.innerHTML;
           if (doc.title) document.title = doc.title;
+          // Keyboard continuity: the swapped-in content (e.g. the Caddy
+          // app picker) receives focus so Tab continues inside it — the
+          // same contract as the htmx focus keeper in base.html.
+          main.setAttribute("tabindex", "-1");
+          main.focus({ preventScroll: true });
           btn.disabled = files.length === 0;
           btn.textContent = "Ingest & verify";
         });
@@ -101,7 +107,7 @@
       .catch(function () {
         var main = document.querySelector("main");
         main.insertAdjacentHTML("afterbegin",
-          '<p class="riskbox">Upload failed (network error) — nothing was created. ' +
+          '<p class="riskbox" role="alert">Upload failed (network error) — nothing was created. ' +
           'Try again.</p>');
         btn.disabled = files.length === 0;
         btn.textContent = "Ingest & verify";

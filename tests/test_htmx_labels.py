@@ -46,18 +46,24 @@ def test_htmx_request_verdict_returns_partial(client_with_demo):
     r = client.get(f"/p/{pid}/explore", params={"view": "requests", "score": "ge:171"})
     import re
     uid = re.search(r'href="/p/%d/req/([A-Za-z0-9_-]+)"' % pid, r.text).group(1)
+    from app import db
+    anchor = next(iter(db.request_alerts(pid, uid)))
     r = client.post(f"/p/{pid}/req/{uid}/label",
-                    data={"label": "false-positive", "note": "install wizard"},
+                    data={"label": "false-positive", "note": "install wizard",
+                          "sig_rule": str(anchor["rule_id"]),
+                          "sig_target": anchor["target"],
+                          "sig_value": anchor["full_value"] or anchor["matched_value"] or ""},
                     headers={"HX-Request": "true"})
     assert r.status_code == 200
     assert '<div id="request-content">' in r.text
-    assert "CONFIRMED CLEAN" in r.text          # whole-request convenience labeled all alerts
+    assert 'name="sig_rule"' in r.text          # the signature context survives the swap
+    assert '<span class="badge l-fp"' in r.text  # the judged signature shows its FP verdict
 
 
 def test_label_request_propagates_to_signature_siblings(client_with_demo):
-    """Whole-request label with propagate: the SAME (rule, target, value)
-    group on each sibling request is confirmed — the sibling's other alerts
-    are never touched by the propagation."""
+    """Signature-scoped verdict: the SAME (rule, target, value) group on each
+    sibling request is confirmed — the sibling's other alerts are never
+    touched by the propagation."""
     from app import analysis, db
 
     client, pid = client_with_demo
@@ -71,7 +77,7 @@ def test_label_request_propagates_to_signature_siblings(client_with_demo):
                                            "ARGS:keys", "union select from users")
     r = client.post(f"/p/{pid}/req/{anchor['unique_id']}/label",
                     data={"label": "false-positive", "note": "owner search",
-                          "propagate": "true", "sig_rule": "942100",
+                          "sig_rule": "942100",
                           "sig_target": "ARGS:keys",
                           "sig_value": "union select from users"},
                     headers={"HX-Request": "true"})

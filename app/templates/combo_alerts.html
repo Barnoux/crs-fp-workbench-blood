@@ -8,7 +8,7 @@
 </p>
 <div class="card">
   <h2 class="mono">{{ uri }} × {{ target }}</h2>
-  <p class="small">{{ alerts | length }} alert(s) on {{ n_requests }} request(s)
+  <p class="small">{{ alerts | length | pc('alert') }} on {{ n_requests | pc('request') }}
     {% if is_pattern %}— pattern row: the literal URIs below are what the
     <span class="mono">{id}</span> collapse grouped together. Inspect any payload
     before judging the whole group.{% endif %}</p>

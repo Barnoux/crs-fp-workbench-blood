@@ -28,6 +28,8 @@
     overlay.hidden = false;
     input.value = "";
     results.textContent = "";
+    var s0 = document.getElementById("fpwb-jump-status");
+    if (s0) s0.textContent = "";
     input.focus();
   }
   function close() {
@@ -94,11 +96,20 @@
       p.textContent = "No matches.";
       results.appendChild(p);
     }
+    // Announce the result count to screen readers (the links are focusable
+    // but their arrival is silent without this atomic status message).
+    var st = document.getElementById("fpwb-jump-status");
+    if (st) st.textContent = n ? n + (n === 1 ? " match" : " matches") : "No matches.";
   }
 
   function search() {
     var q = input.value.trim();
-    if (q.length < 2) { results.textContent = ""; return; }
+    if (q.length < 2) {
+      results.textContent = "";
+      var st = document.getElementById("fpwb-jump-status");
+      if (st) st.textContent = "";
+      return;
+    }
     var mine = ++seq;
     fetch(path() + "/search?q=" + encodeURIComponent(q))
       .then(function (r) { return r.json(); })

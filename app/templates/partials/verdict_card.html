@@ -13,7 +13,7 @@
     <span class="small">{{ 'parameter' if pivot_card.verdict.kind == 'param' else 'payload' }} pattern —
       covers <b>{{ pivot_card.verdict.coverage.alerts | num }}</b> alerts on
       <b>{{ pivot_card.verdict.coverage.requests | num }}</b> requests across
-      <b>{{ pivot_card.verdict.coverage.rules | length }}</b> rule(s)</span>
+      <b>{{ pivot_card.verdict.coverage.rules | length | pc('rule') }}</b></span>
   </p>
   {% if pivot_card.verdict.note %}<p class="small"><b>Justification:</b> {{ pivot_card.verdict.note }}</p>{% endif %}
   <div class="filterbar">
@@ -27,11 +27,12 @@
           <option value="true-positive">TP</option>
         </select>
       </label>
-      <input type="text" name="note" value="{{ pivot_card.verdict.note or '' }}" placeholder="justification (required for FP/TP)" style="width:240px">
+      <input type="text" name="note" aria-label="Justification" value="{{ pivot_card.verdict.note or '' }}" placeholder="justification (required for FP/TP)" style="width:240px">
       <button type="submit" class="btn-sm">apply</button>
       <button type="submit" name="preview" value="true" class="btn-ghost btn-sm"
               hx-post="/p/{{ project.id }}/label-value"
               hx-target="next .preview-result" hx-swap="innerHTML"
+              hx-disabled-elt="closest button"
               title="Show what this action would touch before applying it">preview</button>
       <div class="preview-result" role="status"></div>
     </form>
@@ -58,7 +59,7 @@
           <option value="true-positive">TP</option>
         </select>
       </label>
-      <input type="text" name="note" placeholder="justification (required for FP/TP)" style="width:240px">
+      <input type="text" name="note" aria-label="Justification" placeholder="justification (required for FP/TP)" style="width:240px">
       {% if pivot_card.is_param %}
       <label class="small" title="Scope the verdict to the whole parameter: ARGS:{{ pivot_card.value }} + ARGS_NAMES:{{ pivot_card.value }} — the name echo AND its value alerts"><input type="checkbox" name="as_param" value="true"> as parameter</label>
       {% endif %}
@@ -66,6 +67,7 @@
       <button type="submit" name="preview" value="true" class="btn-ghost btn-sm"
               hx-post="/p/{{ project.id }}/label-value"
               hx-target="next .preview-result" hx-swap="innerHTML"
+              hx-disabled-elt="closest button"
               title="Show what this action would touch before applying it">preview</button>
       <div class="preview-result" role="status"></div>
     </div>

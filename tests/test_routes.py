@@ -29,9 +29,11 @@ def test_overview_and_requests_filter_by_derived_verdict(labeling_client):
     from app import db
 
     # u1: TP; u2: one FP plus one open alert = partial; u3: fully FP.
-    assert client.post(f"/p/{pid}/req/u1/label",
-                       data={"label": "true-positive", "note": "attack"},
-                       follow_redirects=False).status_code == 303
+    assert client.post(
+        f"/p/{pid}/req/u1/label-group",
+        data={"rule_id": "942460", "target": "ARGS:x", "matched_value": "a",
+              "full_value": "alpha", "label": "true-positive", "note": "attack"},
+        follow_redirects=False).status_code == 303
     _, extra = _record("u2", rule_id=920273, uri="/api/ciphers/00000000-0000-0000-0000-000000000001",
                        target="ARGS:other", value="other")
     db.insert_dataset(pid, [], [extra])
@@ -41,9 +43,11 @@ def test_overview_and_requests_filter_by_derived_verdict(labeling_client):
               "full_value": "alpha", "label": "false-positive", "note": "benign"},
         follow_redirects=False,
     ).status_code == 303
-    assert client.post(f"/p/{pid}/req/u3/label",
-                       data={"label": "false-positive", "note": "benign"},
-                       follow_redirects=False).status_code == 303
+    assert client.post(
+        f"/p/{pid}/req/u3/label-group",
+        data={"rule_id": "942431", "target": "ARGS:x", "matched_value": "a",
+              "full_value": "alpha", "label": "false-positive", "note": "benign"},
+        follow_redirects=False).status_code == 303
     request4, alert4 = _record("u4")
     db.insert_dataset(pid, [request4], [alert4])  # u4 stays unreviewed
 
@@ -101,7 +105,9 @@ def test_request_htmx_label_refreshes_nav_counters(labeling_client):
     client, pid = labeling_client
 
     response = client.post(f"/p/{pid}/req/u1/label",
-                           data={"label": "false-positive", "note": "benign"},
+                           data={"label": "false-positive", "note": "benign",
+                                 "sig_rule": "942460", "sig_target": "ARGS:x",
+                                 "sig_value": "alpha"},
                            headers={"HX-Request": "true"})
 
     assert response.status_code == 200
@@ -116,14 +122,12 @@ def test_signature_context_survives_htmx_and_plain_redirects(labeling_client):
 
     sig = {"sig_rule": "942460", "sig_target": "ARGS:x", "sig_value": "alpha"}
     page = client.get(f"/p/{pid}/req/u1", params=sig)
-    assert 'name="propagate"' in page.text
+    assert 'name="sig_rule" value="942460"' in page.text
 
     htmx = client.post(f"/p/{pid}/req/u1/label",
-                       data={"label": "false-positive", "note": "benign",
-                             "propagate": "true", **sig},
+                       data={"label": "false-positive", "note": "benign", **sig},
                        headers={"HX-Request": "true"})
     assert htmx.status_code == 200
-    assert 'name="propagate"' in htmx.text
     assert 'name="sig_rule" value="942460"' in htmx.text
     assert 'name="sig_target" value="ARGS:x"' in htmx.text
 
@@ -133,8 +137,8 @@ def test_signature_context_survives_htmx_and_plain_redirects(labeling_client):
                               "label": "false-positive", "note": "benign"},
                         headers={"HX-Request": "true"})
     assert group.status_code == 200
-    assert 'name="propagate"' in group.text
     assert 'name="sig_rule" value="942460"' in group.text
+    assert 'name="sig_target" value="ARGS:x"' in group.text
 
     plain = client.post(f"/p/{pid}/req/u1/label",
                         data={"label": "false-positive", "note": "benign", **sig},
@@ -210,7 +214,7 @@ def test_missing_signature_uri_returns_400_without_mutation(labeling_client):
 
     response = client.post(
         f"/p/{pid}/req/u1/label",
-        data={"label": "false-positive", "note": "missing evidence", "propagate": "true",
+        data={"label": "false-positive", "note": "missing evidence",
               "sig_rule": "942460", "sig_target": "ARGS:x", "sig_value": "alpha"},
         follow_redirects=False)
 
@@ -219,6 +223,8 @@ def test_missing_signature_uri_returns_400_without_mutation(labeling_client):
 
 
 def test_explore_validates_view_and_dimension(labeling_client):
+    """A mistyped/bookmarked view or dimension falls back to the default
+    with an inline notice — never a bare error page (UX plan 0.4 standard)."""
     client, pid = labeling_client
 
     valid = client.get(f"/p/{pid}/explore", params={"view": "pivot", "dim": "target"})
@@ -227,8 +233,11 @@ def test_explore_validates_view_and_dimension(labeling_client):
                              params={"view": "pivot", "dim": "bogus"})
 
     assert valid.status_code == 200
-    assert unknown_view.status_code == 400
-    assert unknown_dim.status_code == 400
+    assert unknown_view.status_code == 200
+    assert "Unknown explore view" in unknown_view.text
+    assert 'class="topnav"' in unknown_view.text     # rendered inside the shell
+    assert unknown_dim.status_code == 200
+    assert "Unknown pivot dimension" in unknown_dim.text
 
 
 def test_explore_bad_score_filter_rerenders_with_guidance(labeling_client):

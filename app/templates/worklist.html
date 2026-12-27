@@ -5,7 +5,7 @@
 <h1>Worklist <span class="small">what needs your judgment next</span></h1>
 
 {% if verify.mismatches %}
-<div class="warn"><b>Warning:</b> {{ verify.mismatches }} of {{ verify.checked }} requests do
+<div class="warn"><b>Warning:</b> {{ verify.mismatches | num }} of {{ verify.checked | num }} requests do
 not reconstruct from their alerts. Analysis may be unreliable — check the log format
 (see <a href="/p/{{ project.id }}/overview">Overview</a>).</div>
 {% endif %}
@@ -38,7 +38,7 @@ not reconstruct from their alerts. Analysis may be unreliable — check the log 
 {% if next_up %}
 <p class="small"><b>Tuning candidates</b> — rules carrying confirmed-FP mass:
 {% for c in next_up %}<a href="/p/{{ project.id }}/cluster/{{ c.rule_id }}"><b>{{ c.rule_id }}</b></a>
-<span class="small">({{ c.n_fp }} FP alerts, {{ c.mass_fp }} pts){{ ", " if not loop.last }}</span>{% endfor %}.
+<span class="small">({{ c.n_fp | pc('FP alert') }}, {{ c.mass_fp | num }} pts){{ ", " if not loop.last }}</span>{% endfor %}.
 Open a cluster to hunt its evidence and scope the exclusion as narrowly as possible.</p>
 {% endif %}
 
@@ -57,19 +57,19 @@ Open a cluster to hunt its evidence and scope the exclusion as narrowly as possi
   {% for c in clusters %}
   <tr>
     <td><a href="/p/{{ project.id }}/cluster/{{ c.rule_id }}"><b>{{ c.rule_id }}</b></a></td>
-    <td><a href="/p/{{ project.id }}/cluster/{{ c.rule_id }}">{{ c.msg[:70] }}</a></td>
+    <td><a href="/p/{{ project.id }}/cluster/{{ c.rule_id }}" title="{{ c.msg }}">{{ c.msg[:70] }}</a></td>
     <td class="num">{% if c.pl %}<span class="badge pl">PL{{ c.pl }}</span>{% endif %}</td>
     <td class="mono">{{ c.attack_class }}</td>
     <td class="num">{{ c.n | num }}</td>
     <td class="num">{{ c.mass | num }}</td>
     <td class="num">{{ '%.1f'|format(100 * c.mass / total_mass) if total_mass else '0.0' }}%</td>
     <td class="num">{{ c.reqs | num }}</td>
-    <td class="num">{{ c.n_uris }}</td>
-    <td class="num">{{ c.n_targets }}</td>
+    <td class="num">{{ c.n_uris | num }}</td>
+    <td class="num">{{ c.n_targets | num }}</td>
     <td>
-      <span class="badge l-fp">{{ c.n_fp }}</span>
-      {% if c.n_tp %}<span class="badge l-tp">{{ c.n_tp }}</span>{% endif %}
-      <span class="badge l-unrev">{{ c.n_unreviewed }}</span>
+      <span class="badge l-fp">{{ c.n_fp | num }}</span>
+      {% if c.n_tp %}<span class="badge l-tp">{{ c.n_tp | num }}</span>{% endif %}
+      <span class="badge l-unrev">{{ c.n_unreviewed | num }}</span>
     </td>
     <td class="small">
       {% if c.n_unreviewed %}{{ c.mass_unreviewed | num }} pts unreviewed — judgment owed
@@ -91,7 +91,7 @@ Open a cluster to hunt its evidence and scope the exclusion as narrowly as possi
   <b>{{ alert() }} Your own rule covers what looks like a real attack.</b>
   {% for g in bad %}
   On <span class="mono">{{ g.endpoint }}</span>, your custom rule fires on requests
-  carrying <b>{{ g.tp_alerts }} TP-labeled CRS alert(s)</b> — if that rule
+  carrying <b>{{ g.tp_alerts | pc('TP-labeled CRS alert') }}</b> — if that rule
   excludes anything, it is a live blind spot. See
   <a href="/p/{{ project.id }}/coverage">Coverage</a>.{% if not loop.last %}<br>{% endif %}
   {% endfor %}
@@ -104,10 +104,10 @@ Open a cluster to hunt its evidence and scope the exclusion as narrowly as possi
   <b>{{ alert() }} Blocked by the WAF but not yet reviewed — blind spots.</b>
   {% for r in blind[:10] %}
   <span class="mono">{{ r.uri }}</span>{% if r.target %} <span class="mono">{{ r.target }}</span>{% endif %}
-  — {{ r.blocked_unrev }} blocked request(s) with unreviewed alerts
+  — {{ r.blocked_unrev | pc('blocked request') }} with unreviewed alerts
   (<a href="/p/{{ project.id }}/cluster/{{ r.rules[0][0] }}/combo?uri={{ r.uri | urlencode }}&amp;target={{ r.target | urlencode }}">review</a>){% if not loop.last %}<br>{% endif %}
   {% endfor %}
-  {% if blind | length > 10 %}<br>… and {{ blind | length - 10 }} more — the table below is the full queue.{% endif %}
+  {% if blind | length > 10 %}<br>… and {{ (blind | length - 10) | num }} more — the table below is the full queue.{% endif %}
 </div>
 {% endif %}
 
@@ -136,23 +136,23 @@ in the WAF conf.</p>
       <td class="mono">{% if r.target %}{{ r.target }}{% else %}<i>(no variable)</i>{% endif %}</td>
       <td class="mono small">{% for v, n in r.top_values %}<span data-pv-kind="value" data-pv-value="{{ v }}" title="Click for the pivot menu (explore / correlate / copy this payload)">{{ v[:60] }}{% if v | length > 60 %}…{% endif %} <span class="badge cls">×{{ n }}</span></span>{% if not loop.last %}<br>{% endif %}{% else %}<i>no payload captured</i>{% endfor %}</td>
       <td>{% if r.blocked_unrev %}<span class="badge l-blocked" title="Blocked by the WAF with unreviewed CRS alerts — blind spot">{{ alert() }} blind spot</span>
-          {% elif r.n_unrev %}<span class="badge l-unrev" title="{{ r.n_unrev }} alert(s) not yet judged">work</span>
+          {% elif r.n_unrev %}<span class="badge l-unrev" title="{{ r.n_unrev | pc('alert') }} not yet judged">work</span>
           {% elif r.blocked_tp %}<span class="badge v-green" title="Blocked and judged true-positive — the WAF stopped a real attack, normal behavior">ok — blocked TP</span>
           {% else %}<span class="badge v-green" title="Fully labeled — the verdicts carry the judgment; no custom-rule coverage needed">ok</span>{% endif %}</td>
       <td class="num">{{ r.alerts | num }}</td>
       <td class="num">{{ r.mass | num }}</td>
-      <td class="num">{% if r.mass_fp %}<span class="badge l-fp">{{ r.mass_fp }}</span>{% else %}0{% endif %}</td>
+      <td class="num">{% if r.mass_fp %}<span class="badge l-fp">{{ r.mass_fp | num }}</span>{% else %}0{% endif %}</td>
       <td class="num">{{ r.reqs | num }}</td>
-      <td class="num">{% if r.blocked_unrev %}<span class="badge l-blocked" title="{{ r.blocked_unrev }} of these blocked requests still have unreviewed alerts">{{ alert() }} {{ r.blocked }} ({{ r.blocked_unrev }} unrev)</span>{% elif r.blocked %}{{ r.blocked }}{% else %}0{% endif %}</td>
+      <td class="num">{% if r.blocked_unrev %}<span class="badge l-blocked" title="{{ r.blocked_unrev | num }} of these blocked requests still have unreviewed alerts">{{ alert() }} {{ r.blocked | num }} ({{ r.blocked_unrev | num }} unrev)</span>{% elif r.blocked %}{{ r.blocked | num }}{% else %}0{% endif %}</td>
       <td class="small">{% for rid, n in r.rules[:6] %}<a href="/p/{{ project.id }}/cluster/{{ rid }}">{{ rid }}</a>{% if n > 1 %} <span class="badge pl">×{{ n }}</span>{% endif %}{{ ", " if not loop.last }}{% endfor %}{% if r.rules | length > 6 %} +{{ r.rules | length - 6 }} more{% endif %}</td>
       <td>
-        {% if r.labels['false-positive'] %}<span class="badge l-fp">FP {{ r.labels['false-positive'] }}</span>{% endif %}
-        {% if r.labels['true-positive'] %}<span class="badge l-tp">TP {{ r.labels['true-positive'] }}</span>{% endif %}
-        {% if r.labels.unreviewed %}<span class="badge l-unrev">unrev {{ r.labels.unreviewed }}</span>{% endif %}
+        {% if r.labels['false-positive'] %}<span class="badge l-fp">FP {{ r.labels['false-positive'] | num }}</span>{% endif %}
+        {% if r.labels['true-positive'] %}<span class="badge l-tp">TP {{ r.labels['true-positive'] | num }}</span>{% endif %}
+        {% if r.labels.unreviewed %}<span class="badge l-unrev">unrev {{ r.labels.unreviewed | num }}</span>{% endif %}
       </td>
       <td>
         {% if r.covered_by %}
-        <span class="badge v-green" title="Your rule(s) {{ r.covered_by | join(', ') }} fire on this endpoint">covered: {{ r.covered_by | join(', ') }}</span>
+        <span class="badge v-green" title="Your rules {{ r.covered_by | join(', ') }} fire on this endpoint">covered: {{ r.covered_by | join(', ') }}</span>
         {% elif r.full %}
         <span class="badge cls" title="Fully labeled already — coverage not needed">not covered</span>
         {% else %}
@@ -165,8 +165,8 @@ in the WAF conf.</p>
   </table>
   </div>
   {% if rows | length > 40 %}
-  <p class="small">{% if show == 'all' %}showing all {{ rows | length }} tuples{% else %}+ {{ rows | length - 40 }} lighter tuples not shown —
-    <a href="/p/{{ project.id }}?lens=endpoints&amp;show=all&amp;threshold={{ threshold }}">show all {{ rows | length }}</a>{% endif %}</p>
+  <p class="small">{% if show == 'all' %}showing all {{ rows | length | num }} tuples{% else %}+ {{ (rows | length - 40) | num }} lighter tuples not shown —
+    <a href="/p/{{ project.id }}?lens=endpoints&amp;show=all&amp;threshold={{ threshold }}">show all {{ rows | length | num }}</a>{% endif %}</p>
   {% endif %}
 </div>
 {% endif %}

@@ -2,6 +2,8 @@
 <div id="explore-content">
 <h1>Explore <span class="small">the same evidence from another angle</span></h1>
 
+{% if notice %}<div class="warn" role="status">{{ notice }}</div>{% endif %}
+
 <div class="filterbar card">
   {% set view_names = {'requests': 'Requests', 'pivot': 'Pivot', 'outliers': 'Outliers', 'duplicates': 'Duplicates', 'ips': 'Source IPs'} %}
   <details class="dropdown">
@@ -23,7 +25,7 @@
   <div class="filterbar">
     <form method="get" action="/p/{{ project.id }}/explore">
       <input type="hidden" name="view" value="requests">
-      <label>Score <input type="text" name="score" value="{{ score }}" placeholder="171 or ge:100" style="width:110px"></label>
+      <label>Score <input type="text" name="score" value="{{ score }}" placeholder="e.g. ge:100 or 5" style="width:110px"></label>
       <label>Verdict
         <select name="label">
           <option value="">any</option>
@@ -58,7 +60,7 @@
         {% else %}<span class="badge l-unrev">unreviewed</span>{% endif %}
       </td>
       <td class="mono"><a href="/p/{{ project.id }}/req/{{ r.unique_id }}">{{ r.unique_id }}</a></td>
-      <td class="small">{{ r.ts }}</td>
+      <td class="small">{{ r.ts | ts }}</td>
     </tr>
     {% endfor %}
     </tbody>
@@ -66,11 +68,23 @@
   </div>
   {% if total > limit %}
   <p class="small" style="margin:8px 0 0">
-    Page {{ page }} of {{ pages }} — showing {{ (page - 1) * limit + 1 }}–{{ (page - 1) * limit + rows|length }}
+    Page {{ page | num }} of {{ pages | num }} — showing {{ ((page - 1) * limit + 1) | num }}–{{ ((page - 1) * limit + (rows | length)) | num }}
     of {{ total | num }} matching.
     {% if page > 1 %}<a href="/p/{{ project.id }}/explore?view=requests&amp;score={{ score | urlencode }}&amp;label={{ label | urlencode }}&amp;q={{ q | urlencode }}&amp;threshold={{ threshold }}&amp;limit={{ limit }}&amp;page={{ page - 1 }}">← previous</a>{% endif %}
     {% if page > 1 and page < pages %} · {% endif %}
     {% if page < pages %}<a href="/p/{{ project.id }}/explore?view=requests&amp;score={{ score | urlencode }}&amp;label={{ label | urlencode }}&amp;q={{ q | urlencode }}&amp;threshold={{ threshold }}&amp;limit={{ limit }}&amp;page={{ page + 1 }}">next →</a>{% endif %}
+    <form method="get" action="/p/{{ project.id }}/explore" class="inline" style="margin-left:8px">
+      <input type="hidden" name="view" value="requests">
+      <input type="hidden" name="score" value="{{ score }}">
+      <input type="hidden" name="label" value="{{ label }}">
+      <input type="hidden" name="q" value="{{ q }}">
+      <input type="hidden" name="threshold" value="{{ threshold }}">
+      <input type="hidden" name="limit" value="{{ limit }}">
+      <label>jump to page
+        <input type="number" name="page" value="{{ page }}" min="1" max="{{ pages }}" style="width:74px">
+      </label>
+      <button type="submit" class="btn-sm">Go</button>
+    </form>
   </p>
   {% endif %}
 </div>
@@ -94,16 +108,16 @@
     {% for s in ips %}
     <tr>
       <td class="mono"><b><span data-pv-kind="ip" data-pv-value="{{ s.ip }}" title="Click for the pivot menu (source-IP overview / correlate / copy)">{{ s.ip }}</span></b></td>
-      <td class="num">{{ s.requests }}</td>
-      <td class="num">{{ s.alerts }}</td>
-      <td class="num">{{ s.score_mass }}</td>
-      <td class="num">{{ s.blocked }}</td>
+      <td class="num">{{ s.requests | num }}</td>
+      <td class="num">{{ s.alerts | num }}</td>
+      <td class="num">{{ s.score_mass | num }}</td>
+      <td class="num">{{ s.blocked | num }}</td>
       <td>
-        {% if s.labels.get('false-positive') %}<span class="badge l-fp">clean {{ s.labels.get('false-positive') }}</span>{% endif %}
-        {% if s.labels.get('partial') %}<span class="badge v-yellow">partial {{ s.labels.get('partial') }}</span>{% endif %}
-        {% if s.labels.get('true-positive') %}<span class="badge l-tp">TP {{ s.labels.get('true-positive') }}</span>{% endif %}
-        {% if s.labels.get('unreviewed') %}<span class="badge l-unrev">unrev {{ s.labels.get('unreviewed') }}</span>{% endif %}
-        {% if s.labels.get('no-alerts') %}<span class="badge l-unrev">no-alerts {{ s.labels.get('no-alerts') }}</span>{% endif %}
+        {% if s.labels.get('false-positive') %}<span class="badge l-fp">clean {{ s.labels.get('false-positive') | num }}</span>{% endif %}
+        {% if s.labels.get('partial') %}<span class="badge v-yellow">partial {{ s.labels.get('partial') | num }}</span>{% endif %}
+        {% if s.labels.get('true-positive') %}<span class="badge l-tp">TP {{ s.labels.get('true-positive') | num }}</span>{% endif %}
+        {% if s.labels.get('unreviewed') %}<span class="badge l-unrev">unrev {{ s.labels.get('unreviewed') | num }}</span>{% endif %}
+        {% if s.labels.get('no-alerts') %}<span class="badge l-unrev">no-alerts {{ s.labels.get('no-alerts') | num }}</span>{% endif %}
       </td>
     </tr>
     {% endfor %}
@@ -131,10 +145,10 @@
     <tr>
       <td><a href="/p/{{ project.id }}/cluster/{{ d.rule_id }}">{{ d.rule_id }}</a></td>
       <td class="mono"><span data-pv-kind="target" data-pv-value="{{ d.target }}" title="Click for the pivot menu (explore / correlate this target / copy)">{{ d.target }}</span></td>
-      <td class="num">{{ d.groups }}</td>
-      <td class="num">{{ d.requests }}</td>
+      <td class="num">{{ d.groups | num }}</td>
+      <td class="num">{{ d.requests | num }}</td>
       <td class="num">×{{ d.max_instances }}</td>
-      <td class="num">{{ d.alerts }}</td>
+      <td class="num">{{ d.alerts | num }}</td>
     </tr>
     {% endfor %}
     </tbody>
@@ -161,9 +175,9 @@
     {% for d in dups.hpp %}
     <tr>
       <td class="mono">{{ d.param }}</td>
-      <td class="num">{{ d.requests }}</td>
+      <td class="num">{{ d.requests | num }}</td>
       <td class="mono small">{% for v in d['values'] %}{{ v[:60] }}{% if not loop.last %} · {% endif %}{% endfor %}</td>
-      <td class="num">{% if d.hpp_rule_requests %}<span class="badge l-tp">{{ d.hpp_rule_requests }} req</span>
+      <td class="num">{% if d.hpp_rule_requests %}<span class="badge l-tp">{{ d.hpp_rule_requests | pc('request') }}</span>
           {% else %}<span class="badge l-unrev">no</span>{% endif %}</td>
     </tr>
     {% endfor %}
@@ -188,9 +202,9 @@
     {% for o in outliers %}
     <tr>
       <td><a href="/p/{{ project.id }}/cluster/{{ o.rule_id }}"><b>{{ o.rule_id }}</b></a></td>
-      <td>{{ o.msg[:60] }}</td>
+      <td title="{{ o.msg }}">{{ o.msg[:50] }}{% if o.msg | length > 50 %}…{% endif %}</td>
       <td class="mono"><span data-pv-kind="target" data-pv-value="{{ o.target }}" title="Click for the pivot menu (explore / correlate this target / copy)">{{ o.target }}</span></td>
-      <td class="num">{{ o.count }}</td>
+      <td class="num">{{ o.count | num }}</td>
       <td class="mono"><span data-pv-kind="uri" data-pv-value="{{ o.uri }}" title="Click for the pivot menu (correlate this endpoint / explore / copy)">{{ o.uri[:80] }}</span></td>
       <td class="mono">{% if o.full_value %}<span data-pv-kind="value" data-pv-value="{{ o.full_value }}" title="Click for the pivot menu (explore / correlate / copy this value)">{{ o.full_value[:80] }}</span>{% endif %}</td>
       <td><a href="/p/{{ project.id }}/req/{{ o.unique_id }}">inspect</a></td>
@@ -212,7 +226,7 @@
       </select>
     </label>
     <label>Filter <input type="text" name="q" value="{{ q }}" placeholder="substring: uri, msg, value…" style="width:240px"></label>
-    <button type="submit">Pivot</button>
+    <button type="submit">Apply</button>
   </form>
   {% if dim_help %}<p class="small" style="margin:8px 0 0">{{ dim_help }}</p>{% endif %}
 </div>
@@ -220,7 +234,7 @@
 {% include "partials/verdict_card.html" %}
 
 <div class="card">
-  <h2>{{ dims.get(dim, ('Grouping',))[0] }} — {{ pivot.rows | length }} group{{ '' if pivot.rows | length == 1 else 's' }}</h2>
+  <h2>{{ dims.get(dim, ('Grouping',))[0] }} — {{ pivot.rows | length | pc('group') }}</h2>
   <p class="small">{{ pivot.alerts | num }} alerts ·
     {{ pivot.mass | num }} score mass ·
     {{ pivot.requests | num }} requests ·
@@ -245,17 +259,17 @@
         {% elif dim == 'value' %}<span data-pv-kind="value" data-pv-value="{{ row.key }}" title="Click for the pivot menu (explore / correlate / copy this value)">{{ row.key[:120] }}</span>
         {% else %}{{ row.key[:120] }}{% endif %}</td>
       <td class="small">{% for rid, n in row.rules[:5] %}<a href="/p/{{ project.id }}/cluster/{{ rid }}">{{ rid }}</a>{% if n > 1 %} <span class="badge pl">×{{ n }}</span>{% endif %}{{ ", " if not loop.last }}{% endfor %}{% if row.rules | length > 5 %} +{{ row.rules | length - 5 }}{% endif %}</td>
-      <td class="num">{{ row.n }}</td>
-      <td class="num">{{ row.mass }}</td>
-      <td class="num">{% if row.mass_fp %}<span class="badge l-fp">{{ row.mass_fp }}</span>{% else %}0{% endif %}</td>
-      <td class="num">{{ row.reqs }}</td>
-      <td class="num">{% if row.blocked %}{{ row.blocked }}{% else %}0{% endif %}</td>
+      <td class="num">{{ row.n | num }}</td>
+      <td class="num">{{ row.mass | num }}</td>
+      <td class="num">{% if row.mass_fp %}<span class="badge l-fp">{{ row.mass_fp | num }}</span>{% else %}0{% endif %}</td>
+      <td class="num">{{ row.reqs | num }}</td>
+      <td class="num">{% if row.blocked %}{{ row.blocked | num }}{% else %}0{% endif %}</td>
       <td>
-        {% if row.labels.get('false-positive') %}<span class="badge l-fp">FP {{ row.labels.get('false-positive') }}</span>{% endif %}
-        {% if row.labels.get('true-positive') %}<span class="badge l-tp">TP {{ row.labels.get('true-positive') }}</span>{% endif %}
-        {% if row.labels.get('unreviewed') %}<span class="badge l-unrev">unrev {{ row.labels.get('unreviewed') }}</span>{% endif %}
+        {% if row.labels.get('false-positive') %}<span class="badge l-fp">FP {{ row.labels.get('false-positive') | num }}</span>{% endif %}
+        {% if row.labels.get('true-positive') %}<span class="badge l-tp">TP {{ row.labels.get('true-positive') | num }}</span>{% endif %}
+        {% if row.labels.get('unreviewed') %}<span class="badge l-unrev">unrev {{ row.labels.get('unreviewed') | num }}</span>{% endif %}
       </td>
-      <td><a href="/p/{{ project.id }}/req/{{ row.sample }}">inspect</a></td>
+      <td class="mono small">{% for s in row.samples %}<a href="/p/{{ project.id }}/req/{{ s }}" title="Inspect this matching request">{{ s }}</a>{{ ", " if not loop.last }}{% endfor %}{% if row.reqs > (row.samples | length) %} <span class="small">+{{ (row.reqs - (row.samples | length)) | num }} more</span>{% endif %}</td>
     </tr>
     {% endfor %}
     </tbody>

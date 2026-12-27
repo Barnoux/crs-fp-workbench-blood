@@ -220,7 +220,7 @@ def test_signature_propagation_preserves_sibling_judgments(labeling_client):
 
     response = client.post(
         f"/p/{pid}/req/u1/label",
-        data={"label": "false-positive", "note": "anchor judgment", "propagate": "true",
+        data={"label": "false-positive", "note": "anchor judgment",
               "sig_rule": "942460", "sig_target": TARGET, "sig_value": VALUE},
         follow_redirects=False)
 
@@ -242,7 +242,7 @@ def test_signature_clear_propagates_and_preserves_different_judgments(labeling_c
 
     request4, alert4 = _record("u4")
     db.insert_dataset(pid, [request4], [alert4])
-    data = {"label": "false-positive", "note": "anchor", "propagate": "true",
+    data = {"label": "false-positive", "note": "anchor",
             "sig_rule": "942460", "sig_target": TARGET, "sig_value": VALUE}
     assert client.post(f"/p/{pid}/req/u1/label", data=data,
                        follow_redirects=False).status_code == 303
@@ -264,7 +264,7 @@ def test_signature_clear_preserves_same_label_explicit_judgment(labeling_client)
 
     request4, alert4 = _record("u4")
     db.insert_dataset(pid, [request4], [alert4])
-    data = {"label": "false-positive", "note": "anchor", "propagate": "true",
+    data = {"label": "false-positive", "note": "anchor",
             "sig_rule": "942460", "sig_target": TARGET, "sig_value": VALUE}
     assert client.post(f"/p/{pid}/req/u1/label", data=data,
                        follow_redirects=False).status_code == 303
@@ -303,11 +303,15 @@ def test_request_routes_derive_verdicts_and_reject_unknown_ones(labeling_client)
     client, pid = labeling_client
     from app import analysis
 
-    tp = client.post(f"/p/{pid}/req/u1/label",
-                     data={"label": "true-positive", "note": "attack"},
+    tp = client.post(f"/p/{pid}/req/u1/label-group",
+                     data={"rule_id": "942460", "target": TARGET,
+                           "matched_value": "a", "full_value": VALUE,
+                           "label": "true-positive", "note": "attack"},
                      follow_redirects=False)
-    fp = client.post(f"/p/{pid}/req/u2/label",
-                     data={"label": "false-positive", "note": "benign"},
+    fp = client.post(f"/p/{pid}/req/u2/label-group",
+                     data={"rule_id": "942460", "target": TARGET,
+                           "matched_value": "a", "full_value": VALUE,
+                           "label": "false-positive", "note": "benign"},
                      follow_redirects=False)
     unknown = client.post(f"/p/{pid}/req/u3/label",
                           data={"label": "suspicious", "note": "retired verdict"},
@@ -324,26 +328,31 @@ def test_request_routes_derive_verdicts_and_reject_unknown_ones(labeling_client)
 def test_request_label_normalizes_an_empty_note(labeling_client):
     client, pid = labeling_client
 
-    response = client.post(f"/p/{pid}/req/u1/label",
-                           data={"label": "false-positive", "note": ""},
+    response = client.post(f"/p/{pid}/req/u1/label-group",
+                           data={"rule_id": "942460", "target": TARGET,
+                                 "matched_value": "a", "full_value": VALUE,
+                                 "label": "false-positive", "note": ""},
                            follow_redirects=False)
 
     assert response.status_code == 303
     assert _alert(pid, "u1")["label_note"] is None
 
 
-def test_signature_context_without_propagate_does_not_label_siblings(labeling_client):
+def test_request_label_without_signature_is_rejected_without_mutation(labeling_client):
+    """There is deliberately no whole-request action: a post without a selected
+    signature is rejected visibly and labels nothing — alerts are the judgment
+    unit, and a request's verdict is derived, never judged."""
     client, pid = labeling_client
+    from app import db
 
     response = client.post(
         f"/p/{pid}/req/u1/label",
-        data={"label": "false-positive", "note": "anchor only",
-              "sig_rule": "942460", "sig_target": TARGET, "sig_value": VALUE},
+        data={"label": "false-positive", "note": "whole request"},
         follow_redirects=False)
 
-    assert response.status_code == 303
-    assert _alert(pid, "u1")["label"] == "false-positive"
-    assert _alert(pid, "u2")["label"] is None
+    assert response.status_code == 400
+    assert "No signature selected" in response.text
+    assert all(a["label"] is None for a in db.alerts_iter(pid))
 
 
 def test_incomplete_signature_target_returns_400_without_mutation(labeling_client):
@@ -356,7 +365,7 @@ def test_incomplete_signature_target_returns_400_without_mutation(labeling_clien
 
     response = client.post(
         f"/p/{pid}/req/u1/label",
-        data={"label": "false-positive", "note": "anchor only", "propagate": "true",
+        data={"label": "false-positive", "note": "anchor only",
               "sig_rule": "942460", "sig_target": "", "sig_value": ""},
         follow_redirects=False)
 
@@ -374,7 +383,7 @@ def test_signature_without_value_filter_labels_all_values_with_provenance(labeli
 
     response = client.post(
         f"/p/{pid}/req/u1/label",
-        data={"label": "false-positive", "note": "benign", "propagate": "true",
+        data={"label": "false-positive", "note": "benign",
               "sig_rule": "942460", "sig_target": TARGET, "sig_value": ""},
         follow_redirects=False)
 
@@ -399,7 +408,7 @@ def test_signature_propagation_scopes_anchor_to_matching_alerts(labeling_client)
 
     response = client.post(
         f"/p/{pid}/req/u1/label",
-        data={"label": "false-positive", "note": "signature", "propagate": "true",
+        data={"label": "false-positive", "note": "signature",
               "sig_rule": "942460", "sig_target": TARGET, "sig_value": VALUE},
         follow_redirects=False)
 
@@ -415,7 +424,7 @@ def test_signature_clear_preserves_other_anchor_judgments(labeling_client):
 
     _, other = _record("u1", rule_id=920273, target="ARGS:other", value="other")
     db.insert_dataset(pid, [], [other])
-    data = {"label": "false-positive", "note": "signature", "propagate": "true",
+    data = {"label": "false-positive", "note": "signature",
             "sig_rule": "942460", "sig_target": TARGET, "sig_value": VALUE}
     assert client.post(f"/p/{pid}/req/u1/label", data=data,
                        follow_redirects=False).status_code == 303
@@ -439,7 +448,7 @@ def test_signature_value_scope_can_be_narrowed_then_cleared(labeling_client):
 
     _, beta = _record("u2", value="beta")
     db.insert_dataset(pid, [], [beta])
-    broad = {"label": "false-positive", "note": "broad", "propagate": "true",
+    broad = {"label": "false-positive", "note": "broad",
              "sig_rule": "942460", "sig_target": TARGET, "sig_value": ""}
     assert client.post(f"/p/{pid}/req/u1/label", data=broad,
                        follow_redirects=False).status_code == 303
@@ -476,7 +485,7 @@ def test_unknown_signature_anchor_returns_400_without_mutation(labeling_client):
 
     response = client.post(
         f"/p/{pid}/req/u1/label",
-        data={"label": "false-positive", "note": "bad signature", "propagate": "true",
+        data={"label": "false-positive", "note": "bad signature",
               "sig_rule": "999999", "sig_target": TARGET, "sig_value": VALUE},
         follow_redirects=False)
 
@@ -495,7 +504,7 @@ def test_empty_full_value_uses_matched_value_for_signature(labeling_client):
 
     response = client.post(
         f"/p/{pid}/req/u1/label",
-        data={"label": "false-positive", "note": "matched evidence", "propagate": "true",
+        data={"label": "false-positive", "note": "matched evidence",
               "sig_rule": "920273", "sig_target": "ARGS:empty", "sig_value": "x"},
         follow_redirects=False)
 
@@ -556,7 +565,7 @@ def test_pattern_verdicts_require_a_justification(labeling_client):
 
     # signature propagation, no note -> 400
     r = client.post(f"/p/{pid}/req/u1/label",
-                    data={"label": "false-positive", "propagate": "true",
+                    data={"label": "false-positive",
                           "sig_rule": "942460", "sig_target": TARGET},
                     follow_redirects=False)
     assert r.status_code == 400
@@ -608,46 +617,62 @@ def test_broad_action_preview_reports_blast_radius_without_mutating(labeling_cli
     r = client.post(f"/p/{pid}/cluster/942460/label-value",
                     data={"value": VALUE, "label": "false-positive",
                           "apply_matches": "true", "preview": "true"},
+                    headers={"HX-Request": "true"},
                     follow_redirects=False)
     assert r.status_code == 200
     assert "Would label" in r.text
-    assert "<b>3</b> alerts" in r.text
-    assert "<b>3</b> requests" in r.text
-    assert "<b>2</b> rules" in r.text
+    assert "<b>3 alerts</b>" in r.text
+    assert "<b>3 requests</b>" in r.text
+    assert "<b>2 rules</b>" in r.text
+
+    # the no-JS path: a plain POST gets a full page inside the app shell
+    # with a way back — never a bare fragment dead end
+    r = client.post(f"/p/{pid}/cluster/942460/label-value",
+                    data={"value": VALUE, "label": "false-positive",
+                          "apply_matches": "true", "preview": "true"},
+                    follow_redirects=False)
+    assert r.status_code == 200
+    assert "Would label 3 alerts" in r.text
+    assert "<topnav" in r.text or 'class="topnav"' in r.text
+    assert "Back to the form" in r.text
 
     # same form without all-occurrences: this rule's carriers only (u1+u2)
     r = client.post(f"/p/{pid}/cluster/942460/label-value",
                     data={"value": VALUE, "label": "false-positive",
                           "preview": "true"},
+                    headers={"HX-Request": "true"},
                     follow_redirects=False)
-    assert "<b>2</b> alerts" in r.text
-    assert "<b>1</b> rule" in r.text
+    assert "<b>2 alerts</b>" in r.text
+    assert "<b>1 rule</b>" in r.text
 
     # combo row preview (one literal URI -> the explicit selection)
     r = client.post(f"/p/{pid}/cluster/942460/label-combo",
                     data={"uri": URI_ONE, "target": TARGET,
                           "label": "false-positive", "preview": "true"},
+                    headers={"HX-Request": "true"},
                     follow_redirects=False)
     assert r.status_code == 200
-    assert "<b>2</b> alerts" in r.text
+    assert "<b>2 alerts</b>" in r.text
 
     # signature propagation preview: the anchor u1 + sibling u2
     r = client.post(f"/p/{pid}/req/u1/label",
-                    data={"label": "false-positive", "propagate": "true",
+                    data={"label": "false-positive",
                           "sig_rule": "942460", "sig_target": TARGET,
                           "sig_value": VALUE, "preview": "true"},
+                    headers={"HX-Request": "true"},
                     follow_redirects=False)
     assert r.status_code == 200
-    assert "<b>2</b> alerts" in r.text
-    assert "<b>2</b> requests" in r.text
+    assert "<b>2 alerts</b>" in r.text
+    assert "<b>2 requests</b>" in r.text
 
     # project-scoped value verdict preview (the pivot-card flow)
     r = client.post(f"/p/{pid}/label-value",
                     data={"value": VALUE, "label": "false-positive",
                           "preview": "true"},
+                    headers={"HX-Request": "true"},
                     follow_redirects=False)
     assert r.status_code == 200
-    assert "<b>3</b> alerts" in r.text
+    assert "<b>3 alerts</b>" in r.text
 
     # nothing was mutated by any of the previews
     assert db.verdicts(pid) == []
@@ -664,8 +689,9 @@ def test_preview_count_matches_what_the_apply_path_labels(labeling_client):
     data = {"value": VALUE, "label": "false-positive",
             "apply_matches": "true", "note": "structural"}
     r = client.post(f"/p/{pid}/cluster/942460/label-value",
-                    data={**data, "preview": "true"}, follow_redirects=False)
-    assert "<b>3</b> alerts" in r.text
+                    data={**data, "preview": "true"},
+                    headers={"HX-Request": "true"}, follow_redirects=False)
+    assert "<b>3 alerts</b>" in r.text
 
     r = client.post(f"/p/{pid}/cluster/942460/label-value",
                     data=data, follow_redirects=False)
@@ -675,20 +701,15 @@ def test_preview_count_matches_what_the_apply_path_labels(labeling_client):
 
 
 def test_precise_labels_stay_note_optional(labeling_client):
-    """Documented policy (UX plan 0.3): the precise judgment units — one match
-    group on one request, or a whole-request label without propagation — remain
-    note-optional. Only pattern/broad actions require the justification."""
+    """Documented policy (UX plan 0.3): the precise judgment unit — one match
+    group on one request — remains note-optional. Pattern/broad actions
+    (including signature propagation) require the justification."""
     client, pid = labeling_client
 
     r = client.post(f"/p/{pid}/req/u1/label-group",
                     data={"rule_id": "942460", "target": TARGET,
                           "matched_value": "a", "full_value": VALUE,
                           "label": "false-positive"},
-                    follow_redirects=False)
-    assert r.status_code == 303
-
-    r = client.post(f"/p/{pid}/req/u2/label",
-                    data={"label": "false-positive"},
                     follow_redirects=False)
     assert r.status_code == 303
 

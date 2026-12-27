@@ -129,14 +129,16 @@ def test_hotspots_have_endpoint_pivots(client_with_shared_demo):
 def test_tp_only_cluster_wording_does_not_claim_all_alerts_are_owed(labeling_client):
     client, pid = labeling_client
 
-    assert client.post(f"/p/{pid}/req/u1/label",
-                       data={"label": "true-positive", "note": "attack"},
+    assert client.post(f"/p/{pid}/req/u1/label-group",
+                       data={"rule_id": "942460", "target": "ARGS:x",
+                             "matched_value": "a", "full_value": "alpha",
+                             "label": "true-positive", "note": "attack"},
                        follow_redirects=False).status_code == 303
     page = client.get(f"/p/{pid}/cluster/942460")
 
     assert page.status_code == 200
     assert "1 of 2 alerts still await judgment" in page.text
-    assert "1 of 2 alert(s) still await judgment" in page.text
+    assert "alert(s)" not in page.text      # pluralization, not debug-style "(s)"
     assert "all 2 alerts still owed" not in page.text
     assert "the judgment is still owed" not in page.text
 

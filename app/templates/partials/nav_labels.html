@@ -1,12 +1,15 @@
-{# Live label counters for the top nav.
+{# Label counters for the top nav.
    Included by base.html on every page; the htmx label partials include it
    again with oob=true (renders hx-swap-oob) so an in-place swap updates the
-   counts too. #}
-<span class="labels" id="nav-labels" aria-live="polite"
+   counts too.
+   Deliberately NOT a live region: the undo toast (role="status") already
+   announces each action's result — re-announcing all five counters on every
+   label would be competing chatter, not signal. #}
+<span class="labels" id="nav-labels"
       title="Requests by analyst verdict"{% if oob %} hx-swap-oob="true"{% endif %}>
-  <span class="nl"><span class="dot dot-fp" aria-hidden="true"></span>clean {{ label_summary['false-positive'] }}</span>
-  <span class="nl"><span class="dot dot-part" aria-hidden="true"></span>partial {{ label_summary['partial'] }}</span>
-  <span class="nl"><span class="dot dot-tp" aria-hidden="true"></span>TP {{ label_summary['true-positive'] }}</span>
-  <span class="nl"><span class="dot dot-unrev" aria-hidden="true"></span>unrev {{ label_summary['unreviewed'] }}</span>
-  <span class="nl">no-alerts {{ label_summary['no-alerts'] }}</span>
+  <span class="nl"><span class="dot dot-fp" aria-hidden="true"></span>clean {{ label_summary['false-positive'] | num }}</span>
+  <span class="nl"><span class="dot dot-part" aria-hidden="true"></span>partial {{ label_summary['partial'] | num }}</span>
+  <span class="nl"><span class="dot dot-tp" aria-hidden="true"></span>TP {{ label_summary['true-positive'] | num }}</span>
+  <span class="nl"><span class="dot dot-unrev" aria-hidden="true"></span>unrev {{ label_summary['unreviewed'] | num }}</span>
+  <span class="nl">no-alerts {{ label_summary['no-alerts'] | num }}</span>
 </span>

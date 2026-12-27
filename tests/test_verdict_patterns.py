@@ -110,7 +110,7 @@ def test_verdicts_page_and_delete(client_with_demo):
     r = client.get(f"/p/{pid}/judgments")
     assert r.status_code == 200
     assert "union select from users" in r.text
-    assert "152" in r.text and "1064" in r.text      # live coverage shown
+    assert "152" in r.text and "1,064" in r.text      # live coverage shown (separators)
 
     # deleting the pattern keeps alert labels (operative state)
     from app import db
@@ -133,7 +133,8 @@ def test_cluster_view_shows_relations(client_with_demo):
                 follow_redirects=False)
     r = client.get(f"/p/{pid}/cluster/942190")
     assert r.status_code == 200
-    assert "also fires on 152 reqs via rules" in r.text
+    assert "Also under rules" in r.text     # the split cross-rule column header
+    assert "152 requests: " in r.text       # compact cell: request count + rule list
     assert "pattern: FP" in r.text          # stored value renders as short text
     assert "pattern: false-positive" not in r.text
     # request inspector shows the payload hint (score-78 requests carry both values)
@@ -176,7 +177,7 @@ def test_verdict_deletion_keeps_the_recorded_reason(client_with_demo):
     # the reason must survive on the page (unescape: Jinja escapes the apostrophe)
     import html as html_mod
     assert "owner's term" in html_mod.unescape(r.text)
-    assert "1064" in r.text
+    assert "1,064" in r.text
 
 
 def test_pivot_card_greets_verdict_on_both_destinations(client_with_demo):

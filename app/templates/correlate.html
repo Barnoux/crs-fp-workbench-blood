@@ -20,11 +20,11 @@ datum to every connected request, across <b>all</b> rules (not just one cluster)
       <dt>Blocked (score ≥ {{ threshold }})</dt><dd>{{ rep.blocked | num }} of {{ rep.n_requests | num }}</dd>
       <dt>Verdicts</dt>
       <dd>
-        {% if rep.verdicts.get('false-positive') %}<span class="badge l-fp">clean {{ rep.verdicts.get('false-positive') }}</span>{% endif %}
-        {% if rep.verdicts.get('partial') %}<span class="badge v-yellow">partial {{ rep.verdicts.get('partial') }}</span>{% endif %}
-        {% if rep.verdicts.get('true-positive') %}<span class="badge l-tp">TP {{ rep.verdicts.get('true-positive') }}</span>{% endif %}
-        {% if rep.verdicts.get('unreviewed') %}<span class="badge l-unrev">unrev {{ rep.verdicts.get('unreviewed') }}</span>{% endif %}
-        {% if rep.verdicts.get('no-alerts') %}<span class="badge l-unrev">no-alerts {{ rep.verdicts.get('no-alerts') }}</span>{% endif %}
+        {% if rep.verdicts.get('false-positive') %}<span class="badge l-fp">clean {{ rep.verdicts.get('false-positive') | num }}</span>{% endif %}
+        {% if rep.verdicts.get('partial') %}<span class="badge v-yellow">partial {{ rep.verdicts.get('partial') | num }}</span>{% endif %}
+        {% if rep.verdicts.get('true-positive') %}<span class="badge l-tp">TP {{ rep.verdicts.get('true-positive') | num }}</span>{% endif %}
+        {% if rep.verdicts.get('unreviewed') %}<span class="badge l-unrev">unrev {{ rep.verdicts.get('unreviewed') | num }}</span>{% endif %}
+        {% if rep.verdicts.get('no-alerts') %}<span class="badge l-unrev">no-alerts {{ rep.verdicts.get('no-alerts') | num }}</span>{% endif %}
       </dd>
       {% if rep.rules_on_value %}
       <dt>Rules touching it</dt>

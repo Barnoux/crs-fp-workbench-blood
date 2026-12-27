@@ -32,18 +32,19 @@ app = FastAPI(title="CRS False-Positive Workbench")
 @app.exception_handler(RequestValidationError)
 async def form_validation_handler(request: Request, exc: RequestValidationError):
     """Form validation failures (422) answer in the app's own voice instead
-    of raw JSON: what is missing and what to do about it."""
+    of raw JSON: what is missing and what to do about it — rendered inside
+    the app shell like every other full-page error."""
     missing = [str(e.get("loc", [])[-1]) for e in exc.errors()
                if e.get("type") == "missing"]
     hint = ""
     if "error_log" in missing or "access_log" in missing:
-        hint = (" — restart the app (./run.sh) if it predates the latest update: "
-                "the second log file is optional now.")
-    body = ("Invalid form submission. Missing field(s): "
-            + (", ".join(missing) or "unknown") + "."
-            + hint + " <a href='/'>Go back</a> and fill the form.")
-    return HTMLResponse(f"<h1>Invalid form submission</h1><p>{body}</p>",
-                       status_code=422)
+        hint = (" — restart the app (./run.sh) if it predates the latest update:"
+                " the second log file is optional now.")
+    body = ("Invalid form submission. Missing field"
+            + ("s" if len(missing) != 1 else "") + ": "
+            + (", ".join(missing) or "unknown") + "." + hint)
+    return _error_page(request, body + " Go back and fill the form.",
+                       status=422, back="/", back_label="Back to the project list")
 templates = Jinja2Templates(directory=os.path.join(APP_DIR, "templates"))
 
 
@@ -62,6 +63,8 @@ def _verdict_text(value):
 
 templates.env.filters["num"] = _num
 templates.env.filters["verdict"] = _verdict_text
+templates.env.filters["pc"] = analysis.pc       # pluralized count: 1 alert / 12,961 alerts
+templates.env.filters["ts"] = lambda v: (v or "").replace("T", " ", 1)[:19]  # second precision
 
 
 def _highlight(value, match):
@@ -124,6 +127,38 @@ def ctx(request: Request, pid: int | None = None, **extra):
     return base
 
 
+def _error_page(request: Request, message: str, status: int = 404,
+                pid: int | None = None, back: str | None = None,
+                back_label: str = "Go back", tone: str = "error"):
+    """Full-page errors render inside the app shell (nav, styling, a way
+    back) instead of a bare text response — a dead-end page with no
+    navigation strands the analyst. HTMX POST routes keep their plain-text
+    errors on purpose: the responseError handler surfaces them inline
+    after the acted form."""
+    project = db.get_project(pid) if pid is not None else None
+    if pid is not None and project is None:
+        pid = None                      # unknown project: no project nav
+    return templates.TemplateResponse(
+        request, "error.html",
+        ctx(request, pid, message=message, back=back, back_label=back_label,
+            tone=tone),
+        status_code=status)
+
+
+def _action_error(request: Request, message: str, status: int = 400,
+                  pid: int | None = None) -> HTMLResponse:
+    """Error answer for a labeling POST. HTMX actions surface the plain
+    text inline after the acted form (the responseError handler); a plain
+    no-JS POST — the verdict card's apply button, the undo toast — would
+    otherwise land on a bare text dead end, so it gets a full page inside
+    the app shell with a way back to the form."""
+    if _is_htmx(request):
+        return HTMLResponse(message, status_code=status)
+    back = request.headers.get("referer") or (f"/p/{pid}" if pid else "/")
+    return _error_page(request, message, status=status, pid=pid, back=back,
+                       back_label="Back to the form")
+
+
 def _clean_label(label: str) -> str | None:
     """Form label -> stored label ('unreviewed' / 'none' mean: clear).
     '' never reaches here from the routes — _missing_label_error rejects
@@ -161,8 +196,11 @@ def _redirect_back(request: Request, fallback: str,
     ref = request.headers.get("referer") or fallback
     if undo:
         sep = "&" if "?" in ref else "?"
-        ref += sep + urlencode({"fpwb_undo": undo["vid"], "fpwb_n": undo["n"],
-                                "fpwb_desc": undo["desc"]})
+        params = {"fpwb_undo": undo["vid"], "fpwb_n": undo["n"],
+                  "fpwb_desc": undo["desc"]}
+        if undo.get("zero"):
+            params["fpwb_zero"] = "1"
+        ref += sep + urlencode(params)
     return RedirectResponse(ref, status_code=303)
 
 
@@ -196,6 +234,8 @@ def _cluster_ctx(pid: int, rid: int, threshold: int = 5,
     return {"rid": rid, "threshold": threshold, "detail": detail, "kb": kb_e,
             "summary": analysis.cluster_summary(detail, kb_e),
             "group_rules": sorted(same_sig),
+            # rule messages for tooltip titles on bare rule-ID lists
+            "rule_msgs": {r: facts["msg"] for r, facts in db.rule_facts(pid).items()},
             "show": show if show in ("payloads", "combos", "all") else ""}
 
 
@@ -235,10 +275,10 @@ async def create_project(request: Request, name: str = Form(...),
                 {"token": token, "name": name, "apps": apps})
         host = apps[0][0] if apps else None
         res = ingest_caddy(texts, host)
-        return _finish_create(request, name, res, host)
+        return _finish_create(request, name, res, host, fmt="caddy")
     access_text, error_text = _split_apache(texts)
     res = ingest(access_text, error_text)
-    return _finish_create(request, name, res)
+    return _finish_create(request, name, res, fmt="netnea")
 
 
 def _split_apache(texts: list[str]) -> tuple[str, str]:
@@ -255,17 +295,20 @@ def _split_apache(texts: list[str]) -> tuple[str, str]:
     return "\n".join(access_parts), "\n".join(error_parts)
 
 
-def _finish_create(request: Request, name: str, res, app_host=None):
+def _finish_create(request: Request, name: str, res, app_host=None,
+                   fmt: str = "netnea"):
     """Shared tail of every creation path: guard, persist, redirect."""
     if not res.requests:
-        return HTMLResponse("No requests could be parsed. Supported formats: the "
-                            "netnea extended Apache log pair, or Caddy JSON logs "
-                            "(Coraza WAF). Is this one of them?", status_code=400)
+        return _error_page(
+            request,
+            "No requests could be parsed. Supported formats: the netnea extended "
+            "Apache log pair, or Caddy JSON logs (Coraza WAF). Is this one of them?",
+            status=400, back="/", back_label="Back to the project list")
     verify = res.verification_summary
     verify["mismatch_uids_sample"] = res.mismatch_uids[:20]
     if app_host:
         verify["app_host"] = app_host
-    pid = db.create_project(name or "Untitled project", verify)
+    pid = db.create_project(name or "Untitled project", verify, fmt)
     db.insert_dataset(pid, res.requests, res.alerts)
     return RedirectResponse(f"/p/{pid}", status_code=303)
 
@@ -323,15 +366,24 @@ async def create_project_caddy(request: Request, token: str = Form(...),
     """Second step of a multi-app Caddy upload: ingest scoped to one app."""
     stash = _pop_stash(token)
     if stash is None:
-        return HTMLResponse("Unknown or expired upload — please start again "
-                            "from the <a href='/'>project list</a>.",
-                            status_code=410)
+        return _error_page(
+            request,
+            "Unknown or expired upload — please start again from the project list.",
+            status=410, back="/", back_label="Back to the project list")
     res = ingest_caddy(stash["texts"], app_host)
-    return _finish_create(request, name or stash["name"], res, app_host)
+    return _finish_create(request, name or stash["name"], res, app_host, fmt="caddy")
+
+
+DEMO_NAME = "Tutorial 8 demo (Drupal, CRS 3.3.0, PL4)"
 
 
 @app.post("/projects/demo")
 def create_demo(request: Request):
+    """Load the bundled tutorial-8 dataset. Repeated clicks reuse the
+    existing demo project instead of piling up indistinguishable copies."""
+    existing = db.find_project_by_name(DEMO_NAME)
+    if existing is not None:
+        return RedirectResponse(f"/p/{existing['id']}", status_code=303)
     with open(os.path.join(DEMO_DIR, "tutorial-8-example-access.log")) as f:
         access_text = f.read()
     with open(os.path.join(DEMO_DIR, "tutorial-8-example-error.log")) as f:
@@ -339,7 +391,7 @@ def create_demo(request: Request):
     res = ingest(access_text, error_text)
     verify = res.verification_summary
     verify["mismatch_uids_sample"] = res.mismatch_uids[:20]
-    pid = db.create_project("Tutorial 8 demo (Drupal, CRS 3.3.0, PL4)", verify)
+    pid = db.create_project(DEMO_NAME, verify, "netnea")
     db.insert_dataset(pid, res.requests, res.alerts)
     return RedirectResponse(f"/p/{pid}", status_code=303)
 
@@ -372,10 +424,13 @@ def worklist(request: Request, pid: int, lens: str = "rules",
     judgment, then tuning candidates) and by endpoint ((endpoint, target)
     tuples, blind spots first)."""
     if lens not in ("rules", "endpoints"):
-        return HTMLResponse("Unknown worklist lens", status_code=400)
+        # A mistyped/bookmarked lens falls back to the default queue
+        # instead of a bare error page.
+        return RedirectResponse(f"/p/{pid}", status_code=302)
     project = db.get_project(pid)
     if project is None:
-        return HTMLResponse("Unknown project", status_code=404)
+        return _error_page(request, f"Unknown project {pid}.", status=404,
+                           back="/", back_label="Back to the project list")
     extra: dict = {}
     if lens == "rules":
         cs = analysis.clusters(pid)
@@ -394,20 +449,38 @@ def worklist(request: Request, pid: int, lens: str = "rules",
 
 
 @app.get("/p/{pid}/overview", response_class=HTMLResponse)
-def overview(request: Request, pid: int, threshold: int = 5, label: str = "all"):
+def overview(request: Request, pid: int, threshold: int = 5, label: str = "all",
+             suppress: str = ""):
     """Where the noise is: score distribution, blocking threshold, and the
-    ingest verification record."""
+    ingest verification record.
+
+    `suppress=fp` is the noise-suppression view of the tuning: every
+    confirmed-FP alert's points are removed from the scores — the
+    distribution the analyst's exclusions would leave, before a single
+    conf line exists."""
     project = db.get_project(pid)
     if project is None:
-        return HTMLResponse("Unknown project", status_code=404)
+        return _error_page(request, f"Unknown project {pid}.", status=404,
+                           back="/", back_label="Back to the project list")
     derived = analysis.request_stats(pid)
     rows = _filter_by_verdict(list(db.requests_iter(pid)), derived, label)
+    suppress_fp = suppress == "fp"
+    if suppress_fp:
+        rows = analysis.simulate_exclusions(rows, analysis.fp_points_per_request(pid))
     dist = analysis.distribution(rows)
     blocked = analysis.blocked_count(rows, threshold)
     return templates.TemplateResponse(request, "overview.html", ctx(
         request, pid,
         dist=dist, blocked=blocked, threshold=threshold, label=label,
-        dist_json=json.dumps(sorted(dist["freq"].items())),
+        suppress=suppress_fp,
+        # the score/count pairs for the chart — numbers only, so the
+        # autoescaped <script> insertion stays valid JS; the rest of the
+        # chart config comes from the template's own variables
+        dist_freq_json=json.dumps(sorted(dist["freq"].items())),
+        # per-score counts split by derived verdict ([score, fp, tp,
+        # partial, unrev, no-alerts]) — the chart's stacked verdict series
+        verdict_freq_json=json.dumps(
+            analysis.distribution_by_verdict(rows, derived)),
         verify=project["verify"],
     ))
 
@@ -494,7 +567,10 @@ def _request_page(request: Request, pid: int, uid: str, sig_rule: int = 0,
                   sig_target: str = "", sig_value: str = ""):
     req = db.get_request(pid, uid)
     if req is None:
-        return HTMLResponse("Unknown request id", status_code=404)
+        return _error_page(request, f"Unknown request id “{uid}” in project {pid}.",
+                           status=404, pid=pid,
+                           back=f"/p/{pid}/explore?view=requests",
+                           back_label="Back to all requests")
     return templates.TemplateResponse(request, "request_detail.html",
                                       _request_ctx(request, pid, req, sig_rule, sig_target, sig_value))
 
@@ -558,41 +634,45 @@ def _request_exists(pid: int, uid: str) -> bool:
 @app.post("/p/{pid}/req/{uid}/label")
 def label_request(pid: int, uid: str, request: Request,
                   label: str = Form(""), note: str = Form(""),
-                  propagate: bool = Form(False), preview: bool = Form(False),
+                  preview: bool = Form(False),
                   sig_rule: int = Form(0), sig_target: str = Form(""),
                   sig_value: str = Form("")):
-    """Whole-request labeling, or signature-scoped labeling when propagating.
+    """Signature-scoped labeling: fill or clear the matching alerts of ONE
+    signature (rule, target, value) on this request and its same-signature
+    siblings.
 
-    For finer judgment use the per-match-group forms in the score breakdown —
+    There is deliberately no whole-request action: alerts are the judgment
+    unit, a request's verdict is derived (computed), never judged — and the
+    exclusion candidates are built from alert/pattern labels. For finer
+    judgment use the per-match-group forms in the score breakdown —
     labeling one parameter does NOT confirm the others."""
     err = _missing_label_error(label)
     if err:
-        return HTMLResponse(err, status_code=400)
+        return _action_error(request, err, pid=pid)
     if not _request_exists(pid, uid):
-        return HTMLResponse("Unknown request id", status_code=404)
+        return _action_error(request, "Unknown request id", status=404, pid=pid)
     lab = _clean_label(label)
     if lab is not None and lab not in VERDICT_VALUES:
-        return HTMLResponse(f"Unknown verdict: {label}", status_code=400)
-    if propagate:
-        source = _signature_source(pid, uid, sig_rule, sig_target, sig_value)
-        if source is None:
-            return HTMLResponse("Unknown or incomplete signature", status_code=400)
-        if preview:
-            # UX plan 1.4: blast radius first, from the apply path's own
-            # selection; nothing is recorded or labeled.
-            alerts = _signature_action_selection(pid, uid, sig_rule, sig_target,
-                                                 sig_value, lab, source)
-            return _preview_response(alerts, lab)
-        if lab is not None:
-            err = _justification_error(note)
-            if err:
-                return HTMLResponse(err, status_code=400)
-        _propagate_signature_label(pid, uid, sig_rule, sig_target,
-                                   sig_value, lab, note or None, source)
-    else:
-        if preview:
-            return _preview_response(db.request_alerts(pid, uid), lab)
-        db.set_request_label(pid, uid, lab, note or None)
+        return _action_error(request, f"Unknown verdict: {label}", pid=pid)
+    source = _signature_source(pid, uid, sig_rule, sig_target, sig_value)
+    if source is None:
+        return _action_error(
+            request, "No signature selected — this action judges one signature "
+            "(rule, target, value), never the whole request. Use a match group's "
+            "Target link in the score breakdown to scope the signature, or label "
+            "a single match group with the row's own form.", pid=pid)
+    if preview:
+        # UX plan 1.4: blast radius first, from the apply path's own
+        # selection; nothing is recorded or labeled.
+        alerts = _signature_action_selection(pid, uid, sig_rule, sig_target,
+                                             sig_value, lab, source)
+        return _preview_response(request, alerts, lab, pid)
+    if lab is not None:
+        err = _justification_error(note)
+        if err:
+            return _action_error(request, err, pid=pid)
+    _propagate_signature_label(pid, uid, sig_rule, sig_target,
+                               sig_value, lab, note or None, source)
     return _request_respond(request, pid, uid, sig_rule, sig_target, sig_value)
 
 
@@ -698,12 +778,12 @@ def label_alert_group_route(pid: int, uid: str, request: Request,
     on this request — the precise, parameter-scoped judgment unit."""
     err = _missing_label_error(label)
     if err:
-        return HTMLResponse(err, status_code=400)
+        return _action_error(request, err, pid=pid)
     if not _request_exists(pid, uid):
-        return HTMLResponse("Unknown request id", status_code=404)
+        return _action_error(request, "Unknown request id", status=404, pid=pid)
     lab = _clean_label(label)
     if lab is not None and lab not in VERDICT_VALUES:
-        return HTMLResponse(f"Unknown verdict: {label}", status_code=400)
+        return _action_error(request, f"Unknown verdict: {label}", pid=pid)
     mv = None if matched_value == "" or matched_value == "None" else matched_value
     fv = None if full_value == "" or full_value == "None" else full_value
     db.label_alert_group(pid, uid, rule_id, target, mv, fv, lab, note or None)
@@ -725,7 +805,9 @@ def cluster_detail(request: Request, pid: int, rid: int, threshold: int = 5,
                    show: str = ""):
     cctx = _cluster_ctx(pid, rid, threshold, show)
     if cctx is None:
-        return HTMLResponse("No alerts for this rule", status_code=404)
+        return _error_page(request, f"No alerts for rule {rid} in project {pid}.",
+                           status=404, pid=pid, back=f"/p/{pid}",
+                           back_label="Back to the worklist")
     return templates.TemplateResponse(request, "cluster_detail.html", ctx(request, pid, **cctx))
 
 
@@ -750,10 +832,22 @@ def _cluster_respond(request: Request, pid: int, rid: int, threshold: int = 5,
 
 
 def _undo_header(undo: dict) -> str:
-    """Header format: vid;n;urlencoded-desc (semicolons in desc are escaped
-    by the quoting, so splitting on ';' is safe)."""
+    """Header format: vid;n;urlencoded-desc[;z] (semicolons in desc are
+    escaped by the quoting, so splitting on ';' is safe). The trailing ';z'
+    marks a pattern that matched 0 alerts — the toast turns into a warning
+    that still offers Undo."""
     from urllib.parse import quote
-    return f"{undo['vid']};{undo['n']};{quote(str(undo['desc']), safe='')}"
+    h = f"{undo['vid']};{undo['n']};{quote(str(undo['desc']), safe='')}"
+    return h + ";z" if undo.get("zero") else h
+
+
+def _zero_match(undo: dict, matched) -> dict:
+    """Stamp the undo payload when a NEW verdict pattern matches no alert at
+    all, anywhere — almost certainly a mistake (typo'd value, wrong scope).
+    The verdict is still recorded (it may be deliberate); the toast warns."""
+    if undo is not None and not matched:
+        undo["zero"] = True
+    return undo
 
 
 @app.get("/p/{pid}/cluster/{rid}/combo", response_class=HTMLResponse)
@@ -765,7 +859,10 @@ def combo_alerts(request: Request, pid: int, rid: int, uri: str, target: str):
     so the analyst can inspect what the collapse grouped together."""
     alerts = analysis.alerts_for_combo(pid, rid, uri, target)
     if not alerts:
-        return HTMLResponse("No alerts for this combo", status_code=404)
+        return _error_page(request,
+                           f"No alerts for this combo (rule {rid}, “{uri}” × “{target}”).",
+                           status=404, pid=pid, back=f"/p/{pid}/cluster/{rid}",
+                           back_label=f"Back to cluster {rid}")
     alerts.sort(key=lambda a: (a["uri"], a["unique_id"]))
     uids = {a["unique_id"] for a in alerts}
     return templates.TemplateResponse(request, "combo_alerts.html", ctx(
@@ -794,23 +891,33 @@ def _broad_action_alerts(alerts: list[dict], lab: str | None,
     return [a for a in alerts if a.get("label_source") == previous_source]
 
 
-def _preview_response(alerts: list[dict], lab: str | None) -> HTMLResponse:
+def _preview_response(request: Request, alerts: list[dict], lab: str | None,
+                      pid: int | None = None) -> HTMLResponse:
     """UX plan 1.4: the blast radius before a broad action — computed from
     the SAME selection the apply path uses, so the preview cannot drift
     from the action. Facts only (preservation semantics differ per
-    selection path and are stated in the form copy). Mutates nothing."""
+    selection path and are stated in the form copy). Mutates nothing.
+
+    HTMX gets the inline fragment (swapped next to the form); a plain
+    no-JS POST gets a full page inside the app shell with a way back —
+    never a bare fragment dead end."""
     verb = "clear" if lab is None else "label"
     n = len(alerts)
     reqs = len({a["unique_id"] for a in alerts})
     rules = len({a["rule_id"] for a in alerts})
     unrev = sum(1 for a in alerts if a["label"] is None)
-    plural = lambda c, w: f"{w}{'' if c == 1 else 's'}"
-    return HTMLResponse(
-        f'<p class="ok preview-note">Would {verb} <b>{n}</b> '
-        f'{plural(n, "alert")} across <b>{reqs}</b> '
-        f'{plural(reqs, "request")} and <b>{rules}</b> '
-        f'{plural(rules, "rule")} — {unrev} currently unreviewed, '
-        f'{n - unrev} already judged.</p>')
+    counts = (analysis.pc(n, "alert"), analysis.pc(reqs, "request"),
+              analysis.pc(rules, "rule"))
+    tail = f"{unrev:,} currently unreviewed, {n - unrev:,} already judged."
+    if _is_htmx(request):
+        return HTMLResponse(
+            f'<p class="ok preview-note">Would {verb} <b>{counts[0]}</b> '
+            f'across <b>{counts[1]}</b> and <b>{counts[2]}</b> — {tail}</p>')
+    text = (f"Would {verb} {counts[0]} across "
+            f"{counts[1]} and {counts[2]} — {tail}")
+    back = request.headers.get("referer") or (f"/p/{pid}" if pid else "/")
+    return _error_page(request, text, status=200, pid=pid, back=back,
+                       back_label="Back to the form", tone="ok")
 
 
 def _combo_alerts_to_label(pid: int, rid: int, uri: str, target: str,
@@ -844,12 +951,12 @@ def cluster_label_combo(pid: int, rid: int, request: Request,
     only labels owned by it, within this rule or across ANY rule when propagated."""
     err = _missing_label_error(label)
     if err:
-        return HTMLResponse(err, status_code=400)
+        return _action_error(request, err, pid=pid)
     if not _cluster_exists(pid, rid):
-        return HTMLResponse("No alerts for this rule", status_code=404)
+        return _action_error(request, "No alerts for this rule", status=404, pid=pid)
     lab = _clean_label(label)
     if lab is not None and lab not in VERDICT_VALUES:
-        return HTMLResponse(f"Unknown verdict: {label}", status_code=400)
+        return _action_error(request, f"Unknown verdict: {label}", pid=pid)
     pattern = f"{uri}\t{target}"
     previous = _live_verdict(pid, "combo", pattern)
     if preview:
@@ -857,11 +964,11 @@ def cluster_label_combo(pid: int, rid: int, request: Request,
         # selection; no verdict is recorded and nothing is labeled.
         alerts = _combo_alerts_to_label(pid, rid, uri, target, pattern, lab,
                                         apply_matches, previous)
-        return _preview_response(alerts, lab)
+        return _preview_response(request, alerts, lab, pid)
     if lab is not None:
         err = _justification_error(note)
         if err:
-            return HTMLResponse(err, status_code=400)
+            return _action_error(request, err, pid=pid)
     source = None
     if lab:
         verdict_id = db.add_verdict(pid, "combo", pattern, lab, note or None)
@@ -876,6 +983,8 @@ def cluster_label_combo(pid: int, rid: int, request: Request,
     undo = ({"vid": verdict_id, "n": len(alerts),
              "desc": f"{uri} {target}".strip()}
             if lab and previous is None else None)
+    if undo is not None:
+        _zero_match(undo, analysis.alerts_for_pattern(pid, "combo", pattern))
     return _cluster_respond(request, pid, rid, show=show, undo=undo)
 
 
@@ -914,12 +1023,12 @@ def cluster_label_value(pid: int, rid: int, request: Request,
     Clearing withdraws the pattern and removes only its owned labels."""
     err = _missing_label_error(label)
     if err:
-        return HTMLResponse(err, status_code=400)
+        return _action_error(request, err, pid=pid)
     if not _cluster_exists(pid, rid):
-        return HTMLResponse("No alerts for this rule", status_code=404)
+        return _action_error(request, "No alerts for this rule", status=404, pid=pid)
     lab = _clean_label(label)
     if lab is not None and lab not in VERDICT_VALUES:
-        return HTMLResponse(f"Unknown verdict: {label}", status_code=400)
+        return _action_error(request, f"Unknown verdict: {label}", pid=pid)
     kind = "param" if as_param else "payload"
     previous = _live_verdict(pid, kind, value)
     if preview:
@@ -927,11 +1036,11 @@ def cluster_label_value(pid: int, rid: int, request: Request,
         # selection; no verdict is recorded and nothing is labeled.
         alerts = _value_alerts_to_label(pid, rid, value, kind, lab,
                                         apply_matches, previous)
-        return _preview_response(alerts, lab)
+        return _preview_response(request, alerts, lab, pid)
     if lab is not None:
         err = _justification_error(note)
         if err:
-            return HTMLResponse(err, status_code=400)
+            return _action_error(request, err, pid=pid)
     source = None
     if lab:
         verdict_id = db.add_verdict(pid, kind, value, lab, note or None)
@@ -943,7 +1052,69 @@ def cluster_label_value(pid: int, rid: int, request: Request,
         db.delete_verdict(pid, previous["id"])
     undo = ({"vid": verdict_id, "n": len(alerts), "desc": value}
             if lab and previous is None else None)
+    if undo is not None:
+        _zero_match(undo, analysis.alerts_for_pattern(pid, kind, value))
     return _cluster_respond(request, pid, rid, show=show, undo=undo)
+
+
+@app.post("/p/{pid}/cluster/{rid}/label-param-echoes")
+def cluster_label_param_echoes(pid: int, rid: int, request: Request,
+                               label: str = Form(""), note: str = Form(""),
+                               show: str = Form(""),
+                               preview: bool = Form(False)):
+    """Bulk fine-grained labeling: every parameter-name echo in this
+    cluster's payload hunt gets the same PARAMETER-scoped verdict (the name
+    and its values), filling open matches under ANY rule — the shape the
+    full-demo triage repeated 21 times on one cluster.
+
+    The preview is the blast radius of the whole batch (UX 1.4): nothing is
+    recorded until apply. Explicit judgments are preserved per name; each
+    verdict is withdrawable from its row form or the ledger. No undo toast:
+    the batch replaces N patterns, and the re-rendered rows are the
+    immediate feedback."""
+    err = _missing_label_error(label)
+    if err:
+        return _action_error(request, err, pid=pid)
+    if not _cluster_exists(pid, rid):
+        return _action_error(request, "No alerts for this rule", status=404, pid=pid)
+    lab = _clean_label(label)
+    if lab is not None and lab not in VERDICT_VALUES:
+        return _action_error(request, f"Unknown verdict: {label}", pid=pid)
+    detail = analysis.cluster_detail(pid, rid)
+    names = [p["value"] for p in detail["payloads"] if p["is_param"]] \
+        if detail else []
+    if not names:
+        return _action_error(request, "No parameter-name echoes in this cluster",
+                             pid=pid)
+    if lab is not None:
+        err = _justification_error(note)
+        if err:
+            return _action_error(request, err, pid=pid)
+
+    def _selection(name: str) -> list[dict]:
+        previous = _live_verdict(pid, "param", name)
+        matched = analysis.alerts_for_pattern(pid, "param", name)
+        return _broad_action_alerts(matched, lab, previous)
+
+    if preview:
+        seen: dict[int, dict] = {}
+        for name in names:
+            for a in _selection(name):
+                seen[a["id"]] = a          # one alert matches one param name
+        return _preview_response(request, list(seen.values()), lab, pid)
+
+    for name in names:
+        previous = _live_verdict(pid, "param", name)
+        source = None
+        if lab:
+            verdict_id = db.add_verdict(pid, "param", name, lab, note or None)
+            source = f"verdict:{verdict_id}"
+        alerts = _selection(name)
+        db.bulk_set_alert_label(pid, [a["id"] for a in alerts],
+                                lab, note or None, source)
+        if lab is None and previous is not None:
+            db.delete_verdict(pid, previous["id"])
+    return _cluster_respond(request, pid, rid, show=show)
 
 
 @app.post("/p/{pid}/label-value")
@@ -960,12 +1131,12 @@ def label_value_project(pid: int, request: Request,
     pattern; clearing withdraws it into the Deleted-verdicts ledger."""
     err = _missing_label_error(label)
     if err:
-        return HTMLResponse(err, status_code=400)
+        return _action_error(request, err, pid=pid)
     lab = _clean_label(label)
     if lab is not None and lab not in VERDICT_VALUES:
-        return HTMLResponse(f"Unknown verdict: {label}", status_code=400)
+        return _action_error(request, f"Unknown verdict: {label}", pid=pid)
     if not value:
-        return HTMLResponse("Missing value", status_code=400)
+        return _action_error(request, "Missing value", pid=pid)
     kind = "param" if as_param else "payload"
     previous = _live_verdict(pid, kind, value)
     if preview:
@@ -973,11 +1144,11 @@ def label_value_project(pid: int, request: Request,
         # selection; no verdict is recorded and nothing is labeled.
         alerts = _broad_action_alerts(
             analysis.alerts_for_pattern(pid, kind, value), lab, previous)
-        return _preview_response(alerts, lab)
+        return _preview_response(request, alerts, lab, pid)
     if lab is not None:
         err = _justification_error(note)
         if err:
-            return HTMLResponse(err, status_code=400)
+            return _action_error(request, err, pid=pid)
     source = None
     if lab:
         verdict_id = db.add_verdict(pid, kind, value, lab, note or None)
@@ -989,6 +1160,8 @@ def label_value_project(pid: int, request: Request,
         db.delete_verdict(pid, previous["id"])
     undo = ({"vid": verdict_id, "n": len(alerts), "desc": value}
             if lab and previous is None else None)
+    if undo is not None:
+        _zero_match(undo, analysis.alerts_for_pattern(pid, kind, value))
     return _redirect_back(request, f"/p/{pid}/judgments", undo)
 
 
@@ -1033,8 +1206,13 @@ def correlate(request: Request, pid: int, kind: str = "value", value: str = "",
     pivotable value on the request / cluster / hotspots pages."""
     rep = analysis.correlate(pid, kind, value, target, threshold)
     if rep is None:
-        return HTMLResponse("Nothing to correlate — give a value (?kind=…&value=…)",
-                            status_code=400)
+        return _error_page(
+            request,
+            "Nothing to correlate — open this page from a pivotable value "
+            "(click any payload, target, URI, or IP for the pivot menu), or use "
+            "the Explore pivot to pick a value first.",
+            status=400, pid=pid, back=f"/p/{pid}/explore",
+            back_label="Back to Explore")
     return templates.TemplateResponse(request, "correlate.html", ctx(
         request, pid, rep=rep, threshold=threshold,
         pivot_card=_pivot_card(pid, value) if kind == "value" else None))
@@ -1065,10 +1243,16 @@ def explore(request: Request, pid: int, view: str = "pivot", dim: str = "target"
             limit: int = 100, page: int = 1):
     """The same evidence from another angle: the raw request table, the
     pivot explorer, outliers, duplicates, and source-IP overview."""
+    notice = ""
     if view not in ("requests", "pivot", "outliers", "duplicates", "ips"):
-        return HTMLResponse("Unknown explore view", status_code=400)
+        # A mistyped/bookmarked view falls back to the pivot with an inline
+        # notice — never a bare error page (same standard as UX plan 0.4).
+        notice = f"Unknown explore view “{view}” — showing the pivot instead."
+        view = "pivot"
     if view == "pivot" and dim not in analysis.DIMENSIONS:
-        return HTMLResponse("Unknown pivot dimension", status_code=400)
+        notice = (f"Unknown pivot dimension “{dim}” — showing “target” instead."
+                  + (f" {notice}" if notice else ""))
+        dim = "target"
     extra: dict = {"pivot": {"rows": [], "alerts": 0, "mass": 0,
                              "requests": 0, "blocked": 0},
                    "outliers": [], "dups": None, "ips": [],
@@ -1098,6 +1282,7 @@ def explore(request: Request, pid: int, view: str = "pivot", dim: str = "target"
     return templates.TemplateResponse(request, "explore.html", ctx(
         request, pid, dims=analysis.DIMENSIONS, dim=dim, q=q, view=view,
         threshold=threshold, dim_help=analysis.DIMENSION_HELP.get(dim, ""),
+        notice=notice,
         pivot_card=(
             _pivot_card(pid, q)
             if view == "pivot" and dim == "value" and q else None),
@@ -1129,12 +1314,109 @@ def quick_search(request: Request, pid: int, q: str = ""):
 
 # ------------------------------------------------------------- judgments
 
+def _paginate(rows: list, limit: int, page: int) -> tuple[list, int, int, int]:
+    """(page_rows, total, page, pages) with the page clamped into range —
+    the same contract as Explore's request table, shared by both Judgment
+    lenses so a large verdict ledger never renders as one wall."""
+    total = len(rows)
+    pages = max(1, -(-total // max(1, limit)))
+    page = min(max(1, page), pages)
+    start = (page - 1) * limit
+    return rows[start:start + limit], total, page, pages
+
+
 @app.get("/p/{pid}/judgments", response_class=HTMLResponse)
-def judgments(request: Request, pid: int):
-    """All recorded verdict patterns with their live cross-rule coverage."""
+def judgments(request: Request, pid: int, lens: str = "patterns",
+              page: int = 1, threshold: int = 5):
+    """What the analyst has judged, in two lenses over the same ledger:
+
+    - patterns: the verdict patterns and their live cross-rule coverage;
+    - candidates: each live false-positive pattern as the ModSecurity
+      exclusion it implies, costed live from the analyst's own labels
+      and the way CRS decides (FP mass, unblocked requests, attack
+      requests that would slip below the threshold) — plus one
+      parameter-scoped consolidation per shared parameter. The
+      ?sel= what-if selection treats the chosen candidates as written
+      and re-costs every other one in its margin, with the composed
+      set's joint verdict in the header. The engineer writes the conf."""
+    if lens not in ("patterns", "candidates"):
+        lens = "patterns"
+    if lens == "candidates":
+        selected = set(request.query_params.getlist("sel"))
+        cands = analysis.exclusion_candidates(pid, threshold,
+                                               selected=selected)
+        rows, total, page, pages = _paginate(cands["rows"], 100, page)
+        return templates.TemplateResponse(request, "judgments.html", ctx(
+            request, pid, lens=lens, cand=cands, cand_rows=rows,
+            cand_total=total, cand_page=page, cand_pages=pages))
+    verdicts = analysis.verdicts_with_coverage(pid)
+    rows, total, page, pages = _paginate(verdicts, 100, page)
     return templates.TemplateResponse(request, "judgments.html", ctx(
-        request, pid, verdicts=analysis.verdicts_with_coverage(pid),
+        request, pid, lens=lens, verdicts=rows,
+        v_total=total, v_page=page, v_pages=pages,
         deleted=analysis.deleted_verdicts_with_coverage(pid)))
+
+
+@app.get("/p/{pid}/judgments/export")
+def judgments_export(request: Request, pid: int, threshold: int = 5):
+    """The green exclusion candidates as a runtime-exclusion conf file,
+    justifications as audit comments, tutorial-8 placement convention.
+    Red and amber candidates are never written — they are counted in the
+    header instead, so the conf never silently drops a held-back judgment."""
+    project = db.get_project(pid)
+    if project is None:
+        return PlainTextResponse("Unknown project", status_code=404)
+    cands = analysis.exclusion_candidates(pid, threshold)
+    lines = [
+        f"# Exclusion candidates — {project['name']} (CRS FP Workbench)",
+        f"# Generated from {cands['patterns']} live false-positive"
+        f" verdict pattern{'s' if cands['patterns'] != 1 else ''};"
+        " every line below carries the analyst justification.",
+        "# Runtime exclusions: include this file BEFORE the CRS include",
+        "# (tutorial-8 placement convention). ids start at 10001 — adjust",
+        "# to your conf's local id range. Amber consolidations fall back",
+        "# to their narrow component lines; red candidates are never written.",
+    ]
+    held = [c for c in cands["rows"] if c["verdict"] != "green"]
+    if held:
+        lines.append(f"# HELD BACK — {len(held)} candidate(s) not written:")
+        for c in held:
+            lines.append(f"#   {c['identity']}: {c['reason']}")
+    for c in cands["rows"]:
+        if c["verdict"] == "green":
+            lines.extend(_export_block(c))
+        elif c["components"]:
+            for comp in c["components"]:
+                if comp["verdict"] == "green":
+                    lines.extend(_export_block(
+                        comp, note=f"narrow fallback of the broader"
+                        f" {c['identity']} candidate (held back:"
+                        f" {c['reason']})"))
+    return PlainTextResponse("\n".join(lines) + "\n", headers={
+        "Content-Disposition":
+            f"attachment; filename=crs-exclusions-{pid}.conf"})
+
+
+def _export_block(c: dict, note: str | None = None) -> list[str]:
+    """One candidate as conf: audit comments first, then the directive."""
+    cost = c["cost"]
+    out = ["", f"# {c['identity']} — removes {cost['n_fp']:,} alerts"
+           f" ({cost['mass']:,} pts) on {c['n_rules']} rule(s)"]
+    if c["replaces"]:
+        out[1] += f" — replaces {c['replaces']} conf lines"
+    if cost["unblocks"]:
+        out[1] += f", unblocks {cost['unblocks']:,} request(s) at threshold"
+    if c["note"]:
+        out.append(f"# justification: {c['note']}")
+    if note:
+        out.append(f"# {note}")
+    if cost.get("n_tp"):
+        out.append(f"# NOTE: silences {cost['n_tp']:,} TP alert(s) on"
+                   f" {cost['n_tp_reqs']:,} attack request(s) — all stay"
+                   f" blocked (their score minus this exclusion stays at or"
+                   f" above the {cost['threshold']}-point threshold)")
+    out.append(c["directive"])
+    return out
 
 
 @app.get("/p/{pid}/verdicts")
@@ -1155,6 +1437,36 @@ def verdict_delete(pid: int, vid: int, request: Request):
     return _redirect_back(request, f"/p/{pid}/judgments")
 
 
+@app.post("/p/{pid}/judgments/{vid}/fill")
+def verdict_fill(pid: int, vid: int, request: Request):
+    """Fill a recorded pattern's open matches with its own verdict — the
+    follow-up the narrow labeling flow points at.
+
+    The analyst judged the content from one cluster's evidence; this
+    confirms the pattern's remaining OPEN occurrences under ANY rule. Safe
+    by construction, so it acts directly: unreviewed matches plus alerts
+    this pattern already owns are the only ones ever touched — explicit
+    judgments are never overwritten, even when they carry a different
+    label — and the fill is idempotent (re-running it changes nothing)."""
+    if db.get_project(pid) is None:
+        return _error_page(request, f"Unknown project {pid}.", status=404,
+                           back="/", back_label="Back to the project list")
+    verdict = next((v for v in db.verdicts(pid) if v["id"] == vid), None)
+    if verdict is None:
+        return _action_error(request, "Unknown verdict pattern",
+                             status=404, pid=pid)
+    pattern = (verdict["value"] if verdict["kind"] != "combo"
+               else f"{verdict['uri']}\t{verdict['target']}")
+    selection = _broad_action_alerts(
+        analysis.alerts_for_pattern(pid, verdict["kind"], pattern),
+        verdict["label"], verdict)
+    if selection:
+        db.bulk_set_alert_label(pid, [a["id"] for a in selection],
+                                verdict["label"], verdict["note"] or None,
+                                f"verdict:{vid}")
+    return _redirect_back(request, f"/p/{pid}/judgments")
+
+
 @app.post("/p/{pid}/judgments/{vid}/undo")
 def verdict_undo(pid: int, vid: int, request: Request):
     """Undo a just-applied pattern verdict (the toast's Undo button):
@@ -1164,7 +1476,8 @@ def verdict_undo(pid: int, vid: int, request: Request):
     ones owned by this verdict (label_source = verdict:<id>). Explicit
     judgments and other patterns' labels are never touched."""
     if db.get_project(pid) is None:
-        return HTMLResponse("Unknown project", status_code=404)
+        return _error_page(request, f"Unknown project {pid}.", status=404,
+                           back="/", back_label="Back to the project list")
     db.clear_verdict_labels(pid, vid)
     db.delete_verdict(pid, vid)
     return _redirect_back(request, f"/p/{pid}/judgments")

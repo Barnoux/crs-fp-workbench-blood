@@ -70,12 +70,13 @@ def test_cluster_and_request_pages_have_backlinks(client, pid):
 
 def test_overview_stat_cards_and_fallback_button(client, pid):
     """The 4th stat carries avg/median/σ as a sub-line (not an uppercase
-    label), and the no-JS Apply button reads as the secondary control."""
+    label), and the no-JS Apply button reads as a real (enabled) control —
+    not a ghost button that looks disabled."""
     r = client.get(f"/p/{pid}/overview")
     body = r.text
     assert "Average incoming score" in body
     assert "median" in body and "σ" in body
-    assert 'class="btn-ghost"' in body
+    assert 'class="btn-sm"' in body
     assert 'role="img"' in body               # chart has an accessible name
     assert "10,000" in body                    # big counts get separators
 
@@ -108,18 +109,22 @@ def test_htmx_failed_actions_surface_inline(client, pid):
 def test_no_verdict_is_preselected(labeling_client):
     """UX plan 1.1: the forms must not anchor the analyst toward FP — no
     verdict radio arrives pre-checked, broad propagation ('all occurrences',
-    'as parameter', signature propagate) is opt-in, and every verdict select
-    starts on an explicit 'choose' placeholder instead of FP as the first
-    option. Source-token check on the rendered HTML (u1 has sibling u2, so
-    the propagate checkbox really renders)."""
+    'as parameter') is opt-in, and every verdict select starts on an
+    explicit 'choose' placeholder instead of FP as the first option. The
+    signature form itself is opt-in: it only renders once a signature is
+    selected from the score breakdown. Source-token check on the rendered
+    HTML (u1 has sibling u2)."""
     client, pid = labeling_client
-    # signature context in the URL — that is what renders the propagate control
+    # no signature selected — the signature verdict form is not offered
+    body = client.get(f"/p/{pid}/req/u1").text
+    assert 'name="sig_rule"' not in body
+    assert "No signature selected" in body
+    # signature context in the URL — that is what renders the form
     body = client.get(f"/p/{pid}/req/u1",
                       params={"sig_rule": "942460", "sig_target": "ARGS:x",
                               "sig_value": "alpha"}).text
     assert 'value="false-positive" checked' not in body
-    assert 'name="propagate" value="true" checked' not in body
-    assert "name=\"propagate\"" in body          # the opt-in control is there
+    assert 'name="sig_rule" value="942460"' in body   # the opt-in form is there
     assert '<option value=""' in body             # choose-placeholder, not FP-first
 
     body = client.get(f"/p/{pid}/cluster/942460").text
