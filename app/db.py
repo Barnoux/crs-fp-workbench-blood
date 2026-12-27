@@ -32,7 +32,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  format TEXT
 );
 CREATE TABLE IF NOT EXISTS ingest_stats(
   project_id INTEGER PRIMARY KEY,
@@ -223,6 +224,15 @@ def _migrate(conn):
         "app_host": "TEXT",
         "filtered_requests": "INTEGER NOT NULL DEFAULT 0",
         "filtered_waf": "INTEGER NOT NULL DEFAULT 0"})
+    # the ingest format on the project itself, so format-specific UI
+    # (the Caddy join diagnostics) can be shown only where it applies.
+    # Backfill: a project with an app scope or any join statistic was
+    # ingested from Caddy logs; everything else is the netnea Apache pair.
+    _add_missing_columns(conn, "projects", {"format": "TEXT"})
+    conn.execute("""UPDATE projects SET format='caddy' WHERE format IS NULL AND id IN
+        (SELECT project_id FROM ingest_stats WHERE app_host IS NOT NULL
+         OR joined_by_uri != 0 OR joined_by_time != 0 OR unjoined != 0)""")
+    conn.execute("UPDATE projects SET format='netnea' WHERE format IS NULL")
     # the known-good-IP fast path is withdrawn: its verdicts move to the
     # Deleted-verdicts ledger (labels they applied stay operative)
     conn.execute("UPDATE verdicts SET deleted_at=COALESCE(deleted_at, ?)"
@@ -293,13 +303,15 @@ def _migrate_stats_3nf(conn):
 
 # ------------------------------------------------------------- inserts
 
-def create_project(name: str, verify: dict) -> int:
+def create_project(name: str, verify: dict, fmt: str = "netnea") -> int:
     """Create a project and store its ingest verification (atomic stats,
-    mismatch sample) as the audit record of the ingest."""
+    mismatch sample) as the audit record of the ingest. `fmt` is the log
+    format ('netnea' Apache pair or 'caddy' JSON) — format-specific UI
+    keys off it."""
     sample = verify.get("mismatch_uids_sample") or []
     with get_db() as db:
-        cur = db.execute("INSERT INTO projects(name, created_at) VALUES (?,?)",
-                         (name or "Untitled project", _now()))
+        cur = db.execute("INSERT INTO projects(name, created_at, format) VALUES (?,?,?)",
+                         (name or "Untitled project", _now(), fmt))
         pid = cur.lastrowid
         db.execute("INSERT INTO ingest_stats(project_id, app_host, "
                    + ", ".join(_STAT_KEYS) + ") VALUES (?,?,"
@@ -363,6 +375,16 @@ def get_project(pid: int):
         return p
 
 
+def find_project_by_name(name: str):
+    """Newest project with this exact name (the demo-load dedup looks here
+    so repeated clicks reuse the existing demo instead of piling up
+    indistinguishable copies)."""
+    with get_db() as db:
+        row = db.execute("SELECT * FROM projects WHERE name=? ORDER BY id DESC LIMIT 1",
+                         (name,)).fetchone()
+        return dict(row) if row else None
+
+
 def ingest_stats(pid: int) -> dict:
     """The ingest verification record: atomic stats plus the mismatch sample."""
     with get_db() as db:
@@ -398,20 +420,6 @@ def get_request(pid: int, uid: str):
         row = db.execute(
             "SELECT * FROM requests WHERE project_id=? AND unique_id=?", (pid, uid)).fetchone()
         return dict(row) if row else None
-
-
-def set_request_label(pid: int, uid: str, label: str | None, note: str | None):
-    """Whole-request convenience: label ALL alerts of the request."""
-    bulk_set_label(pid, [uid], label, note)
-
-
-def bulk_set_label(pid: int, uids: list[str], label: str | None, note: str | None) -> int:
-    """Explicitly label all alerts of requests and clear their pattern provenance."""
-    q = ("UPDATE alerts SET label=?, label_note=?, label_source=NULL"
-         " WHERE project_id=? AND unique_id=?")
-    with get_db() as db:
-        cur = db.executemany(q, [(label, note, pid, u) for u in uids])
-        return cur.rowcount
 
 
 def bulk_set_alert_label(pid: int, alert_ids: list[int], label: str | None,

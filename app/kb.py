@@ -290,6 +290,20 @@ CURATED: dict[int, dict] = {
 }
 
 
+# Rules whose exclusion silently disarms OTHER rules. The dependent reads
+# state its feeder writes (TX counters, reputation variables); excluding
+# the feeder — by id or tag, anywhere — silences the dependent there, and
+# the loss leaves no log evidence. Chains verified against the CRS source
+# with tools/verify_rule_independence.py; extend only with a chain that
+# reading proves. A chain is listed only while every rule it names exists
+# in the generated layer (kb_generated) — e.g. the CRS 3.3.0 http:bl chain
+# (910140 → 910150/160/170/180) is omitted here because that family is not
+# in the current generated facts.
+FEEDERS: dict[int, list[int]] = {
+    921170: [921180],   # HPP: 921170 (pass,nolog) counts, 921180 fires
+}
+
+
 def _stub(rule_id: int, alert_meta: dict) -> dict:
     """Fallback for a rule neither layer knows (custom/local rules)."""
     meta = alert_meta or {}
