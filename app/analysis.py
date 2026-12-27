@@ -9,6 +9,7 @@ Mirrors the netnea tutorial-8 methodology:
 from __future__ import annotations
 
 import collections
+import functools
 import re
 from typing import Iterable
 
@@ -39,6 +40,7 @@ _LONG_HEX_RE = re.compile(r"^[0-9a-fA-F]{12,}$")
 _LONG_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+=-]{20,}$")
 
 
+@functools.lru_cache(maxsize=8192)
 def uri_pattern(uri: str | None) -> str:
     """Normalize a URI for (URI, target) grouping.
 
@@ -47,7 +49,12 @@ def uri_pattern(uri: str | None) -> str:
     every request looks like a different endpoint and the sub-splits explode.
     The pattern keeps what identifies the endpoint, collapses the rest:
     query strings are dropped, uuid / long-hex / long-token path segments
-    become {id}. Short and numeric segments (like Drupal's /node/8) stay."""
+    become {id}. Short and numeric segments (like Drupal's /node/8) stay.
+
+    Memoized: a page matches N patterns against M alerts and would
+    otherwise re-run the segment regexes N×M times; distinct URIs are
+    far fewer than alerts, so the cache collapses that to ~distinct-URI
+    work. Pure string -> string, so caching cannot change behavior."""
     if not uri:
         return ""
     path = uri.split("?", 1)[0]
@@ -526,13 +533,15 @@ def _pattern_matcher(kind: str, value: str):
     raise ValueError(f"unknown verdict kind: {kind}")
 
 
-def pattern_matches(pid: int, kind: str, value: str) -> dict:
+def pattern_matches(pid: int, kind: str, value: str,
+                    alerts: list[dict] | None = None) -> dict:
     """All occurrences of a generalizable verdict pattern, across ALL rules.
 
     This is the "relate" engine: a payload verdict on one rule's cluster view
     also covers the same payload firing under other rules / on other requests.
     kind: 'payload' (value = payload string), 'combo' (value = "uri<TAB>target"),
-    'param' (value = parameter name).
+    'param' (value = parameter name). `alerts` may be a preloaded list of
+    db.crs_alerts_iter(pid) rows so a page with many patterns scans once.
     """
     uids: set = set()
     rules: collections.Counter = collections.Counter()
@@ -542,7 +551,8 @@ def pattern_matches(pid: int, kind: str, value: str) -> dict:
     n_open = 0
 
     match = _pattern_matcher(kind, value)
-    for a in db.crs_alerts_iter(pid):
+    src = alerts if alerts is not None else db.crs_alerts_iter(pid)
+    for a in src:
         if match(a):
             n_alerts += 1
             if a["label"] not in (FP, TP):
@@ -557,21 +567,27 @@ def pattern_matches(pid: int, kind: str, value: str) -> dict:
 
 
 def verdicts_with_coverage(pid: int) -> list[dict]:
-    """All recorded verdict patterns with live coverage (for the Verdicts tab)."""
-    out = []
-    for v in db.verdicts(pid):
-        cov = pattern_matches(pid, v["kind"], v["value"])
-        out.append({**v, "coverage": cov})
-    return out
+    """All recorded verdict patterns with live coverage (for the Verdicts tab).
+
+    The alerts are loaded ONCE and every pattern matches against that list —
+    the ledger renders after every judgments action, and a per-pattern table
+    scan made each action pay O(patterns × alerts)."""
+    rows = db.verdicts(pid)
+    if not rows:
+        return []
+    alerts = list(db.crs_alerts_iter(pid))
+    return [{**v, "coverage": pattern_matches(pid, v["kind"], v["value"], alerts)}
+            for v in rows]
 
 
-def _matching_alerts(pid: int, kind: str, value: str) -> list[dict]:
+def _matching_alerts(pid: int, kind: str, value: str,
+                      alerts: list[dict] | None = None) -> list[dict]:
     """Alerts a pattern touches. Withdrawn kinds (the removed IP-verdict
     fast path) match nothing: the ledger shows their history, not live
     coverage they can no longer define."""
     if kind not in ("payload", "combo", "param"):
         return []
-    return alerts_for_pattern(pid, kind, value)
+    return alerts_for_pattern(pid, kind, value, alerts)
 
 
 def deleted_verdicts_with_coverage(pid: int) -> list[dict]:
@@ -580,9 +596,13 @@ def deleted_verdicts_with_coverage(pid: int) -> list[dict]:
     Deletion withdraws the judgment but never orphans it: the reason stays,
     next to a live count of the alerts still carrying the labels this
     pattern applied (and that nothing re-judged since)."""
+    rows = db.deleted_verdicts(pid)
+    if not rows:
+        return []
+    alerts = list(db.crs_alerts_iter(pid))
     out = []
-    for v in db.deleted_verdicts(pid):
-        still = [a for a in _matching_alerts(pid, v["kind"], v["value"])
+    for v in rows:
+        still = [a for a in _matching_alerts(pid, v["kind"], v["value"], alerts)
                  if a["label"] == v["label"]]
         out.append({**v,
                     "live_labels": len(still),
@@ -1234,10 +1254,17 @@ def label_summary(pid: int) -> dict:
 
 # ------------------------------------------------------- alert scope helpers
 
-def alerts_for_pattern(pid: int, kind: str, value: str) -> list[dict]:
-    """Alert rows matching a generalizable verdict pattern (all rules)."""
+def alerts_for_pattern(pid: int, kind: str, value: str,
+                       alerts: list[dict] | None = None) -> list[dict]:
+    """Alert rows matching a generalizable verdict pattern (all rules).
+
+    `alerts` may be a preloaded list of the rows db.crs_alerts_iter(pid)
+    yields — a page that matches MANY patterns (the judgments ledger, the
+    exclusion candidates) scans the table once and passes the list, instead
+    of rescanning per pattern."""
     match = _pattern_matcher(kind, value)
-    return [a for a in db.crs_alerts_iter(pid) if match(a)]
+    src = alerts if alerts is not None else db.crs_alerts_iter(pid)
+    return [a for a in src if match(a)]
 
 
 def alerts_for_value(pid: int, rule_id: int, value: str) -> list[dict]:
@@ -1779,8 +1806,11 @@ def exclusion_candidates(pid: int, threshold: int = 5,
     live_fp = [v for v in db.verdicts(pid) if v["label"] == FP]
     scores = {r["unique_id"]: (r["score_in"] or 0)
               for r in db.requests_iter(pid)}
+    # one scan of the CRS alerts feeds every pattern lookup below (per
+    # candidate, per consolidation) — this lens re-costs on every action
+    alerts = list(db.crs_alerts_iter(pid))
     rules_per_uid: dict = collections.defaultdict(collections.Counter)
-    for a in db.crs_alerts_iter(pid):
+    for a in alerts:
         rules_per_uid[a["unique_id"]][a["rule_id"]] += 1
     # requests the analyst has judged as attacks (a TP alert anywhere on
     # them, any rule — the request is the thing the WAF blocks)
@@ -1788,12 +1818,12 @@ def exclusion_candidates(pid: int, threshold: int = 5,
 
     cands, alerts_by_vid, scope_by_key = {}, {}, {}
     for v in live_fp:
-        alerts = alerts_for_pattern(pid, v["kind"], _pattern_of(v))
-        alerts_by_vid[v["id"]] = alerts
+        alerts_of = alerts_for_pattern(pid, v["kind"], _pattern_of(v), alerts)
+        alerts_by_vid[v["id"]] = alerts_of
         scope_by_key[_candidate_key(v["kind"], v["value"], v["uri"],
-                                    v["target"])] = alerts
+                                    v["target"])] = alerts_of
         cands[v["id"]] = _candidate_for(
-            v, alerts, scores, rules_per_uid, threshold, tp_uids)
+            v, alerts_of, scores, rules_per_uid, threshold, tp_uids)
 
     # consolidation: verdicts whose whole scope is one parameter, grouped;
     # a live param verdict on that name already IS the broad candidate
@@ -1812,12 +1842,12 @@ def exclusion_candidates(pid: int, threshold: int = 5,
         if len(vids) < 2:
             continue
         folded.update(vids)
-        alerts = alerts_for_pattern(pid, "param", name)
-        scope_by_key[f"param:{name}"] = alerts
-        rules = sorted({a["rule_id"] for a in alerts})
-        cost = _candidate_cost(alerts, set(rules), scores, rules_per_uid,
+        palerts = alerts_for_pattern(pid, "param", name, alerts)
+        scope_by_key[f"param:{name}"] = palerts
+        rules = sorted({a["rule_id"] for a in palerts})
+        cost = _candidate_cost(palerts, set(rules), scores, rules_per_uid,
                                threshold, tp_uids)
-        _scope_context(alerts, cost)
+        _scope_context(palerts, cost)
         components = [cands[vid] for vid in vids]
         notes = " / ".join(dict.fromkeys(
             c["note"] for c in components if c["note"]))
