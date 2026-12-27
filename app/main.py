@@ -176,6 +176,25 @@ def _missing_label_error(label: str) -> str | None:
     return None
 
 
+def _label_or_error(request: Request, pid: int, label: str, exists=None):
+    """The gate every labeling POST passes, in one place: a CHOSEN verdict
+    first, then the acted-on target's existence, then a known verdict
+    value. `exists` is a () -> (ok, message) callable for the target check.
+    Returns (cleaned label, None) — a None label is an explicit clear — or
+    (None, error response) to return from the route."""
+    err = _missing_label_error(label)
+    if err:
+        return None, _action_error(request, err, pid=pid)
+    if exists is not None:
+        ok, message = exists()
+        if not ok:
+            return None, _action_error(request, message, status=404, pid=pid)
+    lab = _clean_label(label)
+    if lab is not None and lab not in VERDICT_VALUES:
+        return None, _action_error(request, f"Unknown verdict: {label}", pid=pid)
+    return lab, None
+
+
 def _justification_error(note: str) -> str | None:
     """Broad/pattern verdicts must carry a justification — the note is the
     audit trail for every alert the action labels (UX plan 0.3). Precise
@@ -389,11 +408,7 @@ def create_demo(request: Request):
     with open(os.path.join(DEMO_DIR, "tutorial-8-example-error.log")) as f:
         error_text = f.read()
     res = ingest(access_text, error_text)
-    verify = res.verification_summary
-    verify["mismatch_uids_sample"] = res.mismatch_uids[:20]
-    pid = db.create_project(DEMO_NAME, verify, "netnea")
-    db.insert_dataset(pid, res.requests, res.alerts)
-    return RedirectResponse(f"/p/{pid}", status_code=303)
+    return _finish_create(request, DEMO_NAME, res, fmt="netnea")
 
 
 @app.post("/p/{pid}/delete")
@@ -646,14 +661,10 @@ def label_request(pid: int, uid: str, request: Request,
     exclusion candidates are built from alert/pattern labels. For finer
     judgment use the per-match-group forms in the score breakdown —
     labeling one parameter does NOT confirm the others."""
-    err = _missing_label_error(label)
+    lab, err = _label_or_error(request, pid, label,
+                               lambda: (_request_exists(pid, uid), "Unknown request id"))
     if err:
-        return _action_error(request, err, pid=pid)
-    if not _request_exists(pid, uid):
-        return _action_error(request, "Unknown request id", status=404, pid=pid)
-    lab = _clean_label(label)
-    if lab is not None and lab not in VERDICT_VALUES:
-        return _action_error(request, f"Unknown verdict: {label}", pid=pid)
+        return err
     source = _signature_source(pid, uid, sig_rule, sig_target, sig_value)
     if source is None:
         return _action_error(
@@ -776,14 +787,10 @@ def label_alert_group_route(pid: int, uid: str, request: Request,
                              label: str = Form(""), note: str = Form("")):
     """Per-match-group verdict: label only this (rule, target, value) alert group
     on this request — the precise, parameter-scoped judgment unit."""
-    err = _missing_label_error(label)
+    lab, err = _label_or_error(request, pid, label,
+                               lambda: (_request_exists(pid, uid), "Unknown request id"))
     if err:
-        return _action_error(request, err, pid=pid)
-    if not _request_exists(pid, uid):
-        return _action_error(request, "Unknown request id", status=404, pid=pid)
-    lab = _clean_label(label)
-    if lab is not None and lab not in VERDICT_VALUES:
-        return _action_error(request, f"Unknown verdict: {label}", pid=pid)
+        return err
     mv = None if matched_value == "" or matched_value == "None" else matched_value
     fv = None if full_value == "" or full_value == "None" else full_value
     db.label_alert_group(pid, uid, rule_id, target, mv, fv, lab, note or None)
@@ -848,6 +855,38 @@ def _zero_match(undo: dict, matched) -> dict:
     if undo is not None and not matched:
         undo["zero"] = True
     return undo
+
+
+def _apply_pattern(request: Request, pid: int, kind: str, value: str,
+                   lab: str | None, note: str, previous: dict | None,
+                   selection, desc: str, respond):
+    """The shared apply tail of a single pattern verdict (combo, cluster
+    payload/parameter value, project value): justification first, then
+    record the verdict and its source, label the selection, withdraw the
+    previous pattern on clear, and offer undo only for a NEW pattern (a
+    re-judgment replaces the previous verdict record, so there is no prior
+    state left to restore) — stamped with a zero-match warning when the
+    pattern matches nothing.
+    selection() returns the alerts to label; respond(undo) renders the
+    route's answer."""
+    if lab is not None:
+        err = _justification_error(note)
+        if err:
+            return _action_error(request, err, pid=pid)
+    source = None
+    verdict_id = None
+    if lab:
+        verdict_id = db.add_verdict(pid, kind, value, lab, note or None)
+        source = f"verdict:{verdict_id}"
+    alerts = selection()
+    db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note or None, source)
+    if lab is None and previous is not None:
+        db.delete_verdict(pid, previous["id"])
+    undo = ({"vid": verdict_id, "n": len(alerts), "desc": desc}
+            if lab and previous is None else None)
+    if undo is not None:
+        _zero_match(undo, analysis.alerts_for_pattern(pid, kind, value))
+    return respond(undo)
 
 
 @app.get("/p/{pid}/cluster/{rid}/combo", response_class=HTMLResponse)
@@ -949,14 +988,10 @@ def cluster_label_combo(pid: int, rid: int, request: Request,
     UNREVIEWED alerts. Re-judgment updates alerts owned by the previous pattern;
     explicit judgments are preserved. Clearing withdraws the pattern and removes
     only labels owned by it, within this rule or across ANY rule when propagated."""
-    err = _missing_label_error(label)
+    lab, err = _label_or_error(request, pid, label,
+                               lambda: (_cluster_exists(pid, rid), "No alerts for this rule"))
     if err:
-        return _action_error(request, err, pid=pid)
-    if not _cluster_exists(pid, rid):
-        return _action_error(request, "No alerts for this rule", status=404, pid=pid)
-    lab = _clean_label(label)
-    if lab is not None and lab not in VERDICT_VALUES:
-        return _action_error(request, f"Unknown verdict: {label}", pid=pid)
+        return err
     pattern = f"{uri}\t{target}"
     previous = _live_verdict(pid, "combo", pattern)
     if preview:
@@ -965,27 +1000,12 @@ def cluster_label_combo(pid: int, rid: int, request: Request,
         alerts = _combo_alerts_to_label(pid, rid, uri, target, pattern, lab,
                                         apply_matches, previous)
         return _preview_response(request, alerts, lab, pid)
-    if lab is not None:
-        err = _justification_error(note)
-        if err:
-            return _action_error(request, err, pid=pid)
-    source = None
-    if lab:
-        verdict_id = db.add_verdict(pid, "combo", pattern, lab, note or None)
-        source = f"verdict:{verdict_id}"
-    alerts = _combo_alerts_to_label(pid, rid, uri, target, pattern, lab,
-                                    apply_matches, previous)
-    db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note or None, source)
-    if lab is None and previous is not None:
-        db.delete_verdict(pid, previous["id"])
-    # Undo is offered only for a NEW pattern: a re-judgment replaces the
-    # previous verdict record, so there is no prior state left to restore.
-    undo = ({"vid": verdict_id, "n": len(alerts),
-             "desc": f"{uri} {target}".strip()}
-            if lab and previous is None else None)
-    if undo is not None:
-        _zero_match(undo, analysis.alerts_for_pattern(pid, "combo", pattern))
-    return _cluster_respond(request, pid, rid, show=show, undo=undo)
+    return _apply_pattern(
+        request, pid, "combo", pattern, lab, note, previous,
+        selection=lambda: _combo_alerts_to_label(
+            pid, rid, uri, target, pattern, lab, apply_matches, previous),
+        desc=f"{uri} {target}".strip(),
+        respond=lambda undo: _cluster_respond(request, pid, rid, show=show, undo=undo))
 
 
 def _value_alerts_to_label(pid: int, rid: int, value: str, kind: str,
@@ -1021,14 +1041,10 @@ def cluster_label_value(pid: int, rid: int, request: Request,
     New broad actions fill only unreviewed matches. Re-judgment updates only
     alerts owned by the previous pattern; explicit judgments are preserved.
     Clearing withdraws the pattern and removes only its owned labels."""
-    err = _missing_label_error(label)
+    lab, err = _label_or_error(request, pid, label,
+                               lambda: (_cluster_exists(pid, rid), "No alerts for this rule"))
     if err:
-        return _action_error(request, err, pid=pid)
-    if not _cluster_exists(pid, rid):
-        return _action_error(request, "No alerts for this rule", status=404, pid=pid)
-    lab = _clean_label(label)
-    if lab is not None and lab not in VERDICT_VALUES:
-        return _action_error(request, f"Unknown verdict: {label}", pid=pid)
+        return err
     kind = "param" if as_param else "payload"
     previous = _live_verdict(pid, kind, value)
     if preview:
@@ -1037,24 +1053,12 @@ def cluster_label_value(pid: int, rid: int, request: Request,
         alerts = _value_alerts_to_label(pid, rid, value, kind, lab,
                                         apply_matches, previous)
         return _preview_response(request, alerts, lab, pid)
-    if lab is not None:
-        err = _justification_error(note)
-        if err:
-            return _action_error(request, err, pid=pid)
-    source = None
-    if lab:
-        verdict_id = db.add_verdict(pid, kind, value, lab, note or None)
-        source = f"verdict:{verdict_id}"
-    alerts = _value_alerts_to_label(pid, rid, value, kind, lab,
-                                    apply_matches, previous)
-    db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note or None, source)
-    if lab is None and previous is not None:
-        db.delete_verdict(pid, previous["id"])
-    undo = ({"vid": verdict_id, "n": len(alerts), "desc": value}
-            if lab and previous is None else None)
-    if undo is not None:
-        _zero_match(undo, analysis.alerts_for_pattern(pid, kind, value))
-    return _cluster_respond(request, pid, rid, show=show, undo=undo)
+    return _apply_pattern(
+        request, pid, kind, value, lab, note, previous,
+        selection=lambda: _value_alerts_to_label(
+            pid, rid, value, kind, lab, apply_matches, previous),
+        desc=value,
+        respond=lambda undo: _cluster_respond(request, pid, rid, show=show, undo=undo))
 
 
 @app.post("/p/{pid}/cluster/{rid}/label-param-echoes")
@@ -1072,14 +1076,10 @@ def cluster_label_param_echoes(pid: int, rid: int, request: Request,
     verdict is withdrawable from its row form or the ledger. No undo toast:
     the batch replaces N patterns, and the re-rendered rows are the
     immediate feedback."""
-    err = _missing_label_error(label)
+    lab, err = _label_or_error(request, pid, label,
+                               lambda: (_cluster_exists(pid, rid), "No alerts for this rule"))
     if err:
-        return _action_error(request, err, pid=pid)
-    if not _cluster_exists(pid, rid):
-        return _action_error(request, "No alerts for this rule", status=404, pid=pid)
-    lab = _clean_label(label)
-    if lab is not None and lab not in VERDICT_VALUES:
-        return _action_error(request, f"Unknown verdict: {label}", pid=pid)
+        return err
     detail = analysis.cluster_detail(pid, rid)
     names = [p["value"] for p in detail["payloads"] if p["is_param"]] \
         if detail else []
@@ -1129,12 +1129,9 @@ def label_value_project(pid: int, request: Request,
     fills unreviewed matches and alerts owned by the previous pattern under
     ANY rule; explicit judgments are preserved. Last judgment wins for the
     pattern; clearing withdraws it into the Deleted-verdicts ledger."""
-    err = _missing_label_error(label)
+    lab, err = _label_or_error(request, pid, label)
     if err:
-        return _action_error(request, err, pid=pid)
-    lab = _clean_label(label)
-    if lab is not None and lab not in VERDICT_VALUES:
-        return _action_error(request, f"Unknown verdict: {label}", pid=pid)
+        return err
     if not value:
         return _action_error(request, "Missing value", pid=pid)
     kind = "param" if as_param else "payload"
@@ -1145,24 +1142,12 @@ def label_value_project(pid: int, request: Request,
         alerts = _broad_action_alerts(
             analysis.alerts_for_pattern(pid, kind, value), lab, previous)
         return _preview_response(request, alerts, lab, pid)
-    if lab is not None:
-        err = _justification_error(note)
-        if err:
-            return _action_error(request, err, pid=pid)
-    source = None
-    if lab:
-        verdict_id = db.add_verdict(pid, kind, value, lab, note or None)
-        source = f"verdict:{verdict_id}"
-    alerts = _broad_action_alerts(
-        analysis.alerts_for_pattern(pid, kind, value), lab, previous)
-    db.bulk_set_alert_label(pid, [a["id"] for a in alerts], lab, note or None, source)
-    if lab is None and previous is not None:
-        db.delete_verdict(pid, previous["id"])
-    undo = ({"vid": verdict_id, "n": len(alerts), "desc": value}
-            if lab and previous is None else None)
-    if undo is not None:
-        _zero_match(undo, analysis.alerts_for_pattern(pid, kind, value))
-    return _redirect_back(request, f"/p/{pid}/judgments", undo)
+    return _apply_pattern(
+        request, pid, kind, value, lab, note, previous,
+        selection=lambda: _broad_action_alerts(
+            analysis.alerts_for_pattern(pid, kind, value), lab, previous),
+        desc=value,
+        respond=lambda undo: _redirect_back(request, f"/p/{pid}/judgments", undo))
 
 
 # -------------------------------------------------------------- hotspots
