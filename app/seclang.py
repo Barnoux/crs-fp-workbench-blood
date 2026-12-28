@@ -53,9 +53,17 @@ def parse_entries(text: str) -> list[dict]:
     """Conf text -> the msc_pyparser AST entries, or ParseError.
 
     Comment and blank lines are kept (the caller skips them); the order
-    is source order. The two guards from the module docstring run here."""
+    is source order. The two guards from the module docstring run here.
+
+    Line endings are normalized to LF first: a continuation backslash
+    before CRLF makes the lexer's "unterminated line" hack fire (it
+    reads \\ + \\r\\n as backslash + two newlines), which resets the
+    lexer mid-rule and fails on the next line's opening quote. Real
+    ModSecurity accepts CRLF conf files, so normalizing matches the
+    engine, not the parser's quirk."""
     import msc_pyparser
 
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     try:
         parser = msc_pyparser.MSCParser()
         parser.parser.parse(text)

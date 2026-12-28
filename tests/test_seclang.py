@@ -58,6 +58,33 @@ def test_crlf_and_lf_parse_identically():
                           ("SecRuleRemoveById", 4)]
 
 
+def test_crlf_continuation_line_parses():
+    """The reported bug: a continuation backslash before CRLF made the
+    lexer's "unterminated line" hack fire (it reads \\ + \\r\\n as
+    backslash followed by two newlines), resetting the lexer mid-rule —
+    the next line's opening quote then died as an illegal token
+    ("Lexer error ... column 4"). A Windows-sourced tutorial-8 exclusion
+    file carries exactly this shape. Line endings are normalized to LF
+    before parsing: real ModSecurity accepts CRLF conf files."""
+    lf = ('# comment\n'
+          'SecRule REQUEST_URI "@beginsWith /drupal/index.php/contextual/render" \\\n'
+          '    "phase:1,nolog,pass,id:10000,ctl:ruleRemoveTargetById=942431;ARGS:ids[]"\n')
+    entries = parse_entries(lf.replace("\n", "\r\n"))
+    rules = [e for e in entries if e["type"] == "SecRule"]
+    assert len(rules) == 1
+    assert rules[0]["operator"] == "@beginsWith"
+    ctl = next(a for a in rules[0]["actions"] if a["act_name"] == "ctl")
+    assert ctl["act_arg_val"] == "942431"
+    assert ctl["act_arg_val_param"] == "ARGS"
+    assert ctl["act_arg_val_param_val"] == "ids[]"
+
+
+def test_lone_cr_line_endings_parse_like_lf():
+    lf = ('SecRule REQUEST_URI "@streq /x" "id:1,phase:1,pass,nolog"\n')
+    entries = parse_entries(lf.replace("\n", "\r"))
+    assert [e["type"] for e in entries] == ["SecRule"]
+
+
 def test_logical_lines_join_continuations_first_line_wins():
     text = ('SecRule REQUEST_URI "@beginsWith /x" \\\n'
             '    "id:1,phase:1,pass,nolog"\n'
