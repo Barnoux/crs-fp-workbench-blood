@@ -11,7 +11,7 @@ data table stays the a11y fallback):
   are cumulative sums mapped through the log axis; the axis title, the
   note and the aria-label all say "log" so the shape is never misread,
   and the table keeps the exact numbers);
-- each bar STACKS the requests' analyst verdicts (confirmed clean / true
+- each bar STACKS the requests' analyst judgments (confirmed clean / true
   positives / partial / unreviewed / no-alerts — the app's badge hues), so
   the score where the clean traffic ends and the judged attacks begin is
   visible at a glance;
@@ -84,7 +84,7 @@ def test_overview_chart_renders_with_threshold_context(client_with_shared_demo):
     # no-JS story; the phrasing is also pinned by the routes suite) — and
     # says the ordinate is logarithmic, so the shape is never misread
     assert "filtered requests; threshold 5 blocks" in body
-    assert "stacks the requests' analyst verdicts" in body
+    assert "stacks the requests' analyst judgments" in body
     assert "logarithmic axis" in body
     # the config the script consumes (numbers-only JSON, autoescape-safe)
     assert "threshold: 5" in body and f"pid: {pid}," in body

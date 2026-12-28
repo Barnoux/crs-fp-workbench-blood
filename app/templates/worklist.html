@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_icons.html" import alert %}
+{% from "_glossary.html" import term %}
 {% block title %}Worklist — {{ project.name }}{% endblock %}
 {% block content %}
 <h1>Worklist <span class="small">what needs your judgment next</span></h1>
@@ -36,9 +37,9 @@ not reconstruct from their alerts. Analysis may be unreliable — check the log 
 <h2>By rule <span class="small">one cluster per rule — owed judgment first, then tuning candidates</span></h2>
 
 {% if next_up %}
-<p class="small"><b>Tuning candidates</b> — rules carrying confirmed-FP mass:
+<p class="small"><b>{{ term("tuning candidate") }}s</b> — rules carrying confirmed-false-positive {{ term("mass") }}:
 {% for c in next_up %}<a href="/p/{{ project.id }}/cluster/{{ c.rule_id }}"><b>{{ c.rule_id }}</b></a>
-<span class="small">({{ c.n_fp | pc('FP alert') }}, {{ c.mass_fp | num }} pts){{ ", " if not loop.last }}</span>{% endfor %}.
+<span class="small">({{ c.n_fp | pc('false-positive alert') }}, {{ c.mass_fp | num }} pts){{ ", " if not loop.last }}</span>{% endfor %}.
 Open a cluster to hunt its evidence and scope the exclusion as narrowly as possible.</p>
 {% endif %}
 
@@ -47,9 +48,9 @@ Open a cluster to hunt its evidence and scope the exclusion as narrowly as possi
   <thead>
   <tr>
     <th>Rule</th><th>Message</th><th class="num">PL</th><th>Class</th>
-    <th class="num">Alerts</th><th class="num">Mass</th><th class="num">Mass %</th>
+    <th class="num">Alerts</th><th class="num">{{ term("mass") }}</th><th class="num">Mass %</th>
     <th class="num">Requests</th><th class="num">URIs</th><th class="num">Targets</th>
-    <th>Labels (FP / TP / unrev)</th><th>Why next</th>
+    <th>Judgments (FP / TP / open)</th><th>Why next</th>
   </tr>
   </thead>
   <tbody>
@@ -112,9 +113,9 @@ Open a cluster to hunt its evidence and scope the exclusion as narrowly as possi
 {% endif %}
 
 <p class="small">The worklist: tuples whose requests were <b>blocked by the WAF while
-still unreviewed</b> sort first (blind spots), then tuples with unreviewed mass,
-heaviest first. A tuple that is <b>fully labeled</b> is <b>ok</b> — your verdicts already
-carry the judgment, so it needs no custom-rule coverage and sorts last.
+still unreviewed</b> sort first ({{ term("blind spot") }}s), then tuples with unreviewed {{ term("mass") }},
+heaviest first. A tuple that is <b>fully judged</b> is <b>ok</b> — your judgments already
+cover it, so it needs no custom-rule coverage and sorts last.
 <b>Covered</b> means one of your own 900-series rules already fires
 on that endpoint (see <a href="/p/{{ project.id }}/coverage">Coverage</a>) —
 for tuples still generating unjudged mass, coverage is what would silence them
@@ -125,7 +126,7 @@ in the WAF conf.</p>
   <table>
     <thead>
     <tr><th>Endpoint</th><th>Target</th><th>Matched payload</th><th>Status</th><th class="num">Alerts</th>
-        <th class="num">Mass</th><th class="num">FP mass</th><th class="num">Requests</th>
+        <th class="num">{{ term("mass") }}</th><th class="num">FP mass</th><th class="num">Requests</th>
         <th class="num">Blocked</th>
         <th>Rules</th><th>Labels</th><th>Your coverage</th></tr>
     </thead>

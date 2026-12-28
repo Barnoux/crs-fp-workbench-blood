@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_glossary.html" import term %}
 {% block title %}Overview — {{ project.name }}{% endblock %}
 {% block content %}
 <h1>Overview <span class="small">where the noise is — score distribution and the blocking threshold</span></h1>
@@ -30,7 +31,7 @@ other apps were excluded at ingest.</p>
      it in place (the chart script lives inside main, so it re-runs too).
      The Apply button stays as the no-JS fallback. #}
   <form method="get" action="/p/{{ project.id }}/overview">
-    <label>Blocking threshold
+    <label>Blocking {{ term("threshold") }}
       <input type="range" name="threshold" value="{{ threshold }}" min="1"
              max="{{ dist.freq.keys() | max if dist.freq else 175 }}"
              hx-get="/p/{{ project.id }}/overview" hx-include="closest form"
@@ -66,7 +67,7 @@ other apps were excluded at ingest.</p>
 <div class="ok"><b>Suppressed view:</b> every confirmed-false-positive alert's points
 are removed from the scores — the distribution your exclusions would leave.
 <b>{{ blocked | pc('request') }}</b> would still be blocked at
-threshold {{ threshold }} — the requests your verdicts do not cover yet.</div>
+{{ term("threshold") }} {{ threshold }} — the requests your judgments do not cover yet.</div>
 {% endif %}
 
 <div class="grid">
@@ -82,16 +83,16 @@ threshold {{ threshold }} — the requests your verdicts do not cover yet.</div>
   <h2>Score distribution</h2>
   {% if dist.freq %}
   <div class="chart-wrap"><canvas id="distChart" role="img" tabindex="0"
-       aria-label="Bar chart of the incoming anomaly-score distribution across {{ dist.total }} filtered requests{% if suppress %}, with confirmed-FP alert points removed (suppressed view){% endif %}; threshold {{ threshold }} blocks {{ blocked }} of them; each bar stacks the requests' analyst verdicts; request counts on a logarithmic axis; the distribution table below carries the same numbers, with links to the same requests"></canvas></div>
+       aria-label="Bar chart of the incoming anomaly-score distribution across {{ dist.total }} filtered requests{% if suppress %}, with confirmed-FP alert points removed (suppressed view){% endif %}; threshold {{ threshold }} blocks {{ blocked }} of them; each bar stacks the requests' analyst judgments; request counts on a logarithmic axis; the distribution table below carries the same numbers, with links to the same requests"></canvas></div>
   <p class="small">{% if suppress %}<b>Suppressed view</b> — the scores are what your
-  confirmed-FP verdicts would leave once deployed as exclusions; the request drill links
+  confirmed-false-positive judgments would leave once deployed as exclusions; the request drill links
   live in the raw view (switch suppression off).{% else %}The x-axis is linear — bars sit
   at their true score positions.{% endif %}
   The y-axis is <b>logarithmic</b>: the dominant low-score mass and the thin
   attack tail both stay readable — segment heights are not proportional to their
   counts, the table below has the exact numbers.
   The shaded zone marks the blocked side of the threshold {{ threshold }}. Each bar stacks the
-  analyst's verdicts — confirmed clean (green), true positives (red, diagonally hatched),
+  analyst's judgments — confirmed clean (green), true positives (red, diagonally hatched),
   partial (yellow), unreviewed and no-alert requests (greys) — so the score where the clean
   traffic ends and the judged attacks begin is visible at a glance. Segment outlines and the
   hatch carry the split without relying on color vision. Click a segment to inspect exactly

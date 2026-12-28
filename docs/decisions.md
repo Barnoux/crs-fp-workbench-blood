@@ -271,6 +271,18 @@ revisit, the file reference takes you to the argument.
     color-AND-shape (hatched TPs, outlined segments) so they survive
     color-blind viewing; the legend is a key, not a filter (hiding a
     series would silently shorten the stacks) (overview chart).
+66. **[added in the UX pass] One noun per concept, defined at point of
+    use.** The UI speaks *judgment* (the act), *false positive /
+    true positive* (the values, spelled out in prose; FP/TP only in
+    compact badges), *pattern* (the generalization) — never the
+    verdict/label/judgment soup. Bespoke terms (mass, blind spot,
+    residual detection, feeder, threshold, sub-split, tuning
+    candidate, phase-1 rules) render as defined terms (`<dfn>`): the
+    one-line plain-language definition is always in the accessibility
+    tree (opacity, never display:none) and revealed on hover AND
+    keyboard focus; the popover is absolutely positioned, so revealing
+    it never shifts layout; no JavaScript is involved
+    (`templates/_glossary.html`, `.term`/`.term-def` in style.css).
 59. **The ordinate is logarithmic and says so;** the table keeps the
     exact numbers (overview).
 60. **The suppress-confirmed-FP-noise switch drops its drill links**

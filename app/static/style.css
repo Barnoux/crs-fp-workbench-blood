@@ -402,3 +402,22 @@ a.jump-item:hover, a.jump-item:focus-visible { background: var(--hover); text-de
                 min-width: 24px; min-height: 24px; display: inline-flex;
                 align-items: center; justify-content: center; }
 .fpwb-toast-x:hover { color: var(--red); }
+
+/* ---- glossary: bespoke terms defined at point of use ---------------------- */
+/* The word renders with a dotted underline; the one-line plain-language
+   definition is ALWAYS in the accessibility tree (opacity, never
+   display:none) and is revealed on hover AND keyboard focus. The
+   popover is absolutely positioned, so revealing it never shifts layout. */
+.term { text-decoration: underline dotted var(--muted) 1px;
+        text-underline-offset: 2px; cursor: help; position: relative; }
+.term:focus { outline: 1px solid var(--accent); outline-offset: 2px;
+              border-radius: 2px; }
+.term-def { position: absolute; left: 0; top: calc(100% + 4px); z-index: 30;
+            min-width: 200px; max-width: 320px; width: max-content;
+            background: var(--card); color: var(--ink);
+            border: 1px solid var(--line); border-radius: 6px;
+            padding: 6px 10px; font-size: var(--fs-small);
+            box-shadow: 0 6px 20px rgba(2, 6, 23, .18);
+            opacity: 0; pointer-events: none;
+            transition: opacity .12s ease; }
+.term:hover .term-def, .term:focus .term-def { opacity: 1; }

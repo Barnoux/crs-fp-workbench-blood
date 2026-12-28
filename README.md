@@ -298,6 +298,14 @@ Run the tests:
 
 ## Keyboard & speed
 
+- **Plain language at point of use** — the app's vocabulary is fixed:
+  a *judgment* is the act, *false positive / true positive* the values,
+  a *pattern* the generalization. Bespoke terms (mass, blind spot,
+  residual detection, feeder, threshold, sub-split, tuning candidate,
+  phase-1 rules) render with a dotted underline: hover or keyboard-focus
+  reveals a one-line plain-language definition (no JavaScript; the
+  definition is always in the accessibility tree), so no term decides
+  something without being defined where it appears.
 - **Quick jump (Ctrl+K / Cmd+K)** — from any project page, search rule IDs,
   request URIs/unique IDs, and payload values; arrow keys navigate, Enter opens,
   Esc closes. The trigger button stays hidden without JavaScript.

@@ -1,9 +1,10 @@
 {% extends "base.html" %}
+{% from "_glossary.html" import term %}
 {% block title %}Judgments — {{ project.name }}{% endblock %}
 {% block content %}
 <h1>Judgments <span class="small">
-  {%- if lens == 'candidates' %}your verdicts as the exclusions they imply
-  {%- else %}what you have judged — verdict patterns and their live coverage{% endif -%}
+  {%- if lens == 'candidates' %}your judgments as the exclusions they imply
+  {%- else %}what you have judged — judgment patterns and their live coverage{% endif -%}
 </span></h1>
 
 <div class="filterbar card">
@@ -42,7 +43,7 @@ write.</p>
     candidate green — the export notes them.</p>
     <p style="margin:4px 0"><b>Amber:</b> unreviewed alerts also match the
     scope — judge them first or keep the narrow lines. The other rules
-    still firing on the same requests are the residual detection.</p>
+    still firing on the same requests are the {{ term("residual detection") }}.</p>
     <p style="margin:4px 0"><b>The #rank badge</b> is the greedy write
     order: writing the green candidates in that sequence buys the most at
     every step (marginal unblocked requests first, then FP mass).</p>
@@ -117,8 +118,8 @@ write.</p>
 </div>
 {% else %}
 <div class="card"><p>No candidates yet — a candidate appears when you record a
-false-positive verdict on a <b>payload value</b>, a <b>parameter</b>, or a
-<b>sub-split</b>: the exclusion that verdict implies, costed against your own
+false-positive judgment on a <b>payload value</b>, a <b>parameter</b>, or a
+<b>{{ term("sub-split") }}</b>: the exclusion that judgment implies, costed against your own
 labels. Start on the
 <a href="/p/{{ project.id }}?lens=rules">worklist</a> — open a cluster, hunt the
 payloads, and label what is benign.</p></div>
@@ -187,7 +188,7 @@ false-positive pattern implies lives in the
 </p>
 {% endif %}
 {% else %}
-<p>No verdict patterns recorded yet — label by payload value or sub-split
+<p>No judgment patterns recorded yet — judge by payload value or sub-split
 from a <a href="/p/{{ project.id }}?lens=rules">worklist cluster</a> or a request page.</p>
 {% endif %}
 
