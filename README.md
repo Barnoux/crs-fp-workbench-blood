@@ -238,7 +238,12 @@ Run the tests:
    **Export conf** writes the green candidates as a runtime-exclusion
    file with justifications as audit comments (tutorial-8 placement: include
    before the CRS include); held-back candidates are counted in the header,
-   never silently dropped. Directives target what the alerts actually hit:
+   never silently dropped. Before the file is served it is validated with
+   the CRS project's own tooling: it must parse as SecLang (msc_pyparser —
+   a parse failure is a workbench bug and the route refuses to serve), and
+   **crs-linter** (the linter the CRS project runs over its ruleset) is run
+   in-process with its findings recorded in a `# Validated:` header line.
+   Directives target what the alerts actually hit:
    a payload that only ever fired on `REQUEST_COOKIES` is scoped by the
    observed cookie name (`SecRule REQUEST_COOKIES_NAMES "@streq …"`,
    `ruleRemoveTargetById=…;REQUEST_COOKIES:<name>`, phase 1), never an ARGS
@@ -262,7 +267,12 @@ Run the tests:
    request before any phase); anything else — ARGS or
    cookie conditions, counters, transformations other than `t:none`,
    `skipAfter`, `SecMarker` — is a hard error naming the line, because a
-   wrong number here would deploy a bad exclusion. The Coverage page is the feedback half of
+   wrong number here would deploy a bad exclusion. Parsing itself is the
+   CRS project's own SecLang parser (**msc_pyparser**, the engine under
+   the CRS linter) with two never-guess guards on top: a construct
+   truncated at end-of-input — which the parser would otherwise accept
+   silently — fails the line-accounting check, and CRLF pastes parse
+   identically to LF. The Coverage page is the feedback half of
    the same loop: it audits the deployed rules against the CRS evidence.
 
 ## Keyboard & speed

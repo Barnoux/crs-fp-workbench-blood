@@ -1342,7 +1342,13 @@ def judgments_export(request: Request, pid: int, threshold: int = 5):
     """The green exclusion candidates as a runtime-exclusion conf file,
     justifications as audit comments, tutorial-8 placement convention.
     Red and amber candidates are never written — they are counted in the
-    header instead, so the conf never silently drops a held-back judgment."""
+    header instead, so the conf never silently drops a held-back judgment.
+
+    The conf is validated before it is served, with the CRS project's
+    own tooling: it must parse as SecLang (msc_pyparser) — a parse
+    failure is a workbench bug and the route refuses to serve the file —
+    and crs-linter's findings are recorded in the header comment."""
+    from . import seclang
     project = db.get_project(pid)
     if project is None:
         return PlainTextResponse("Unknown project", status_code=404)
@@ -1364,13 +1370,33 @@ def judgments_export(request: Request, pid: int, threshold: int = 5):
     for c in cands["rows"]:
         if c["verdict"] == "green":
             lines.extend(_export_block(c))
+    conf = "\n".join(lines) + "\n"
+    try:
+        problems = seclang.lint_problems(conf)   # parses too — hard gate
+    except seclang.ParseError as e:
+        return PlainTextResponse(
+            f"Refused to export: the generated conf is not parseable"
+            f" SecLang — a workbench bug, please report it.\n{e}",
+            status_code=500)
+    # a comment line is inert to both the parser and the linter, so the
+    # validation stamp may join the header after the fact
+    import importlib.metadata
+    lines.insert(5, f"# Validated: SecLang parse OK · crs-linter"
+                f" {importlib.metadata.version('crs-linter')}:"
+                f" {len(problems)} problem(s)")
+    if problems:
+        for p in problems[:3]:
+            lines.insert(6, f"#   {p}")
     return PlainTextResponse("\n".join(lines) + "\n", headers={
         "Content-Disposition":
             f"attachment; filename=crs-exclusions-{pid}.conf"})
 
 
 def _export_block(c: dict) -> list[str]:
-    """One candidate as conf: audit comments first, then the directive."""
+    """One candidate as conf: audit comments first, then the directive.
+    A directive may carry a trailing TODO remark (phase-1 companions
+    owed); it moves to its own comment line — CRS conf style keeps a
+    rule line free of trailing comments."""
     cost = c["cost"]
     out = ["", f"# {c['identity']} — removes {cost['n_fp']:,} alerts"
            f" ({cost['mass']:,} pts) on {c['n_rules']} rule(s)"]
@@ -1388,7 +1414,16 @@ def _export_block(c: dict) -> list[str]:
                    f" {cost['n_tp_reqs']:,} attack request(s) — all stay"
                    f" blocked (their score minus this exclusion stays at or"
                    f" above the {cost['threshold']}-point threshold)")
-    out.append(c["directive"])
+    directive = c["directive"]
+    marker = "  # TODO: "
+    # the TODO remark (if any) trails the closing quote of the actions
+    # string — split there, never inside a quoted operator argument
+    end = directive.rfind('"')
+    trailing = directive[end + 1:]
+    if end != -1 and trailing.startswith(marker):
+        out.extend([directive[:end + 1], f"# TODO: {trailing[len(marker):]}"])
+    else:
+        out.append(directive)
     return out
 
 

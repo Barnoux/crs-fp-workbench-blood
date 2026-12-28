@@ -9,7 +9,11 @@ EVALUATED against the project's evidence, with the same cost grammar as
 the candidates lens (FP mass, unblocks, TP slips, unreviewed exposure,
 residual, dead phase-1 ctl lines).
 
-v1 contract — deliberately narrow, honest about it:
+Parsing is delegated to the CRS project's own SecLang parser
+(msc_pyparser, the engine under crs-linter) via app.seclang — real
+quoting, continuation lines, and action grammar instead of hand-rolled
+regexes, plus the line-accounting guard against silent truncation. What
+the sandbox ACCEPTS is unchanged and deliberately narrow, honest about it:
 
 - conditions on the full-fidelity fields only (REQUEST_URI / THE_URI /
   REQUEST_URI_RAW / REQUEST_FILENAME / REQUEST_METHOD /
@@ -40,13 +44,9 @@ import re
 from . import db, kb
 from .analysis import (_candidate_cost, _cost_reason, _cost_verdict,
                        _scope_context)
+from .seclang import ParseError, logical_lines, parse_entries  # noqa: F401
 
 # ------------------------------------------------------------- parser
-
-class ParseError(Exception):
-    """A construct the evaluator cannot prove it understands. The message
-    names the construct and the line — never a silent mis-evaluation."""
-
 
 _SUPPORTED_VARS = {"REQUEST_URI", "THE_URI", "REQUEST_URI_RAW",
                    "REQUEST_FILENAME", "REQUEST_METHOD", "REQUEST_PROTOCOL"}
@@ -55,9 +55,6 @@ _OPS = {"streq", "rx", "beginsWith", "endsWith", "contains",
          "unconditionalMatch"}
 
 _PLAIN_ACTIONS = {"pass", "nolog"}
-
-_RULE_RE = re.compile(
-    r'^SecRule\s+(\S+)\s+"((?:[^"\\]|\\.)*)"(?:\s+"((?:[^"\\]|\\.)*)")?\s*$')
 
 _RANGE_RE = re.compile(r"^(\d+)(?:-(\d+))?$")
 
@@ -70,114 +67,159 @@ def _err(line: int, construct: str) -> ParseError:
                       "chain/ctl, and the ruleRemove* ctl forms")
 
 
-def _parse_ctl(line: int, arg: str) -> tuple:
-    kind, _, value = arg.partition("=")
+def _ctl_from_action(a: dict, line: int) -> tuple:
+    """One ctl action from the AST -> the sandbox's ctl tuple, or
+    ParseError. The AST decomposes `ctl:ruleRemoveTargetById=942431;ARGS:x`
+    into kind (act_arg), value (act_arg_val), target collection
+    (act_arg_val_param) and target member (act_arg_val_param_val)."""
+    kind, value = a["act_arg"], a["act_arg_val"]
+    target = a["act_arg_val_param"]
+    if a["act_arg_val_param_val"]:
+        target += ":" + a["act_arg_val_param_val"]
     if kind == "ruleRemoveById":
         m = _RANGE_RE.match(value)
         if not m:
             raise ParseError(f"line {line}: bad ruleRemoveById {value!r}")
-        lo = int(m.group(1))
-        return ("byid", lo, int(m.group(2) or m.group(1)))
+        return ("byid", int(m.group(1)), int(m.group(2) or m.group(1)))
     if kind == "ruleRemoveTargetById":
-        rid, _, target = value.partition(";")
-        m = _RANGE_RE.match(rid)
+        m = _RANGE_RE.match(value)
         if not m:
             raise ParseError(
                 f"line {line}: bad ruleRemoveTargetById {value!r}")
         return ("target", int(m.group(1)), int(m.group(2) or m.group(1)),
                 target)
     if kind == "ruleRemoveByTag":
+        if target:
+            # ruleRemoveByTag takes a tag only — a `;target` belongs to
+            # ruleRemoveTargetByTag. Refuse rather than match a tag that
+            # cannot exist.
+            raise _err(line, f"ctl:ruleRemoveByTag={value};{target}")
         return ("bytag", value, None)
     if kind == "ruleRemoveTargetByTag":
-        tag, _, target = value.partition(";")
-        return ("bytag", tag, target)
+        return ("bytag", value, target)
     raise _err(line, f"ctl:{kind}")
 
 
-def _parse_actions(line: int, actions: str) -> tuple:
-    """-> (phase or None, rule_id or None, ctls, is_chain). Unknown
-    actions raise with the first offender, keeping the error path one
-    raise per rule."""
+def _actions_from_entry(e: dict) -> tuple:
+    """A SecRule's AST actions -> (phase or None, rule_id or None,
+    ctls, is_chain). Unknown actions raise with the first offender,
+    keeping the error path one raise per rule."""
     phase, rule_id, ctls, chain = None, None, [], False
-    for act in actions.split(","):
-        act = act.strip()
-        if not act:
-            continue
-        key, _, value = act.partition(":")
-        if key == "id":
-            rule_id = int(value) if value.isdigit() else rule_id
-        elif key == "phase":
-            if not value.isdigit():
-                raise ParseError(f"line {line}: bad phase {act!r}")
-            phase = int(value)
-        elif key == "ctl":
-            ctls.append(_parse_ctl(line, value))
-        elif key == "t":
-            if value != "none":
-                raise _err(line, act)
-        elif key == "chain":
+    for a in e.get("actions", []):
+        name, arg, line = a["act_name"], a["act_arg"], a["lineno"]
+        if name == "id":
+            if arg.isdigit():
+                rule_id = int(arg)
+        elif name == "phase":
+            if not arg.isdigit():
+                bad = f"phase:{arg}"
+                raise ParseError(f"line {line}: bad phase {bad!r}")
+            phase = int(arg)
+        elif name == "ctl":
+            ctls.append(_ctl_from_action(a, line))
+        elif name == "t":
+            if arg != "none":
+                raise _err(line, f"t:{arg}")
+        elif name == "chain":
             chain = True
-        elif act in _PLAIN_ACTIONS or key == "ver":
+        elif name in _PLAIN_ACTIONS or name == "ver":
             continue
         else:
-            raise _err(line, act)
+            raise _err(line, name)
     return phase, rule_id, ctls, chain
 
 
-def _parse_stanza(line: int, variables: str, op: str) -> tuple:
-    if variables not in _SUPPORTED_VARS:
-        raise _err(line, variables)
-    negate = op.startswith("!")
-    if negate:
-        op = op[1:]
-    name, _, arg = op.partition(" ")
-    if not name.startswith("@") or name[1:] not in _OPS:
-        raise _err(line, op.strip())
-    return (variables, name[1:], arg, negate)
+def _stanza_from_entry(e: dict) -> tuple:
+    """A SecRule's AST variables + operator -> the sandbox's
+    (var, op, arg, negate) stanza. v1 evaluates ONE full-fidelity field
+    per stanza — multiple variables, counters, and negated or partial
+    variables name the construct and stop."""
+    line = e["lineno"]
+    names = []
+    for v in e.get("variables", []):
+        name = v["variable"]
+        if v.get("counter"):
+            name = "&" + name
+        if v.get("variable_part"):
+            name += ":" + v["variable_part"]
+        names.append(("!" if v.get("negated") else "") + name)
+    if len(names) != 1:
+        raise _err(line, "|".join(names))
+    if names[0] not in _SUPPORTED_VARS:
+        raise _err(line, names[0])
+    op, arg = e["operator"] or "", e["operator_argument"]
+    if not op.startswith("@") or op[1:] not in _OPS:
+        raise _err(line, f"{op} {arg}".strip())
+    return (names[0], op[1:], arg, bool(e["operator_negated"]))
+
+
+def _startup_block(e: dict, source: str) -> dict:
+    """SecRuleRemoveById / SecRuleUpdateTargetById / SecRuleRemoveByTag /
+    SecRuleUpdateTargetByTag: STARTUP-time exclusion directives — no
+    condition, applied at config load, so they hit every request before
+    any phase. Modelled as a stanza-less (unconditional) block at phase 1:
+    no phase-reachability penalty, because a startup removal disarms the
+    rule everywhere. SecRuleUpdateTarget* without a negated target ADDS
+    a target — not an exclusion, refused."""
+    kind, n = e["type"], e["lineno"]
+    args = [a["argument"] for a in e.get("arguments", [])]
+    if kind == "SecRuleRemoveById":
+        m = _RANGE_RE.match(args[0]) if args else None
+        if not m:
+            raise ParseError(f"line {n}: bad SecRuleRemoveById"
+                             f" {(args[0] if args else '')!r}")
+        ctls = [("byid", int(m.group(1)), int(m.group(2) or m.group(1)))]
+    elif kind == "SecRuleRemoveByTag":
+        if not args:
+            raise ParseError(f"line {n}: bad SecRuleRemoveByTag —"
+                             " no tag given")
+        ctls = [("bytag", args[0], None)]
+    elif kind in ("SecRuleUpdateTargetById", "SecRuleUpdateTargetByTag"):
+        if len(args) != 2 or not args[1].startswith("!"):
+            raise _err(n, kind + " (a non-negated target ADDS a target —"
+                       " the sandbox evaluates exclusions only)")
+        target = args[1][1:]
+        if kind == "SecRuleUpdateTargetById":
+            m = _RANGE_RE.match(args[0])
+            if not m:
+                raise ParseError(f"line {n}: bad"
+                                 f" SecRuleUpdateTargetById {args[0]!r}")
+            ctls = [("target", int(m.group(1)),
+                     int(m.group(2) or m.group(1)), target)]
+        else:
+            ctls = [("bytag", args[0], target)]
+    else:
+        raise _err(n, kind)
+    return {"id": None, "line": n, "phase": 1, "stanzas": [], "ctls": ctls,
+            "source": source}
 
 
 def parse_rules(text: str) -> list[dict]:
     """Runtime-exclusion conf text -> rule blocks, or ParseError.
 
-    Continuation lines (trailing backslash) join before parsing; comment
-    and blank lines are skipped. A stanza carrying `chain` makes the next
-    SecRule a further stanza of the same block."""
-    raw = enumerate(text.splitlines(), 1)
-    # join continuations, keeping the FIRST line number of each logical line
-    logical: list[tuple[int, str]] = []
-    for n, src in raw:
-        line = src.rstrip()
-        if logical and logical[-1][1].endswith("\\"):
-            prev_n, prev = logical[-1]
-            logical[-1] = (prev_n, prev[:-1] + " " + line)
-        else:
-            logical.append((n, line))
-
+    Parsing is the CRS project's own (msc_pyparser, via app.seclang):
+    real SecLang quoting, continuation lines, and action grammar, plus
+    the line-accounting guard against silent truncation. What the
+    sandbox accepts is the v1 contract — everything outside it is a
+    hard error naming the construct and the line. A stanza carrying
+    `chain` makes the next SecRule a further stanza of the same
+    block."""
+    entries = parse_entries(text)
+    source = logical_lines(text)
     blocks: list[dict] = []
     open_block: dict | None = None
-    for n, line in logical:
-        line = line.strip()          # WP packages indent chained stanzas
-        if not line or line.startswith("#"):
+    for e in entries:
+        kind, n = e["type"], e["lineno"]
+        if kind == "Comment":
             continue
-        if line.startswith(("SecMarker", "SecAction")):
-            raise _err(n, line.split()[0])
-        startup = _parse_startup_directive(line, n)
-        if startup is not None:
-            blocks.append(startup)
+        if kind != "SecRule":
+            if open_block is not None:
+                raise ParseError(
+                    f"line {open_block['line']}: unterminated chain")
+            blocks.append(_startup_block(e, source.get(n, "")))
             continue
-        if not line.startswith("SecRule"):
-            raise _err(n, line.split()[0])
-        m = _RULE_RE.match(line)
-        if m is None:
-            raise ParseError(
-                f"line {n}: {line.split()[0]} is not a runtime-exclusion"
-                ' rule the sandbox evaluates — expected'
-                ' SecRule VARS "@op arg" "actions" (endpoint conditions,'
-                " chain, ctl) or a SecRuleRemoveById /"
-                " SecRuleUpdateTargetById exclusion directive")
-        variables, op, actions = m.group(1), m.group(2), m.group(3) or ""
-        stanza = _parse_stanza(n, variables, op)
-        phase, rule_id, ctls, chain = _parse_actions(n, actions)
+        stanza = _stanza_from_entry(e)
+        phase, rule_id, ctls, chain = _actions_from_entry(e)
         if open_block is None:
             if phase is None:
                 raise ParseError(f"line {n}: no phase action — the sandbox"
@@ -185,7 +227,7 @@ def parse_rules(text: str) -> list[dict]:
                                  " reachability")
             open_block = {"id": rule_id, "line": n, "phase": phase,
                           "stanzas": [stanza], "ctls": list(ctls),
-                          "source": line}
+                          "source": source.get(n, "")}
         else:
             # a chained stanza inherits the block's phase; its ctl
             # actions collect (ModSecurity executes them all)
@@ -200,48 +242,6 @@ def parse_rules(text: str) -> list[dict]:
 
 
 # ----------------------------------------------------------- evaluator
-
-def _parse_startup_directive(line: int, line_no: int) -> dict | None:
-    """SecRuleRemoveById / SecRuleUpdateTargetById / SecRuleRemoveByTag /
-    SecRuleUpdateTargetByTag: STARTUP-time exclusion directives — no
-    condition, applied at config load, so they hit every request before
-    any phase. Modelled as a stanza-less (unconditional) block at phase 1:
-    no phase-reachability penalty, because a startup removal disarms the
-    rule everywhere. SecRuleUpdateTarget* without a negated target ADDS
-    a target — not an exclusion, refused."""
-    parts = line.split(None, 1)
-    head = parts[0]
-    rest = parts[1].strip() if len(parts) > 1 else ""
-    spec = rest.strip('"').strip()
-    if head == "SecRuleRemoveById":
-        m = _RANGE_RE.match(spec)
-        if not m:
-            raise ParseError(f"line {line_no}: bad SecRuleRemoveById"
-                             f" {spec!r}")
-        ctls = [("byid", int(m.group(1)), int(m.group(2) or m.group(1)))]
-    elif head == "SecRuleRemoveByTag":
-        ctls = [("bytag", spec, None)]
-    elif head in ("SecRuleUpdateTargetById", "SecRuleUpdateTargetByTag"):
-        bits = rest.split(None, 1)
-        if len(bits) != 2 or not bits[1].strip().startswith('"!'):
-            raise _err(line_no, head + " (a non-negated target ADDS a"
-                       " target — the sandbox evaluates exclusions only)")
-        target = bits[1].strip()[2:-1] if bits[1].strip().endswith('"') \
-            else bits[1].strip()[2:]
-        if head == "SecRuleUpdateTargetById":
-            m = _RANGE_RE.match(bits[0].strip())
-            if not m:
-                raise ParseError(f"line {line_no}: bad"
-                                 f" SecRuleUpdateTargetById {bits[0]!r}")
-            ctls = [("target", int(m.group(1)),
-                     int(m.group(2) or m.group(1)), target)]
-        else:
-            ctls = [("bytag", bits[0].strip('"'), target)]
-    else:
-        return None
-    return {"id": None, "line": line_no, "phase": 1, "stanzas": [],
-            "ctls": ctls, "source": line}
-
 
 def _request_var(request: dict, var: str) -> str:
     uri = request.get("uri") or ""

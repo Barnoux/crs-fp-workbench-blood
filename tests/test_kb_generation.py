@@ -206,3 +206,81 @@ def test_feeders_map_names_rules_the_generated_layer_knows():
         assert feeder in kb_generated.RULES, feeder
         for d in dependents:
             assert d in kb_generated.RULES, d
+
+
+# ---------------------------------- the SecLang AST extraction layer
+
+# The constructs the legacy regex extractor got wrong or missed, proven
+# fixed by an equivalence run over the entire CRS rules directory: the
+# AST reads multi-tag rules, multi-line escaped msgs (the CRS 980170
+# correlation report shape), SecAction rules, and unquoted tags.
+
+MULTI_TAG_RULE = """\
+SecRule ARGS "@rx x" \
+    "id:934100,phase:2,block,\
+    msg:'Node.js Injection Attack 1/2',\
+    tag:'attack-rce',\
+    tag:'attack-injection-generic',\
+    tag:'paranoia-level/1',\
+    ver:'OWASP_CRS/4.33.0-dev'"
+"""
+
+# The CRS 980170 shape: a SecAction whose msg spans lines via escaped
+# newlines inside the quotes — the legacy regex silently degraded this
+# to "Rule 980170"; the AST extraction reads it whole.
+MULTILINE_MSG_SECACTION = """\
+SecAction \
+    "id:980170,\
+    phase:5,\
+    pass,\
+    t:none,\
+    noauditlog,\
+    msg:'Anomaly Scores: \
+(Inbound Scores: blocking=%{tx.blocking_inbound_anomaly_score}, threshold=%{tx.inbound_anomaly_score_threshold}) - \
+(SQLI=%{tx.sql_injection_score}, XSS=%{tx.xss_score})',\
+    tag:'reporting',\
+    tag:'OWASP_CRS',\
+    ver:'OWASP_CRS/4.33.0-dev'"
+"""
+
+
+def _extract(conf_text, tmp_path):
+    d = tmp_path / "rules"
+    d.mkdir(exist_ok=True)
+    (d / "REQUEST-999-TEST.conf").write_text(conf_text)
+    return extract_rules(d)
+
+
+def test_first_attack_tag_wins_over_grouping_tags(tmp_path):
+    """CRS lists the specific class (attack-rce) before cross-cutting
+    groupings (attack-injection-generic); the KB keeps the specific one —
+    sibling families (same prefix + attack class) must not churn."""
+    rules = _extract(MULTI_TAG_RULE, tmp_path)
+    assert rules[934100]["attack_class"] == "attack-rce"
+    assert rules[934100]["pl"] == 1
+    assert rules[934100]["name"] == "Node.js Injection Attack 1/2"
+    assert rules[934100]["phase"] == 2
+    assert rules[934100]["severity"] is None      # this rule has none
+
+
+def test_multiline_escaped_msg_is_read_not_degraded(tmp_path):
+    """The 980170 correlation report's multi-line msg is the legacy
+    extractor's silent failure: it shipped as 'Rule 980170'. The AST
+    reads the real name, escapes and all."""
+    rules = _extract(MULTILINE_MSG_SECACTION, tmp_path)
+    name = rules[980170]["name"]
+    assert name.startswith("Anomaly Scores:")
+    assert "(Inbound Scores" in name
+    assert "(SQLI=%{tx.sql_injection_score}" in name
+    assert rules[980170]["phase"] == 5
+    assert rules[980170]["ver"] == "OWASP_CRS/4.33.0-dev"
+
+
+def test_unquoted_tags_are_read(tmp_path):
+    """Unquoted tag values (tag:paranoia-level/2) are legal SecLang the
+    legacy quoted-only regex missed."""
+    conf = ('SecRule ARGS "@rx x" "id:1,phase:2,pass,'
+            'tag:paranoia-level/2,tag:attack-protocol"')
+    rules = _extract(conf, tmp_path)
+    assert rules[1]["pl"] == 2
+    assert rules[1]["attack_class"] == "attack-protocol"

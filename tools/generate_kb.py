@@ -5,6 +5,11 @@ Parses a CRS rules directory (REQUEST-*.conf / RESPONSE-*.conf) and
 writes app/kb_generated.py: rule id -> name (msg), paranoia level,
 attack class, severity, phase, ver, and the derived sibling family.
 
+Parsing uses the CRS project's own SecLang parser (msc_pyparser, the
+engine under crs-linter) via app.seclang — real quoting, continuation
+lines, and action grammar — instead of hand-rolled regexes that could
+silently mis-read unusual rules.
+
 Sibling family = same attack class + same id prefix (first five digits):
 the CRS convention groups threshold/PL variants that detect the same
 thing there (942430/942431/942432, 920272/920273/920274, 942420/421/422).
@@ -24,46 +29,58 @@ what the WAF actually runs.
 """
 from __future__ import annotations
 
-import re
 import sys
 from pathlib import Path
 
-_ID_RE = re.compile(r"id:(\d+)")
-_MSG_RE = re.compile(r"msg:'((?:[^'\\]|\\.)*)'")
-_SEVERITY_RE = re.compile(r"severity:'([A-Z]+)'")
-_PHASE_RE = re.compile(r"phase:(\d)")
-_VER_RE = re.compile(r"ver:'([^']*)'")
-_ATTACK_RE = re.compile(r"tag:'(attack-[a-z-]+)'")
-_PL_RE = re.compile(r"tag:'paranoia-level/(\d)'")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.seclang import parse_entries  # noqa: E402
 
 
 def _rules_from_conf(path: Path) -> dict[int, dict]:
-    """One .conf file -> {rule_id: facts}, joining SecRule continuation lines."""
+    """One .conf file -> {rule_id: facts}, from the SecLang AST.
+
+    Only SecRule/SecAction directives carrying a numeric id action count;
+    chains contribute their head rule (a chained stanza has no id of its
+    own)."""
     rules: dict[int, dict] = {}
-    block: list[str] = []
-    for line in path.open(errors="replace"):
-        block.append(line.rstrip("\n"))
-        if line.rstrip().endswith("\\"):
+    entries = parse_entries(path.read_text(errors="replace"))
+    for e in entries:
+        if e["type"] not in ("SecRule", "SecAction"):
             continue
-        text = "\n".join(block)
-        block = []
-        m = _ID_RE.search(text)
-        if m is None:
+        rid: int | None = None
+        name = pl = attack = severity = phase = ver = None
+        for a in e.get("actions", []):
+            act, arg = a["act_name"], a["act_arg"]
+            if act == "id":
+                if arg.isdigit():
+                    rid = int(arg)
+            elif act == "msg":
+                name = arg.replace("\\'", "'")
+            elif act == "severity":
+                severity = arg
+            elif act == "phase":
+                if arg.isdigit():
+                    phase = int(arg)
+            elif act == "ver":
+                ver = arg
+            elif act == "tag":
+                # first attack-* tag wins: CRS lists the specific class
+                # first and cross-cutting groupings (attack-injection-
+                # generic etc.) after it
+                if arg.startswith("attack-") and attack is None:
+                    attack = arg
+                elif arg.startswith("paranoia-level/"):
+                    pl = int(arg.rsplit("/", 1)[1])
+        if rid is None:
             continue
-        rid = int(m.group(1))
-        msg = _MSG_RE.search(text)
-        sev = _SEVERITY_RE.search(text)
-        ph = _PHASE_RE.search(text)
-        ver = _VER_RE.search(text)
-        atk = _ATTACK_RE.search(text)
-        pl = _PL_RE.search(text)
         rules[rid] = {
-            "name": msg.group(1).replace("\\'", "'") if msg else f"Rule {rid}",
-            "pl": int(pl.group(1)) if pl else None,
-            "attack_class": atk.group(1) if atk else None,
-            "severity": sev.group(1) if sev else None,
-            "phase": int(ph.group(1)) if ph else None,
-            "ver": ver.group(1) if ver else None,
+            "name": name if name is not None else f"Rule {rid}",
+            "pl": pl,
+            "attack_class": attack,
+            "severity": severity,
+            "phase": phase,
+            "ver": ver,
         }
     return rules
 

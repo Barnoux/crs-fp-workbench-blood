@@ -79,6 +79,63 @@ def test_parse_rejects_args_conditions_with_the_construct_named():
     assert "line 1" in str(e.value)
 
 
+# ------------------------------------------- the SecLang parse layer
+
+def test_truncated_paste_is_a_hard_error():
+    """Ply accepts a construct truncated at end-of-input silently; the
+    sandbox would then evaluate a partial paste as if it were whole.
+    The line-accounting guard in app.seclang makes it a ParseError."""
+    with pytest.raises(ParseError) as e:
+        parse_rules('SecRule REQUEST_URI "@streq /x" "id:1,phase:1,pass,')
+    assert "line 1" in str(e.value)
+
+
+def test_crlf_paste_parses_like_lf():
+    rule = ('SecRule REQUEST_FILENAME "@streq /x.php" '
+            '"id:1,phase:1,pass,nolog"\r\n')
+    blocks = parse_rules(rule)
+    assert len(blocks) == 1 and blocks[0]["id"] == 1
+    assert blocks[0]["stanzas"] == [("REQUEST_FILENAME", "streq",
+                                     "/x.php", False)]
+
+
+def test_multiple_variables_name_the_construct():
+    with pytest.raises(ParseError) as e:
+        parse_rules('SecRule REQUEST_URI|REQUEST_FILENAME "@streq /x" '
+                    '"id:1,phase:1,pass,nolog"')
+    assert "REQUEST_URI|REQUEST_FILENAME" in str(e.value)
+
+
+def test_counter_and_negated_variables_are_refused():
+    with pytest.raises(ParseError) as c:
+        parse_rules('SecRule &REQUEST_URI "@ge 2" "id:1,phase:1,pass,nolog"')
+    assert "&REQUEST_URI" in str(c.value)
+    with pytest.raises(ParseError) as n:
+        parse_rules('SecRule !REQUEST_URI "@streq /x" '
+                    '"id:1,phase:1,pass,nolog"')
+    assert "!REQUEST_URI" in str(n.value)
+
+
+def test_ruleremovebytag_with_a_target_is_refused():
+    """ruleRemoveByTag takes a tag only — a `;target` belongs to
+    ruleRemoveTargetByTag. Refusing beats the old behavior of matching
+    a tag that cannot exist."""
+    with pytest.raises(ParseError) as e:
+        parse_rules('SecRule REQUEST_URI "@streq /x" '
+                    '"id:1,phase:1,pass,nolog,'
+                    'ctl:ruleRemoveByTag=attack-sqli;ARGS"')
+    assert "ruleRemoveByTag=attack-sqli;ARGS" in str(e.value)
+
+
+def test_directives_the_sandbox_does_not_evaluate_are_named():
+    for line in ('SecAction "id:900100,phase:1,pass,nolog"',
+                 'Include other.conf',
+                 'SecRuleEngine DetectionOnly'):
+        with pytest.raises(ParseError) as e:
+            parse_rules(line)
+        assert line.split()[0] in str(e.value)
+
+
 def test_parse_rejects_unsupported_actions_and_directives():
     with pytest.raises(ParseError) as skip:
         parse_rules('SecRule REQUEST_FILENAME "!@contains /wp-admin/" '
