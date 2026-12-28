@@ -4,6 +4,17 @@ Every deliberate behavioral rule in the app, for review: what we decided,
 why, and where it is enforced. Where a decision has an edge you want to
 revisit, the file reference takes you to the argument.
 
+> **Review outcome (decision walk, one by one):** all 65 decisions
+> walked with examples and voted on. **64 kept, 1 dropped** — #17's
+> legacy-label accommodation (removed: any non-FP/TP label now simply
+> counts as unreviewed, wherever it came from). Two decisions were
+> corrected against the code rather than merely kept: #1 (the ingest
+> verifies, warns, and keeps a permanent audit record — it does NOT
+> reject a mismatching dataset; the doc had overstated it) and #46's
+> aggregate ("the paste as written", attack slips included — kept after
+> a full explanation). #59 (legend is a key, not a filter) and #56 were
+> also explained in full before keeping.
+
 ---
 
 ## 1. Evidence integrity — what the app refuses to trust
