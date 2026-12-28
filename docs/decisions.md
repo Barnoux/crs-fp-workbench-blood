@@ -8,12 +8,18 @@ revisit, the file reference takes you to the argument.
 
 ## 1. Evidence integrity — what the app refuses to trust
 
-1. **A request's score must reconstruct from its alerts.** Every
-   request's anomaly score must equal the sum of its alert contributions
-   (CRITICAL=5 / ERROR=4 / WARNING=3 / NOTICE=2). The ingest refuses to
-   trust a dataset that doesn't reconstruct, and keeps mismatch samples
-   as the audit record (`parsers.py` ingest; `ingest_stats` +
-   `ingest_mismatch_sample` tables).
+1. **A request's score is cross-checked against its alert reconstruction —
+   mismatches are counted, sampled, and warned, never ignored.** Every
+   request's independently-logged score (the netnea access column / the
+   980170 correlation report) is compared with the sum of its alert
+   contributions (CRITICAL=5 / ERROR=4 / WARNING=3 / NOTICE=2). Equal →
+   verified; unequal → counted, up to 20 sample uids stored permanently
+   in `ingest_stats`, and a warning banner on the Overview ("analysis
+   may be unreliable"). A request with NO independent score gets its
+   score from the reconstruction — never from a guess. The upload is
+   not rejected: refusing would punish the honest case (slightly noisy
+   log) to catch the hopeless one; the banner keeps the doubt visible
+   (`parsers._assign_scores`, `overview.html` banner, `ingest_stats`).
 2. **The join method is measured, not assumed.** WAF transactions are
    joined to access entries by the alert's own URI + time window +
    client IP (the URI disambiguates concurrent HTTP/2 windows); the
