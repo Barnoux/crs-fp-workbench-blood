@@ -175,10 +175,9 @@ Run the tests:
    ALL alerts confirmed FP; `partial` — some confirmed, others open (shown as
    `n/m`); `true-positive` — any alert so labeled; `unreviewed` —
    nothing judged yet. The verdict values are `false-positive` and
-   `true-positive` only. **Legacy labels** (e.g. `suspicious` from older
-   versions) still display as stored, count as *unreviewed* in derived
-   verdicts, and can be cleared or re-judged like any open alert — they are
-   never silently rewritten.
+   `true-positive` only; any other stored value counts as *unreviewed*
+   in derived verdicts — the judgment is still owed, and the counts
+   always sum to n.
    **Verdict patterns**: a payload/parameter/combo verdict records the judgment
    about the *pattern*. A cluster-scoped label confirms only what that cluster
    shows; the row then displays the pattern's **open remainder** — "912 open
@@ -362,7 +361,7 @@ SQLite (`workbench.db`, override with `FPWB_DB`), in third normal form:
   `alert_tags(alert_id, tag)` child table. `label_source` records whether a
   label is explicit (`NULL`), pattern-owned (`verdict:<id>`), or
   signature-owned (`signature:<key>`), so broad actions cannot erase explicit
-  same-label judgments. Legacy labels migrate as explicit.
+  same-label judgments. Migrated labels are explicit.
 - `verdicts` — generalizable judgment patterns; combos stored atomically
   (`uri`, `target` columns), withdrawal is a tombstone (`deleted_at`) that
   keeps the justification on the record.

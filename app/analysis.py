@@ -108,7 +108,7 @@ def distribution_by_verdict(rows: list[dict], derived: dict) -> list[list]:
 
     Numbers-only rows ([score, fp, tp, partial, unrev, no-alerts]) so the
     autoescaped <script> insertion stays valid JS. Requests with a missing
-    score are skipped, exactly like distribution(); unknown/legacy verdict
+    score are skipped, exactly like distribution(); non-FP/TP verdict
     values count as unreviewed (the app-wide convention).
     """
     freq: dict = collections.defaultdict(collections.Counter)
@@ -452,7 +452,7 @@ def cluster_detail(pid: int, rule_id: int,
     project_alerts = _project_alerts(pid, all_alerts)
     s = _cluster_scan(alerts)
 
-    # unknown/legacy label values count as unreviewed — the judgment is
+    # label values other than FP/TP count as unreviewed — the judgment is
     # still owed, and n_fp + n_tp + n_unreviewed always sums to n
     label_counts = collections.Counter(
         a["label"] if a["label"] in (FP, TP) else "unreviewed" for a in alerts)
@@ -1214,7 +1214,7 @@ def request_stats(pid: int) -> dict[str, dict]:
       partial         — some FP alerts, others still unreviewed
       unreviewed     — no labeled alerts at all
     Requests without alerts are absent from the map ('no-alerts').
-    Unknown/legacy label values count as unreviewed.
+    Label values other than FP/TP count as unreviewed.
     """
     with db.get_db() as conn:
         rows = conn.execute(

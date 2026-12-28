@@ -54,8 +54,9 @@ def _num(value):
 
 
 def _verdict_text(value):
-    """Stored verdict value -> short display text (FP / TP). Unknown or
-    legacy values pass through unchanged so old data stays readable."""
+    """Stored verdict value -> short display text (FP / TP). Any other
+    stored value passes through unchanged — the verdict semantics are
+    FP/TP only everywhere else."""
     if value is None:
         return ""
     return {"false-positive": "FP", "true-positive": "TP"}.get(value, value)

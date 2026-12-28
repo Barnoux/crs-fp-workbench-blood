@@ -73,9 +73,13 @@ revisit, the file reference takes you to the argument.
     step 5).
 16. **The verdict values are `false-positive` and `true-positive`
     only.** Everything else is a state, not a verdict (label forms).
-17. **Legacy labels (e.g. `suspicious`) display as stored, count as
-    unreviewed in derived verdicts, and can be re-judged — never
-    silently rewritten** (`analysis.py:455`, migrations).
+17. **[reviewed — legacy accommodation dropped]** Any stored label that
+    isn't `false-positive` or `true-positive` counts as *unreviewed* —
+    the judgment is still owed, and n_fp + n_tp + n_unreviewed always
+    sums to n (`analysis.py:455`). There is no legacy-value
+    accommodation: the rule is generic (the review dropped the
+    "legacy labels display as stored / migrate as explicit" framing —
+    a non-FP/TP value is just an open judgment, wherever it came from).
 18. **Derived request verdicts are computed, not inherited:**
     `confirmed clean` = ALL alerts FP; `partial` = some confirmed
     (shown as n/m); `true-positive` = any TP alert; `unreviewed` =
