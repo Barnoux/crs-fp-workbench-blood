@@ -1542,14 +1542,9 @@ def coverage_gaps(pid: int, threshold: int = 5) -> list[dict]:
 #   red    the pattern's scope touches a judged true positive — writing the
 #          exclusion would disarm an attack the analyst already flagged.
 #   amber  unreviewed alerts also match the scope — judge them first or keep
-#          the narrower lines (consolidations name the broader exposure).
+#          the narrower lines.
 #   green  every alert in scope is confirmed benign — safe to write.
 #
-# Verdicts recorded on the same parameter (payload values of one param,
-# or the same (param) target across several endpoint sub-splits) are offered
-# as ONE consolidated parameter-scoped candidate that replaces their conf
-# lines — costed on the BROADER scope's traffic, not the union of the narrow
-# verdicts, so broadening is only proposed when it is earned.
 
 
 def _ms_escape(literal: str) -> str:
@@ -1557,7 +1552,52 @@ def _ms_escape(literal: str) -> str:
     return (literal or "").replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _payload_directive(value: str, rules: list[int], alerts: list[dict]) -> str:
+def _condition_phase(kind: str, alerts: list[dict]) -> int:
+    """The phase the candidate's condition can run in. Endpoint conditions
+    (REQUEST_URI) and cookie-name conditions exist in phase 1; parameter
+    content and parameter presence exist only in phase 2, after the body
+    has been parsed."""
+    if kind == "combo":
+        return 1
+    if kind == "param":
+        return 2
+    fams = {a["target"].split(":", 1)[0] for a in alerts if a["target"]}
+    return 1 if fams == {"REQUEST_COOKIES"} else 2
+
+
+def _reachable_split(kind: str,
+                     alerts: list[dict]) -> tuple[int, list[int], list[dict]]:
+    """Which of the pattern's rules the candidate can actually reach.
+
+    A ctl action only disarms rules that execute AFTER it. Placed before
+    the CRS include (the export's placement convention), a phase-1
+    exclusion reaches every rule; a phase-2 exclusion can never remove a
+    phase-1 rule — those ctl lines are silent no-ops, so they are split
+    out here instead of being written (the phase fact is the KB's
+    generated layer, kb.phase; a rule unknown to the KB is treated as
+    reachable — dead-marking without evidence would be worse than the
+    line itself).
+
+    Returns (condition phase, dead rule ids, the alerts the written conf
+    would actually silence)."""
+    phase = _condition_phase(kind, alerts)
+    dead: set[int] = set()
+    if phase == 2:
+        dead = {a["rule_id"] for a in alerts if kb.phase(a["rule_id"]) == 1}
+    reach = [a for a in alerts if a["rule_id"] not in dead]
+    return phase, sorted(dead), reach
+
+
+def _dead_rules_comment(dead: list[int]) -> str:
+    """The honest remark for rules a phase-2 condition cannot reach."""
+    ids = ", ".join(str(r) for r in dead)
+    return (f"  # TODO: phase-1 rule(s) {ids} execute before this phase-2"
+            " exclusion — their ctl lines would be no-ops here; cover them"
+            " with a phase-1 companion condition")
+
+
+def _payload_directive(value: str, rules: list[int], alerts: list[dict],
+                       phase: int) -> str:
     """Content-conditioned runtime exclusion: when any parameter carries this
     exact content, the rules it fired on stop scoring. The variables come
     from the alerts the pattern actually touched (measured, not guessed).
@@ -1577,7 +1617,7 @@ def _payload_directive(value: str, rules: list[int], alerts: list[dict]) -> str:
             f"ctl:ruleRemoveTargetById={r};REQUEST_COOKIES:{_ms_escape(n)}"
             for r in rules for n in names)
         return (f'SecRule REQUEST_COOKIES_NAMES "{cond}" '
-                f'"id:{{conf_id}},phase:1,pass,nolog,{ctls}"')
+                f'"id:{{conf_id}},phase:{phase},pass,nolog,{ctls}"')
     vars_, todo = [], []
     for fam in sorted(fams):
         if fam == "ARGS":
@@ -1590,7 +1630,7 @@ def _payload_directive(value: str, rules: list[int], alerts: list[dict]) -> str:
         vars_ = ["ARGS"]  # no parameter evidence: the honest default + TODO
     ctls = ",".join(f"ctl:ruleRemoveById={r}" for r in rules)
     out = (f'SecRule {"|".join(vars_)} "@streq {_ms_escape(value)}" '
-           f'"id:{{conf_id}},phase:2,pass,nolog,{ctls}"')
+           f'"id:{{conf_id}},phase:{phase},pass,nolog,{ctls}"')
     if todo:
         out += f"  # TODO: also fires on {', '.join(todo)} — extend the condition"
     return out
@@ -1623,8 +1663,15 @@ def _combo_directive(uri: str, target: str, rules: list[int]) -> str:
 
 def _candidate_cost(alerts: list[dict], covered_rules: set[int], scores: dict,
                     rules_per_uid: dict, threshold: int,
-                    tp_uids: set[str] = frozenset()) -> dict:
+                    tp_uids: set[str] = frozenset(),
+                    all_alerts: list[dict] | None = None) -> dict:
     """The live cost of an exclusion scope, from the analyst's own labels.
+
+    `alerts` are the alerts the written conf can actually reach (a
+    phase-2 exclusion cannot silence a phase-1 rule — see
+    _reachable_split); `all_alerts` is the whole pattern scope, kept for
+    the amber gate: unreviewed alerts anywhere in the pattern are
+    judgment owed, whether or not this line silences them.
 
     FP benefit: alerts in scope already confirmed benign (and the requests
     they would unblock at the project's threshold). Collateral: TPs in scope —
@@ -1636,7 +1683,8 @@ def _candidate_cost(alerts: list[dict], covered_rules: set[int], scores: dict,
     the same requests — defense in depth."""
     fp = [a for a in alerts if a["label"] == FP]
     tp = [a for a in alerts if a["label"] == TP]
-    unrev = [a for a in alerts if a["label"] not in (FP, TP)]
+    unrev = [a for a in (all_alerts if all_alerts is not None else alerts)
+             if a["label"] not in (FP, TP)]
     mass = sum(a["points"] for a in fp)
 
     pts_per_uid: collections.Counter = collections.Counter()
@@ -1685,18 +1733,17 @@ def _cost_verdict(cost: dict) -> str:
     return "green"
 
 
-def _cost_reason(cost: dict, replaces: int = 0) -> str:
+def _cost_reason(cost: dict) -> str:
     """The one-sentence why. Fixed slots, same order every time; the badge
     carries the verdict, the sentence carries the reason and the fix."""
-    head = f"replaces {replaces} conf lines · " if replaces else ""
     if cost["tp_slips"]:
         rule = f" (e.g. rule {cost['tp_rule']})" if cost.get("tp_rule") else ""
-        return (f"{head}would let {pc(len(cost['tp_slips']), 'blocked attack request')}"
+        return (f"would let {pc(len(cost['tp_slips']), 'blocked attack request')}"
                 f" through{rule} — their score drops below"
                 f" {cost['threshold']} with this exclusion — do not write it")
     if cost["n_unrev"]:
         where = f", top: {cost['unrev_where']}" if cost.get("unrev_where") else ""
-        return (f"{head}{pc(cost['n_unrev'], 'unreviewed alert')} also match the"
+        return (f"{pc(cost['n_unrev'], 'unreviewed alert')} also match the"
                 f" scope{where} — judge them first or keep the narrow lines")
     if cost["n_tp"]:
         tp_note = (f"silences {pc(cost['n_tp'], 'TP alert')} on"
@@ -1704,7 +1751,7 @@ def _cost_reason(cost: dict, replaces: int = 0) -> str:
                    f" all stay above {cost['threshold']}")
     else:
         tp_note = "0 TPs touched"
-    parts = [f"{head}removes {pc(cost['n_fp'], 'alert')} · {cost['mass']:,} pts · "
+    parts = [f"removes {pc(cost['n_fp'], 'alert')} · {cost['mass']:,} pts · "
              f"{tp_note}"]
     if cost["unblocks"]:
         parts.append(f"unblocks {pc(cost['unblocks'], 'blocked request')}")
@@ -1714,16 +1761,22 @@ def _cost_reason(cost: dict, replaces: int = 0) -> str:
         parts.append(f"{cost['resid_pct']}% of those requests keep other rules{rule}")
     elif cost["n_reqs"]:
         parts.append("no other rule fires on those requests")
+    if cost.get("dead_rules"):
+        parts.append(f"{pc(cost['n_dead_alerts'], 'alert')} on phase-1"
+                     f" rule(s) {', '.join(str(r) for r in cost['dead_rules'])}"
+                     " out of reach from phase 2")
     return " · ".join(parts)
 
 
-def _scope_context(alerts: list[dict], cost: dict) -> None:
-    """Attach the concrete example a red/amber sentence names: the TP rule,
-    or where the unreviewed exposure lives."""
-    tp = [a for a in alerts if a["label"] == TP]
+def _scope_context(reach: list[dict], all_alerts: list[dict],
+                   cost: dict) -> None:
+    """Attach the concrete example a red/amber sentence names: the TP rule
+    (among the alerts the conf can silence), or where the unreviewed
+    exposure lives (anywhere in the pattern scope)."""
+    tp = [a for a in reach if a["label"] == TP]
     if tp:
         cost["tp_rule"] = tp[0]["rule_id"]
-    unrev = [a for a in alerts if a["label"] not in (FP, TP)]
+    unrev = [a for a in all_alerts if a["label"] not in (FP, TP)]
     if unrev:
         cost["unrev_where"] = f"rule {unrev[0]['rule_id']} on {unrev[0]['uri']}"
 
@@ -1735,79 +1788,77 @@ def _pattern_of(v: dict) -> str:
 
 def _candidate_key(kind: str, value: str, uri: str | None,
                    target: str | None) -> str:
-    """Stable identity of a candidate row across renders — conf ids shift
-    with the ranking, so the what-if selection references keys."""
+    """Stable identity of a candidate row across renders."""
     if kind == "combo":
         return f"combo:{uri}|{target or ''}"
     return f"{kind}:{value}"
 
 
-def _candidate_for(v: dict, alerts: list[dict], scores: dict,
-                   rules_per_uid: dict, threshold: int,
+def _candidate_for(v: dict, alerts: list[dict], phase: int, dead: list[int],
+                   reach: list[dict], scores: dict, rules_per_uid: dict,
+                   threshold: int,
                    tp_uids: set[str] = frozenset()) -> dict:
-    """One verdict pattern -> its exclusion candidate, fully costed."""
+    """One verdict pattern -> its exclusion candidate, fully costed.
+
+    `phase`/`dead`/`reach` come from _reachable_split: the candidate is
+    costed on the rules its condition can actually silence, and the
+    phase-1 rules a phase-2 condition cannot reach are named, never
+    written as no-op ctl lines."""
     covered = collections.Counter(a["rule_id"] for a in alerts)
     rules = sorted(covered)
-    cost = _candidate_cost(alerts, set(rules), scores, rules_per_uid,
-                           threshold, tp_uids)
-    _scope_context(alerts, cost)
+    reach_rules = sorted({a["rule_id"] for a in reach})
+    cost = _candidate_cost(reach, set(reach_rules), scores, rules_per_uid,
+                           threshold, tp_uids, all_alerts=alerts)
+    cost["phase"] = phase
+    cost["dead_rules"] = dead
+    cost["n_dead_alerts"] = len(alerts) - len(reach)
+    _scope_context(reach, alerts, cost)
     if v["kind"] == "payload":
-        directive = _payload_directive(v["value"], rules, alerts)
         identity = v["value"]
     elif v["kind"] == "param":
-        directive = _param_directive(v["value"], rules)
         identity = f"param {v['value']}"
     else:
-        directive = _combo_directive(v["uri"], v["target"], rules)
         identity = f"{v['uri']} × {v['target'] or '(no variable)'}"
+    if reach_rules:
+        if v["kind"] == "payload":
+            directive = _payload_directive(v["value"], reach_rules, reach,
+                                           phase)
+        elif v["kind"] == "param":
+            directive = _param_directive(v["value"], reach_rules)
+        else:
+            directive = _combo_directive(v["uri"], v["target"], reach_rules)
+        if dead:
+            directive += _dead_rules_comment(dead)
+    else:
+        directive = (f"# {identity}: every covered rule is phase 1 —"
+                     " unreachable from this phase-2 condition;"
+                     " a phase-1 companion is needed, this line silences"
+                     " nothing")
     return {"kind": v["kind"], "verdict_id": v["id"], "identity": identity,
             "key": _candidate_key(v["kind"], v["value"], v["uri"], v["target"]),
             "value": v["value"], "uri": v["uri"], "target": v["target"],
             "note": v["note"] or "", "rules": rules,
-            "n_rules": len(rules), "cost": cost,
+            "reach_rules": reach_rules, "n_rules": len(reach_rules),
+            "n_reach": len(reach_rules), "dead_rules": dead, "phase": phase,
+            "cost": cost,
             "verdict": _cost_verdict(cost),
             "reason": _cost_reason(cost),
-            "directive": directive, "components": None, "replaces": 0}
+            "directive": directive}
 
 
-def _single_param(v: dict, alerts: list[dict]) -> str | None:
-    """The parameter a verdict's whole scope lives on, if it is exactly one.
-    Payload values of one parameter and (URI, ARGS:name) sub-splits both
-    reduce to that name — the consolidation key."""
-    if v["kind"] == "param":
-        return v["value"]
-    names = {_param_of_target(a["target"]) for a in alerts}
-    names.discard(None)
-    if v["kind"] == "payload" and len(names) == 1:
-        return names.pop()
-    if v["kind"] == "combo" and v["target"] and len(names) == 1:
-        return names.pop()
-    return None
-
-
-def exclusion_candidates(pid: int, threshold: int = 5,
-                         selected: set[str] | frozenset = frozenset()) -> dict:
+def exclusion_candidates(pid: int, threshold: int = 5) -> dict:
     """Live false-positive verdicts -> costed exclusion candidates.
 
     Returns the stat summary plus ranked candidate rows: one per live FP
-    pattern (unless folded into a consolidation), plus one parameter-scoped
-    consolidation per parameter that ≥2 verdicts share — costed on the
-    broader scope's traffic, so broadening is proposed only when earned.
-    Red first, then amber, then green by FP mass — cost owed first, the
-    same ranking philosophy as the worklist's judgment-owed-first.
-
-    `selected` is a what-if working set of candidate keys ("kind:value"):
-    the selected candidates are treated as written, and every OTHER
-    candidate is re-costed in the margin of that state — what writing it
-    now would add, given the selection's already-silenced alerts. The
-    returned `selection` block costs the composed set itself: deduped
-    alert silencing, the real unblocked count, and the attack requests
-    the composition would let through that no single member would."""
+    pattern. Red first, then amber, then green by FP mass — cost owed
+    first, the same ranking philosophy as the worklist's judgment-owed-
+    first. Every green candidate also carries its greedy pick order
+    (`greedy_rank`): the sequence the greedy loop would write them in."""
     live_fp = [v for v in db.verdicts(pid) if v["label"] == FP]
     scores = {r["unique_id"]: (r["score_in"] or 0)
               for r in db.requests_iter(pid)}
     # one scan of the CRS alerts feeds every pattern lookup below (per
-    # candidate, per consolidation) — this lens re-costs on every action
+    # candidate) — this lens re-costs on every action
     alerts = list(db.crs_alerts_iter(pid))
     rules_per_uid: dict = collections.defaultdict(collections.Counter)
     for a in alerts:
@@ -1816,123 +1867,64 @@ def exclusion_candidates(pid: int, threshold: int = 5,
     # them, any rule — the request is the thing the WAF blocks)
     tp_uids = {a["unique_id"] for a in db.alerts_iter(pid) if a["label"] == TP}
 
-    cands, alerts_by_vid, scope_by_key = {}, {}, {}
+    rows, scope_by_key = [], {}
     for v in live_fp:
         alerts_of = alerts_for_pattern(pid, v["kind"], _pattern_of(v), alerts)
-        alerts_by_vid[v["id"]] = alerts_of
+        phase, dead, reach = _reachable_split(v["kind"], alerts_of)
+        # the greedy loop's margin is the alerts the written conf silences
         scope_by_key[_candidate_key(v["kind"], v["value"], v["uri"],
-                                    v["target"])] = alerts_of
-        cands[v["id"]] = _candidate_for(
-            v, alerts_of, scores, rules_per_uid, threshold, tp_uids)
-
-    # consolidation: verdicts whose whole scope is one parameter, grouped;
-    # a live param verdict on that name already IS the broad candidate
-    has_param_verdict = {v["value"] for v in live_fp if v["kind"] == "param"}
-    by_param: dict = collections.defaultdict(list)
-    for v in live_fp:
-        if v["kind"] == "param":
-            continue
-        name = _single_param(v, alerts_by_vid[v["id"]])
-        if name and name not in has_param_verdict:
-            by_param[name].append(v["id"])
-
-    consolidations = []
-    folded: set = set()
-    for name, vids in by_param.items():
-        if len(vids) < 2:
-            continue
-        folded.update(vids)
-        palerts = alerts_for_pattern(pid, "param", name, alerts)
-        scope_by_key[f"param:{name}"] = palerts
-        rules = sorted({a["rule_id"] for a in palerts})
-        cost = _candidate_cost(palerts, set(rules), scores, rules_per_uid,
-                               threshold, tp_uids)
-        _scope_context(palerts, cost)
-        components = [cands[vid] for vid in vids]
-        notes = " / ".join(dict.fromkeys(
-            c["note"] for c in components if c["note"]))
-        consolidations.append({
-            "kind": "param", "verdict_id": None, "identity": f"param {name}",
-            "key": f"param:{name}",
-            "value": name, "uri": None, "target": None, "note": notes,
-            "rules": rules, "n_rules": len(rules), "cost": cost,
-            "verdict": _cost_verdict(cost),
-            "reason": _cost_reason(cost, replaces=len(vids)),
-            "directive": _param_directive(name, rules),
-            "components": components, "replaces": len(vids)})
-
-    rows = [c for c in cands.values() if c["verdict_id"] not in folded]
-    rows += consolidations
-
-    # --- what-if selection: the chosen candidates are treated as written;
-    # every other candidate is re-costed in the margin of that state.
-    selected = {k for k in (selected or ()) if k in scope_by_key}
-    for r in rows:
-        r["selected"] = r["key"] in selected
-    sel_alert_ids: set = set()
-    for key in selected:
-        sel_alert_ids |= {a["id"] for a in scope_by_key[key]}
-    joint_unblocks, joint_slips = 0, []
-    if sel_alert_ids:
-        alert_by_id = {a["id"]: a
-                       for alerts in scope_by_key.values() for a in alerts}
-        silenced_pts: collections.Counter = collections.Counter()
-        for aid in sel_alert_ids:
-            a = alert_by_id[aid]
-            silenced_pts[a["unique_id"]] += a["points"]
-        # effective scores: the selection's points are already gone
-        eff_scores = {uid: s - silenced_pts.get(uid, 0)
-                      for uid, s in scores.items()}
-        for r in rows:
-            if r["selected"]:
-                continue
-            margin = [a for a in scope_by_key[r["key"]]
-                      if a["id"] not in sel_alert_ids]
-            cost = _candidate_cost(margin, set(r["rules"]), eff_scores,
-                                   rules_per_uid, threshold, tp_uids)
-            _scope_context(margin, cost)
-            r["cost"] = cost
-            r["verdict"] = _cost_verdict(cost)
-            r["reason"] = (_cost_reason(cost, replaces=r["replaces"])
-                           if margin else
-                           "already covered by the selection — this line"
-                           " adds nothing")
-        # the composed set, costed as ONE exclusion: deduped and honest
-        joint_unblocks = sum(1 for uid, pts in silenced_pts.items()
-                             if scores.get(uid, 0) >= threshold
-                             and scores.get(uid, 0) - pts < threshold)
-        joint_slips = sorted(
-            uid for uid in silenced_pts
-            if uid in tp_uids
-            and scores.get(uid, 0) >= threshold
-            and scores.get(uid, 0) - silenced_pts[uid] < threshold)
+                                    v["target"])] = reach
+        rows.append(_candidate_for(
+            v, alerts_of, phase, dead, reach, scores, rules_per_uid,
+            threshold, tp_uids))
 
     # dependency flags (kb.FEEDERS — chains verified against the CRS source):
     # covering a FEEDER silently disarms its dependents with no log
     # evidence; covering only the dependent is contained — its feeder
     # stays armed.
     for r in rows:
-        r["feeds"] = sorted({d for rule in r["rules"]
+        r["feeds"] = sorted({d for rule in r["reach_rules"]
                              for d in kb.FEEDERS.get(rule, ())})
         r["feeders_armed"] = sorted(
             f for f, deps in kb.FEEDERS.items()
-            if f not in r["rules"] and any(d in r["rules"] for d in deps))
-    sel_feeds = sorted({d for r in rows if r["selected"]
-                        for rule in r["rules"]
-                        for d in kb.FEEDERS.get(rule, ())})
+            if f not in r["reach_rules"]
+            and any(d in r["reach_rules"] for d in deps))
 
-    # the greedy next pick: among unselected green candidates, writing this
-    # one next buys the most — marginal unblocked requests first, then FP
-    # mass — recomputed at every step of the what-if loop.
-    next_pick = None
-    for r in rows:
-        if r["selected"] or r["verdict"] != "green":
-            continue
-        if next_pick is None or (r["cost"]["unblocks"], r["cost"]["mass"]) > \
-                (next_pick["cost"]["unblocks"], next_pick["cost"]["mass"]):
-            next_pick = r
-    if next_pick is not None:
-        next_pick["next_pick"] = True
+    # the greedy pick order — a rank badge per candidate, not one 'next
+    # pick': simulate the greedy loop to exhaustion. Rank #1 is what
+    # writing next buys the most (marginal unblocked requests first, then
+    # FP mass); every later rank is re-costed in the margin of all
+    # earlier picks, so the badges are the order the greedy loop would
+    # write them in, not a static sort of the current margins.
+    unranked = [r for r in rows if r["verdict"] == "green"]
+    greedy_ids: set = set()
+    greedy_pts: dict = collections.Counter()
+    n_rank = 0
+    while unranked:
+        n_rank += 1
+        eff = {uid: s - greedy_pts.get(uid, 0)
+               for uid, s in scores.items()}
+        best, best_stats = None, None
+        for r in unranked:
+            margin = [a for a in scope_by_key[r["key"]]
+                      if a["id"] not in greedy_ids]
+            pts: collections.Counter = collections.Counter()
+            for a in margin:
+                pts[a["unique_id"]] += a["points"]
+            unblocks = sum(1 for uid, p in pts.items()
+                           if eff.get(uid, 0) >= threshold
+                           and eff.get(uid, 0) - p < threshold)
+            stats = (unblocks, sum(a["points"] for a in margin))
+            # identity breaks ties so the sequence is deterministic
+            if best is None or stats > best_stats or \
+                    (stats == best_stats and r["identity"] < best["identity"]):
+                best, best_stats = r, stats
+        best["greedy_rank"] = n_rank
+        unranked.remove(best)
+        for a in scope_by_key[best["key"]]:
+            if a["id"] not in greedy_ids:
+                greedy_ids.add(a["id"])
+                greedy_pts[a["unique_id"]] += a["points"]
 
     rank = {"red": 0, "amber": 1, "green": 2}
     rows.sort(key=lambda c: (rank[c["verdict"]], -c["cost"]["n_tp"],
@@ -1945,21 +1937,9 @@ def exclusion_candidates(pid: int, threshold: int = 5,
         conf_id += 1
         c["conf_id"] = conf_id
         c["directive"] = c["directive"].replace("{conf_id}", str(conf_id))
-        if c["components"]:
-            for comp in c["components"]:
-                conf_id += 1
-                comp["conf_id"] = conf_id
-                comp["directive"] = comp["directive"].replace(
-                    "{conf_id}", str(conf_id))
 
     return {"patterns": len(live_fp), "candidates": len(rows),
-            "consolidations": len(consolidations),
-            "lines_saved": sum(c["replaces"] - 1 for c in consolidations),
             "red": sum(1 for c in rows if c["verdict"] == "red"),
             "amber": sum(1 for c in rows if c["verdict"] == "amber"),
             "green": sum(1 for c in rows if c["verdict"] == "green"),
-            "threshold": threshold, "rows": rows,
-            "selection": {"n": len(selected), "silenced": len(sel_alert_ids),
-                          "unblocks": joint_unblocks, "tp_slips": joint_slips,
-                          "feeds": sel_feeds},
-            "selected_keys": sorted(selected)}
+            "threshold": threshold, "rows": rows}

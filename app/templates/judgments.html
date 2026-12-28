@@ -22,59 +22,51 @@
 
 {% if lens == 'candidates' %}
 
-<p class="small">Each live false-positive pattern implies the exclusion below it.
-Cost is computed live from your own labels and costed the way CRS decides:
-FP mass removed, requests unblocked at threshold {{ cand.threshold }}, and —
-exactly — whether a blocked attack request would slip below the threshold
-once the scope's points come off (red — never written), while TP alerts
-silenced on requests that stay blocked keep the candidate green (noted in
-the export). Unreviewed alerts also matching the scope are amber — judge
-them first or keep the narrow lines — and the other rules still firing on
-the same requests are the residual detection. Verdicts that share one parameter
-are offered as a single consolidated candidate — costed on the <b>broader</b>
-scope's traffic, so broadening is proposed only when it is earned.
-<b>Red first, then amber, then green by mass</b> — cost owed first, like the
-worklist. <b>Select a candidate to try it out</b>: the selection is treated as
-written, every other candidate is re-costed in its margin (what writing it
-now would add), and the joint line reports what the composed set would do.
-Nothing is persisted, and nothing here writes to your WAF — the conf is
-yours to write.</p>
+<p class="small measure">Each live false-positive pattern implies the exclusion
+you would write for it — costed live from your own labels, the way CRS
+decides, at threshold {{ cand.threshold }}. <b>Red first, then amber, then
+green by mass</b> — cost owed first, like the worklist. Nothing is
+persisted, and nothing here writes to your WAF — the conf is yours to
+write.</p>
+<details class="help">
+  <summary>How the cost is decided…</summary>
+  <div class="small measure">
+    <p style="margin:8px 0 4px"><b>Red — never written:</b> a blocked attack
+    request would slip below the threshold once the scope's points come
+    off. TP alerts silenced on requests that <i>stay</i> blocked keep the
+    candidate green — the export notes them.</p>
+    <p style="margin:4px 0"><b>Amber:</b> unreviewed alerts also match the
+    scope — judge them first or keep the narrow lines. The other rules
+    still firing on the same requests are the residual detection.</p>
+    <p style="margin:4px 0"><b>The #rank badge</b> is the greedy write
+    order: writing the green candidates in that sequence buys the most at
+    every step (marginal unblocked requests first, then FP mass).</p>
+  </div>
+</details>
 
-{% if cand.selection.n %}
-<p class="small"><b>Selection — {{ cand.selection.n | pc('candidate') }}, treated as written:</b>
-silences {{ cand.selection.silenced | pc('alert') }} deduped ·
-unblocks {{ cand.selection.unblocks | pc('request') }} at threshold {{ cand.threshold }} ·
-{% if cand.selection.tp_slips %}<span class="badge v-red">{{ cand.selection.tp_slips | length | pc('attack request') }} would slip through</span>
-— composing these exclusions would let a judged attack pass; reconsider the broadest one
-{% else %}no observed attack would slip through{% endif %}{% if cand.selection.feeds %} · <span class="badge v-yellow">also silences {{ cand.selection.feeds | join(', ') }} via feeder chains — no log evidence</span>{% endif %}
-· <a href="/p/{{ project.id }}/judgments?lens=candidates&amp;threshold={{ cand.threshold }}">clear the selection</a></p>
-{% endif %}
-
-<div class="grid">
+<div class="grid stats">
   <div class="stat"><div class="num">{{ cand.patterns | num }}</div>
     <div class="lbl">FP patterns</div>
     <div class="sub">live false-positive verdicts</div></div>
   <div class="stat"><div class="num">{{ cand.candidates | num }}</div>
     <div class="lbl">Candidates</div>
-    <div class="sub">{{ cand.red | num }} red · {{ cand.amber | num }} amber · {{ cand.green | num }} green</div></div>
-  <div class="stat"><div class="num">{{ cand.consolidations | num }}</div>
-    <div class="lbl">Consolidations</div>
-    <div class="sub">save {{ cand.lines_saved | num }} conf lines</div></div>
-  <div class="stat"><div class="num">{{ (cand.red + cand.amber) | num }}</div>
-    <div class="lbl">Held back</div>
-    <div class="sub">never in the export — reasons in the table</div></div>
+    <div class="sub"><span class="cnt-red">{{ cand.red | num }} red</span> ·
+      <span class="cnt-amber">{{ cand.amber | num }} amber</span> ·
+      <span class="cnt-green">{{ cand.green | num }} green</span></div></div>
 </div>
 
 {% if cand.rows %}
 <div class="card">
   <div class="table-scroll">
   <table>
+    <caption class="vh">Exclusion candidates — each live false-positive
+    pattern costed live from your labels, red before amber before green</caption>
     <thead>
-    <tr><th>Candidate</th><th>Cost</th><th>Why</th><th>Conf</th></tr>
+    <tr><th scope="col">Candidate</th><th scope="col">Cost</th><th scope="col">Why</th></tr>
     </thead>
     <tbody>
     {% for c in cand_rows %}
-    <tr>
+    <tr class="verdict-{{ c.verdict }}">
       <td>
         {% if c.kind == 'combo' %}
           <span class="mono">{{ c.uri }}</span> <span class="mono small">×</span>
@@ -82,7 +74,6 @@ unblocks {{ cand.selection.unblocks | pc('request') }} at threshold {{ cand.thre
         {% else %}
           <span class="mono">{{ (c.value or '')[:60] }}{% if c.value | length > 60 %}…{% endif %}</span>
         {% endif %}
-        {% if c.replaces %} <span class="badge cls" title="{{ c.replaces }} verdict patterns on this parameter fold into this one candidate — expand Conf to see them">{{ c.replaces }} verdicts</span>{% endif %}
         <br>
         {% for r in c.rules[:3] %}<span class="badge pl">{{ r }}</span> {% endfor %}{% if c.rules | length > 3 %}<span class="small">+{{ c.rules | length - 3 }} more</span>{% endif %}
       </td>
@@ -90,40 +81,12 @@ unblocks {{ cand.selection.unblocks | pc('request') }} at threshold {{ cand.thre
         {% if c.verdict == 'red' %}<span class="badge v-red" title="Writing this exclusion would let a blocked attack request through — its score drops below the threshold with the scope's points gone">don't write</span>
         {% elif c.verdict == 'amber' %}<span class="badge v-yellow" title="Unreviewed alerts also match the scope — judge them first or keep the narrower lines">narrow it</span>
         {% else %}<span class="badge v-green" title="No observed attack would slip below the threshold with this exclusion — safe to write">safe to write</span>{% endif %}
-        {% if c.selected %} <span class="badge cls" title="In the what-if selection — every other candidate is re-costed in its margin">selected</span>{% endif %}
-        {% if c.next_pick %} <span class="badge cls" title="The greedy next pick: writing this one next buys the most among the unselected green candidates — marginal unblocked requests first, then FP mass — recomputed at every step of the selection loop">next pick</span>{% endif %}
+        {% if c.greedy_rank %} <span class="badge cls" title="Greedy pick order: writing the green candidates in this sequence buys the most at every step — #1 is the next pick (marginal unblocked requests first, then FP mass), and every later rank is re-costed in the margin of the earlier picks">#{{ c.greedy_rank }}</span>{% endif %}
         {% if c.feeds %} <span class="badge v-yellow" title="This exclusion covers a feeder rule — the rules it feeds go silent on this traffic too, and the loss leaves no log evidence (chain verified against the CRS source)">disarms {{ c.feeds | join(', ') }} too</span>{% endif %}
         {% if c.feeders_armed %} <span class="badge pl" title="The exclusion covers only the dependent rule — its feeder stays armed, the chain is contained">feeder {{ c.feeders_armed | join(', ') }} stays armed</span>{% endif %}
-        <br>
-        {% set base = '/p/' ~ project.id ~ '/judgments?lens=candidates&amp;threshold=' ~ cand.threshold ~ ('&amp;page=' ~ cand_page if cand_page > 1 else '') %}
-        {% if c.selected %}
-        <a class="small" href="{{ base }}{% for s in cand.selected_keys if s != c.key %}&amp;sel={{ s | urlencode }}{% endfor %}" title="Remove this candidate from the what-if selection">− unselect</a>
-        {% else %}
-        <a class="small" href="{{ base }}{% for s in cand.selected_keys %}&amp;sel={{ s | urlencode }}{% endfor %}&amp;sel={{ c.key | urlencode }}" title="Add to the what-if selection — every other candidate is re-costed in its margin">+ select</a>
-        {% endif %}
+        {% if c.dead_rules %} <span class="badge v-yellow" title="A ctl action only disarms rules that execute after it: these phase-1 rules run before a phase-2 exclusion does, so their ctl lines would be silent no-ops — the directive drops them, and covering them needs a phase-1 companion condition">{% if c.n_reach == 0 %}no reachable rules{% else %}phase-1 {{ c.dead_rules | join(', ') }} out of reach{% endif %}</span>{% endif %}
       </td>
-      <td class="small">{{ c.reason }}</td>
-      <td>
-        <details class="rowlabel">
-          <summary>conf…</summary>
-          <div>
-            {% if c.note %}<p class="small" style="margin:6px 0"><b>Justification:</b> {{ c.note }}</p>{% endif %}
-            <pre class="config" id="cand-conf-{{ c.conf_id }}">{{ c.directive }}</pre>
-            <button type="button" class="btn-sm"
-                    data-copy="cand-conf-{{ c.conf_id }}"
-                    aria-label="Copy the exclusion directive for {{ c.identity }} to the clipboard">copy</button>
-            {% if c.components %}
-            <p class="small" style="margin:8px 0 4px"><b>Folded verdict patterns</b> — the narrow lines this candidate replaces:</p>
-            {% for comp in c.components %}
-            <p class="small" style="margin:4px 0">
-              <span class="badge {{ 'v-green' if comp.verdict == 'green' else 'v-yellow' if comp.verdict == 'amber' else 'v-red' }}">{{ comp.verdict }}</span>
-              <span class="mono">{{ comp.identity }}</span></p>
-            <pre class="config" id="cand-conf-{{ comp.conf_id }}">{{ comp.directive }}</pre>
-            {% endfor %}
-            {% endif %}
-          </div>
-        </details>
-      </td>
+      <td class="small"><span class="why-bound">{{ c.reason }}</span></td>
     </tr>
     {% endfor %}
     </tbody>
@@ -254,32 +217,4 @@ re-judged them since. If an exclusion was built on the withdrawn judgment, this 
 the record of why it looked safe at the time.</p>
 {% endif %}
 {% endif %}
-{% endblock %}
-{% block scripts %}
-<script>
-// Copy an exclusion directive (the pre.config next to the button) to the
-// clipboard. Feedback is the button's own text — no layout shift, no toast.
-(function () {
-  document.addEventListener("click", function (ev) {
-    var b = ev.target.closest ? ev.target.closest("[data-copy]") : null;
-    if (!b) return;
-    var el = document.getElementById(b.getAttribute("data-copy"));
-    if (!el) return;
-    var text = el.textContent;
-    var done = function () {
-      var old = b.textContent;
-      b.textContent = "copied";
-      setTimeout(function () { b.textContent = old; }, 1500);
-    };
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(done);
-    } else {
-      var ta = document.createElement("textarea");
-      ta.value = text; document.body.appendChild(ta); ta.select();
-      try { document.execCommand("copy"); done(); } catch (e) {}
-      ta.remove();
-    }
-  });
-})();
-</script>
 {% endblock %}

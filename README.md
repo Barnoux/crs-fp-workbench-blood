@@ -215,23 +215,26 @@ Run the tests:
    alerts silenced on requests that stay blocked (green — but the export
    notes them), unreviewed alerts also matching the scope (amber — judge
    them first or keep the narrow lines), and the other rules still firing on
-   the same requests (residual detection). Verdicts whose whole scope is one parameter fold into a
-   single **consolidated** parameter-scoped candidate, costed on the
-   *broader* scope's traffic — broadening is proposed only when it is
-   earned. The lens is also a **what-if workbench**: select candidates
-   (`?sel=`) and they are treated as written — every other candidate is
-   re-costed in the selection's margin (what writing it now would add,
-   given the already-silenced alerts), and the joint line costs the
-   composed set itself: deduped silencing, the real unblocked count, and
-   the attack requests the composition would let through that no single
-   member would — two individually-green exclusions can compose into an
-   attack that passes. The lens marks the greedy **next pick** (the
-   unselected green buying the most — marginal unblocked requests, then
-   FP mass) and carries the verified feeder-chain flags: covering a
+   the same requests (residual detection). The lens badges every green
+   candidate with its **greedy pick rank** (#1 buys the most now — marginal
+   unblocked requests, then FP mass; every later rank is re-costed in
+   the margin of the earlier picks, so the badges are the order the
+   greedy loop would write them in) and carries the
+   verified feeder-chain flags: covering a
    feeder rule (921170 → 921180, `kb.FEEDERS`, chains proven against the
    CRS source) silently disarms its dependents with no log evidence,
    while covering only the dependent is contained — its feeder stays
-   armed. The conf itself is the engineer's to write.
+   armed. Candidates are **phase-aware**: a ctl action only disarms rules
+   that execute after it, so a phase-2 parameter exclusion can never
+   remove a phase-1 rule — those ctl lines would be silent no-ops. The
+   dead rules are split out (KB phase fact, generated from the CRS
+   source), never written; the cost counts only the alerts the condition
+   can actually silence (the benefit, the TP slips, the residual), the
+   directive carries a TODO naming the phase-1 companion owed, and a
+   pattern whose rules are all phase 1 exports as an honest comment
+   instead of a rule with empty actions. Phase-1 conditions (endpoint,
+   cookie name) reach every rule — the shape of the WordPress plugin's
+   wp-cron and cookie exclusions. The conf itself is the engineer's to write.
    **Export conf** writes the green candidates as a runtime-exclusion
    file with justifications as audit comments (tutorial-8 placement: include
    before the CRS include); held-back candidates are counted in the header,
@@ -282,8 +285,7 @@ These design goals are retained for a future iteration. The current app has no
 routes, pages, or behavioral tests that present them as working features:
 
 - **Remaining scope-ladder rungs** — the candidates lens costs
-  payload/parameter/endpoint candidates and one consolidation rung (verdicts
-  sharing a parameter → parameter scope). Remaining: rule-global candidates
+  payload/parameter/endpoint candidates. Remaining: rule-global candidates
   with exposure measured across URIs, paranoia-level weighting, and
   armed-sibling warnings carried from the cluster pages into the export.
 - **Simulation** — apply proposed exclusions and recompute the score

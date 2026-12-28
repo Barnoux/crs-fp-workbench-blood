@@ -169,6 +169,49 @@ details.rowlabel form button { padding: 4px 10px; font-size: var(--fs-small); }
 .vl-line:first-child { margin-top: 0; }
 .fill-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 
+/* ---- candidates lens (Judgments): scannable cost rows -------------------- */
+/* the verdict bar: a 3px tint on the row's leading edge. The table is
+   sorted cost-owed-first, so the bar makes the red→amber→green sweep
+   readable without reading one badge. Color is the SECONDARY cue — the
+   badge text (don't write / narrow it / safe to write) carries the
+   verdict, so the bar stays a pure scan aid (WCAG 1.4.1). Same inset
+   recipe as the keyboard-row focus bar; theme vars cover dark mode. */
+tr.verdict-red td:first-child   { box-shadow: inset 3px 0 0 var(--red); }
+tr.verdict-amber td:first-child { box-shadow: inset 3px 0 0 var(--yellow); }
+tr.verdict-green td:first-child { box-shadow: inset 3px 0 0 var(--green); }
+
+/* long reason sentences wrap inside a bounded Why column instead of
+   stretching the whole table sideways (same max-width-on-the-child
+   trick as .value-cell) */
+.why-bound { display: inline-block; max-width: 440px; overflow-wrap: anywhere; }
+
+/* bounded measure for in-page prose: help text must not run
+   edge-to-edge on a 1400px layout (65–75ch line length) */
+.measure { max-width: 75ch; }
+
+/* collapsible in-page help (the cost grammar on the candidates lens):
+   the same pill affordance as the per-row Label… toggle, so every
+   disclosure control on a page reads as one family */
+details.help > summary { cursor: pointer; list-style: none; display: inline-block;
+  border: 1px solid var(--line); border-radius: 6px; padding: 2px 10px;
+  font-size: var(--fs-small); color: var(--accent); user-select: none; }
+details.help > summary::-webkit-details-marker { display: none; }
+details.help[open] > summary { background: var(--th-bg); }
+details.help > div { margin-top: 8px; }
+details.help p { line-height: 1.5; }
+
+/* the lens summary: two cards keep card-sized width instead of
+   stretching to half the viewport each */
+.grid.stats { grid-template-columns: repeat(auto-fit, minmax(240px, 340px)); }
+
+/* colored verdict counts inside a stat card sub-line — the theme's
+   badge inks (they flip in dark mode), numbers bold + tabular */
+.cnt-red, .cnt-amber, .cnt-green { font-weight: 700; font-variant-numeric: tabular-nums; }
+.cnt-red   { color: var(--ink-red); }
+.cnt-amber { color: var(--ink-yellow); }
+.cnt-green { color: var(--ink-green); }
+
+
 .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px;
          font-weight: 600; white-space: nowrap; }
 .v-green  { background: #dcfce7; color: var(--ink-green); }

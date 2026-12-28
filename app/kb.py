@@ -304,6 +304,14 @@ FEEDERS: dict[int, list[int]] = {
 }
 
 
+def phase(rule_id: int) -> int | None:
+    """The rule's execution phase — a MECHANICAL fact from the generated
+    layer (regenerate the KB against the ruleset your logs actually ran).
+    None when the rule is unknown: reachability logic treats unknown as
+    reachable, never dead-marks without evidence."""
+    return kb_generated.RULES.get(rule_id, {}).get("phase")
+
+
 def _stub(rule_id: int, alert_meta: dict) -> dict:
     """Fallback for a rule neither layer knows (custom/local rules)."""
     meta = alert_meta or {}

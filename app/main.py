@@ -1319,17 +1319,12 @@ def judgments(request: Request, pid: int, lens: str = "patterns",
     - candidates: each live false-positive pattern as the ModSecurity
       exclusion it implies, costed live from the analyst's own labels
       and the way CRS decides (FP mass, unblocked requests, attack
-      requests that would slip below the threshold) — plus one
-      parameter-scoped consolidation per shared parameter. The
-      ?sel= what-if selection treats the chosen candidates as written
-      and re-costs every other one in its margin, with the composed
-      set's joint verdict in the header. The engineer writes the conf."""
+      requests that would slip below the threshold) — with the greedy
+      rank badge as the write order. The engineer writes the conf."""
     if lens not in ("patterns", "candidates"):
         lens = "patterns"
     if lens == "candidates":
-        selected = set(request.query_params.getlist("sel"))
-        cands = analysis.exclusion_candidates(pid, threshold,
-                                               selected=selected)
+        cands = analysis.exclusion_candidates(pid, threshold)
         rows, total, page, pages = _paginate(cands["rows"], 100, page)
         return templates.TemplateResponse(request, "judgments.html", ctx(
             request, pid, lens=lens, cand=cands, cand_rows=rows,
@@ -1359,8 +1354,7 @@ def judgments_export(request: Request, pid: int, threshold: int = 5):
         " every line below carries the analyst justification.",
         "# Runtime exclusions: include this file BEFORE the CRS include",
         "# (tutorial-8 placement convention). ids start at 10001 — adjust",
-        "# to your conf's local id range. Amber consolidations fall back",
-        "# to their narrow component lines; red candidates are never written.",
+        "# to your conf's local id range. Red candidates are never written.",
     ]
     held = [c for c in cands["rows"] if c["verdict"] != "green"]
     if held:
@@ -1370,31 +1364,25 @@ def judgments_export(request: Request, pid: int, threshold: int = 5):
     for c in cands["rows"]:
         if c["verdict"] == "green":
             lines.extend(_export_block(c))
-        elif c["components"]:
-            for comp in c["components"]:
-                if comp["verdict"] == "green":
-                    lines.extend(_export_block(
-                        comp, note=f"narrow fallback of the broader"
-                        f" {c['identity']} candidate (held back:"
-                        f" {c['reason']})"))
     return PlainTextResponse("\n".join(lines) + "\n", headers={
         "Content-Disposition":
             f"attachment; filename=crs-exclusions-{pid}.conf"})
 
 
-def _export_block(c: dict, note: str | None = None) -> list[str]:
+def _export_block(c: dict) -> list[str]:
     """One candidate as conf: audit comments first, then the directive."""
     cost = c["cost"]
     out = ["", f"# {c['identity']} — removes {cost['n_fp']:,} alerts"
            f" ({cost['mass']:,} pts) on {c['n_rules']} rule(s)"]
-    if c["replaces"]:
-        out[1] += f" — replaces {c['replaces']} conf lines"
     if cost["unblocks"]:
         out[1] += f", unblocks {cost['unblocks']:,} request(s) at threshold"
     if c["note"]:
         out.append(f"# justification: {c['note']}")
-    if note:
-        out.append(f"# {note}")
+    if cost.get("dead_rules"):
+        out.append(f"# NOTE: phase-1 rule(s)"
+                   f" {', '.join(str(r) for r in cost['dead_rules'])} run"
+                   " before this phase-2 exclusion — their alerts stay;"
+                   " cover them with a phase-1 companion condition")
     if cost.get("n_tp"):
         out.append(f"# NOTE: silences {cost['n_tp']:,} TP alert(s) on"
                    f" {cost['n_tp_reqs']:,} attack request(s) — all stay"
