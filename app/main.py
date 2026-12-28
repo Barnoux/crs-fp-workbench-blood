@@ -1392,6 +1392,40 @@ def _export_block(c: dict) -> list[str]:
     return out
 
 
+@app.get("/p/{pid}/sandbox")
+def sandbox_form(request: Request, pid: int, threshold: int = 5):
+    """The condition sandbox: replay a hand-written runtime-exclusion
+    SecRule against the ingested evidence before deploying it — the same
+    loop as the candidates lens, for conf the engineer writes by hand."""
+    if db.get_project(pid) is None:
+        return _error_page(request, f"Unknown project {pid}.", status=404,
+                           back="/", back_label="Back to the project list")
+    return templates.TemplateResponse(request, "sandbox.html",
+                                      ctx(request, pid, threshold=threshold))
+
+
+@app.post("/p/{pid}/sandbox")
+def sandbox_run(request: Request, pid: int, conf: str = Form(""),
+                threshold: int = 5):
+    """Evaluate the pasted conf. A construct the parser cannot prove it
+    understands is a hard error naming the line — the sandbox never
+    guesses, because a wrong number here would deploy a bad exclusion."""
+    from . import condition_eval
+    if db.get_project(pid) is None:
+        return _error_page(request, f"Unknown project {pid}.", status=404,
+                           back="/", back_label="Back to the project list")
+    try:
+        blocks = condition_eval.parse_rules(conf)
+        report = condition_eval.evaluate(pid, blocks, threshold) \
+            if blocks else None
+    except condition_eval.ParseError as e:
+        return templates.TemplateResponse(request, "sandbox.html", ctx(
+            request, pid, threshold=threshold, conf=conf, error=str(e)),
+            status_code=422)
+    return templates.TemplateResponse(request, "sandbox.html", ctx(
+        request, pid, threshold=threshold, conf=conf, report=report))
+
+
 @app.get("/p/{pid}/verdicts")
 def verdicts_redirect(request: Request, pid: int):
     """Old bookmark: the verdict patterns page is now Judgments."""

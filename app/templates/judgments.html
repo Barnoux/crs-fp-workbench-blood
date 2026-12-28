@@ -13,6 +13,11 @@
   <a class="btn{% if lens != 'candidates' %} btn-ghost{% endif %}"
      href="/p/{{ project.id }}/judgments?lens=candidates"
      title="Each live false-positive pattern as the ModSecurity exclusion it implies — costed live from your own labels">Exclusion candidates</a>
+  {% if lens == 'candidates' %}
+  <a class="btn{% if cand.green %} btn-ghost{% endif %}"
+     href="/p/{{ project.id }}/sandbox"
+     title="Paste a hand-written runtime-exclusion SecRule — or a whole package file — and replay it against the ingested evidence before deploying it">Test a rule…</a>
+  {% endif %}
   {% if lens == 'candidates' and cand.green %}
   <a class="btn" style="margin-left:auto"
      href="/p/{{ project.id }}/judgments/export?threshold={{ cand.threshold }}"

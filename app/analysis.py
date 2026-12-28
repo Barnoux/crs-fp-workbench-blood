@@ -1690,9 +1690,11 @@ def _candidate_cost(alerts: list[dict], covered_rules: set[int], scores: dict,
     pts_per_uid: collections.Counter = collections.Counter()
     for a in fp:
         pts_per_uid[a["unique_id"]] += a["points"]
-    unblocks = sum(1 for uid, pts in pts_per_uid.items()
-                   if scores.get(uid, 0) >= threshold
-                   and scores.get(uid, 0) - pts < threshold)
+    unblock_uids = sorted(
+        uid for uid, pts in pts_per_uid.items()
+        if scores.get(uid, 0) >= threshold
+        and scores.get(uid, 0) - pts < threshold)
+    unblocks = len(unblock_uids)
 
     # Exact TP side: every scope point comes off the request (any label —
     # the exclusion silences the rule/target, not the analyst's labels).
@@ -1720,7 +1722,8 @@ def _candidate_cost(alerts: list[dict], covered_rules: set[int], scores: dict,
     return {"n_fp": len(fp), "mass": mass, "n_tp": len(tp),
             "n_tp_reqs": len({a["unique_id"] for a in tp}),
             "tp_slips": tp_slips, "n_unrev": len(unrev),
-            "unblocks": unblocks, "n_reqs": len(uids), "resid_pct": resid_pct,
+            "unblocks": unblocks, "unblock_uids": unblock_uids,
+            "n_reqs": len(uids), "resid_pct": resid_pct,
             "residual": [r for r, _ in residual.most_common(3)],
             "threshold": threshold}
 

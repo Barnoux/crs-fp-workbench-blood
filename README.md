@@ -242,7 +242,22 @@ Run the tests:
    a payload that only ever fired on `REQUEST_COOKIES` is scoped by the
    observed cookie name (`SecRule REQUEST_COOKIES_NAMES "@streq …"`,
    `ruleRemoveTargetById=…;REQUEST_COOKIES:<name>`, phase 1), never an ARGS
-   condition that cannot match. The Coverage page is the feedback half of
+   condition that cannot match. The **condition sandbox**
+   (`/p/{pid}/sandbox`, "Test a rule…" on the candidates lens) is the
+   same loop for conf the engineer writes by hand: paste a
+   runtime-exclusion `SecRule` — or a whole package file — and it is
+   replayed against the ingested evidence, one cost card per rule in the
+   same grammar (FP mass, unblocks, attack slips red, unreviewed amber,
+   residual, dead phase-1 ctl lines) plus the paste's aggregate
+   blocked-before → blocked-after. The sandbox never executes the rule
+   and never guesses: v1 evaluates endpoint conditions
+   (`REQUEST_URI`/`REQUEST_FILENAME`/`REQUEST_METHOD`/`REQUEST_PROTOCOL`,
+   `@rx/@streq/@beginsWith/@endsWith/@contains/@unconditionalMatch`,
+   chained stanzas, `ruleRemoveById` id-or-range / `ruleRemoveTargetById` /
+   `ruleRemoveByTag` / `ruleRemoveTargetByTag`); anything else — ARGS or
+   cookie conditions, counters, transformations other than `t:none`,
+   `skipAfter`, `SecMarker` — is a hard error naming the line, because a
+   wrong number here would deploy a bad exclusion. The Coverage page is the feedback half of
    the same loop: it audits the deployed rules against the CRS evidence.
 
 ## Keyboard & speed

@@ -1,7 +1,22 @@
 # Design — the condition sandbox (improvement #2)
 
-**Status:** design, not implemented. Feedback wanted on the open questions at
-the end before any code is written.
+**Status:** v1 SHIPPED (`app/condition_eval.py`, route
+`/p/{pid}/sandbox`, `tests/test_condition_sandbox.py`). The shipped cut
+is the "make it work first" version: endpoint conditions only
+(REQUEST_URI / REQUEST_FILENAME / REQUEST_METHOD / REQUEST_PROTOCOL),
+`@rx/@streq/@beginsWith/@endsWith/@contains/@unconditionalMatch`,
+chained stanzas, and the four ruleRemove* ctl forms; everything else is
+a hard ParseError naming the line. Strict parser, phase reachability,
+the candidates' cost grammar, and the honest never-fires warning are in.
+The open questions below are answered as shipped: (1) v1 is the narrow
+variable scope — ARGS/cookie conditions are hard errors until the
+audit-log ingest gives full parameter fidelity (then they become
+three-valued, per the design below); (2) overlapping rules aggregate on
+the union of silenced alerts, and the paste's aggregate blocked count
+includes red rules' attack slips (the WAF does not know the labels);
+(3) stateless — a POST form, nothing persisted.
+
+The rest of this document is the forward design the v1 grows into.
 
 ## The problem
 
@@ -140,22 +155,18 @@ setup?").
 - No test may assert an approximate match — the sandbox's contract is
   exactness or a hard error.
 
-## Open questions (decide before implementation)
+## Decisions taken (v1, keep it simple)
 
-1. **v1 variable scope** — proposal above is endpoint-conditioned rules
-   plus evidence-limited ARGS/cookies. Alternative: restrict v1 to
-   `REQUEST_URI`/`REQUEST_FILENAME`/`REQUEST_METHOD` conditions only and
-   treat every ARGS-conditioned rule as UNKNOWN, deferring parameter
-   logic to the audit-log ingest. The proposal above is more useful but
-   leans harder on the three-valued honesty; the narrower cut is more
-   defensible. Which?
-2. **Aggregation of overlapping rules** — when several pasted rules match
-   the same request, silencing is a union (ModSecurity applies every
-   matching rule's ctl). The per-rule cards are then not independent; the
-   aggregate is computed on the union, and each card also shows "of the
-   alerts this rule silences, K are also silenced by another pasted
-   rule". OK?
-3. **Persist or stateless?** — proposal: stateless (a POST form, results
-   rendered on the response page, nothing stored). Persisting pasted
-   rules as a "conf under review" with a diff against the live export is
-   a possible v2. OK to start stateless?
+1. **v1 variable scope** — endpoint conditions only; ARGS/cookie
+   conditions are hard errors. The three-valued logic below is the v2
+   design, unlocked by the `modsec_audit.log` ingest (full parameter
+   fidelity); without it, "UNKNOWN" would dominate every ARGS-conditioned
+   rule and the tool would answer almost nothing.
+2. **Aggregation of overlapping rules** — silencing is a union
+   (ModSecurity applies every matching rule's ctl); the aggregate
+   blocked-before → blocked-after counts FP unblocks AND red rules'
+   attack slips, because the paste is costed "as written" — the WAF does
+   not know the analyst's labels. Each card keeps its own verdict.
+3. **Stateless** — a POST form, results rendered on the response page,
+   nothing persisted. A persisted "conf under review" with a diff
+   against the live export is a possible v2.
