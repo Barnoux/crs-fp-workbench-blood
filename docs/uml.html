@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CRS False-Positive Workbench — UML View</title>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<style>
+  :root { color-scheme: dark; }
+  body { background:#0f1115; color:#d6d9e0; font:16px/1.6 -apple-system,Segoe UI,Roboto,sans-serif; margin:0; }
+  header { padding:24px 32px 8px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  .sub { color:#8b93a7; font-size:14px; }
+  nav { padding:8px 32px 0; font-size:14px; }
+  nav a { color:#7aa2f7; margin-right:18px; text-decoration:none; }
+  nav a:hover { text-decoration:underline; }
+  section { padding:24px 32px 8px; }
+  h2 { font-size:17px; margin:8px 0 6px; color:#e6e9f0; }
+  .note { color:#8b93a7; font-size:13.5px; margin:0 0 12px; max-width:900px; }
+  .diagram { background:#161a22; border:1px solid #262c3a; border-radius:10px; padding:18px; overflow-x:auto; }
+  .mermaid { display:flex; justify-content:center; }
+  footer { padding:20px 32px 40px; color:#6b7386; font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>CRS False-Positive Workbench — UML View</h1>
+  <div class="sub">FastAPI · SQLite · Jinja2 &nbsp;—&nbsp; app/main.py (routes) · app/parsers.py (ingest) · app/analysis.py (engine) · app/db.py (storage) · app/kb.py + kb_generated.py (rule knowledge)</div>
+</header>
+<nav>
+  <a href="#architecture">Architecture</a>
+  <a href="#classes">Domain classes</a>
+  <a href="#er">Database (3NF)</a>
+  <a href="#seq-ingest">Flow: ingest</a>
+  <a href="#seq-label">Flow: label → exclusion</a>
+</nav>
+
+<section id="architecture">
+<h2>Component / package view</h2>
+<p class="note">Four layers, one direction of dependency: web → analysis → db → sqlite file. Parsers feed db at ingest time only. kb_generated is generated data (tools/generate_kb.py) read through kb.py.</p>
+<div class="diagram"><pre class="mermaid">
+flowchart TB
+  subgraph view["Presentation — Jinja2 templates + static assets (app/templates, htmx)"]
+    T[15 templates + partials]
+  end
+  subgraph web["Web layer — app/main.py (FastAPI)"]
+    R1["GET routes: /, /p/{pid}, overview, requests, req/{uid}, clusters, cluster/{rid}, hotspots, coverage, custom-rules, correlate, explore, hunt, search, judgments, verdicts, export"]
+    R2["POST routes: projects/create, create-caddy, demo, delete, label, label-group, label-combo, label-value, label-param-echoes, fill, undo, verdict delete"]
+    ST["staging stash (upload token → pending files, 24h sweep)"]
+  end
+  subgraph engine["Analysis engine — app/analysis.py (~1945 lines, pure functions over db reads)"]
+    A1["clustering & worklist: clusters, worklist_summary, cluster_detail, hotspots"]
+    A2["patterns & verdicts: verdicts_with_coverage, pattern_matches, alerts_for_*"]
+    A3["evidence: request_evidence, correlate, duplicates_report, pivot, request_stats"]
+    A4["exclusions: exclusion_candidates → _candidate_cost → conf directives (simulate_exclusions)"]
+  end
+  subgraph ingest["Ingest — app/parsers.py"]
+    P1["netnea/Apache: parse_access_line, parse_error_line"]
+    P2["Caddy/Coraza JSON: ingest_caddy (uid join, 980170 score cross-check, multi-app filtering)"]
+    P3["ingest() → IngestResult (score verification)"]
+  end
+  subgraph store["Storage — app/db.py (SQLite, 3NF)"]
+    D1["projects, requests, rules, alerts, alert_tags, verdicts, ingest_stats, mismatch sample"]
+    D2["labeling: bulk_set_alert_label, label_alert_group, add_verdict, clear_verdict_labels"]
+  end
+  subgraph kb["Knowledge — app/kb.py + app/kb_generated.py (generated)"]
+    K1["entry(rule_id) → msg, phase, attack class, PL"]
+  end
+  DB[("workbench.db")]
+  TOOLS["tools/generate_kb.py, tools/verify_rule_independence.py"]
+
+  view --> R1
+  R1 --> A1 & A2 & A3 & A4
+  R2 --> D2
+  R2 --> A2
+  R1 & R2 --> ST
+  A1 & A2 & A3 & A4 --> D1
+  A1 & A2 --> K1
+  R1 & R2 --> P3
+  P1 --> P3
+  P2 --> P3
+  D1 & D2 --> DB
+  K1 --> KB
+  TOOLS -.generates.-> KB
+  classDef layer fill:#1a1f2b,stroke:#3a4258,color:#d6d9e0;
+  class view,web,engine,ingest,store,kb layer;
+</pre></div>
+</section>
+
+<section id="classes">
+<h2>Domain class diagram (app/parsers.py dataclasses)</h2>
+<p class="note">The three dataclasses are the whole domain model; everything downstream (analysis.py, db.py) works on plain dicts built from them. Properties are computed, never stored — points derive from severity, so an alert's score is always consistent.</p>
+<div class="diagram"><pre class="mermaid">
+classDiagram
+  class AccessRecord {
+    +unique_id: str
+    +client_ip: str?
+    +ts: str?
+    +method: str?
+    +uri: str?
+    +protocol: str?
+    +status: int?
+    +referer: str?
+    +user_agent: str?
+    +content_type: str?
+    +score_in: int?
+    +score_out: int?
+    +path() str
+    +raw() str
+  }
+  class AlertRecord {
+    +unique_id: str
+    +rule_id: int
+    +msg: str
+    +severity: str
+    +uri: str
+    +target: str
+    +matched_value: str?
+    +full_value: str?
+    +data: str
+    +tags: list~str~
+    +pl: int?
+    +attack_class: str?
+    +points() int
+    +collection() str
+    +param_name() str
+  }
+  class IngestResult {
+    +requests: list~AccessRecord~
+    +alerts: list~AlertRecord~
+    +skipped_access: int
+    +skipped_error: int
+    +mismatch_uids: list~str~
+    +verified_requests: int
+    +join_stats: dict
+    +verification_summary() dict
+  }
+  class SEVERITY_POINTS {
+    <<constant>>
+    severity str to CRS points int
+  }
+  IngestResult *-- "0..*" AccessRecord : requests
+  IngestResult *-- "0..*" AlertRecord : alerts
+  AlertRecord ..> SEVERITY_POINTS : points
+  note for IngestResult "verification_summary: cross-checks\nscore_in against sum of alert\npoints; Caddy adds 980170\nindependent scores + join stats"
+</pre></div>
+</section>
+
+<section id="er">
+<h2>Entity–relationship model (app/db.py — 3NF)</h2>
+<p class="note">Rule facts live in rules (per-project snapshot, never rewritten by later KB regenerations); alert tags are a child table (no CSV lists); combo verdicts split into atomic uri/target columns; verdict deletions are tombstones (deleted_at) that keep the withdrawal reason. alerts.uri is the alert line's own path-only evidence — a different fact from requests.uri.</p>
+<div class="diagram"><pre class="mermaid">
+erDiagram
+  projects ||--o{ requests : "1 project per upload batch"
+  projects ||--o| ingest_stats : "verification summary"
+  projects ||--o{ ingest_mismatch_sample : "score mismatch sample"
+  projects ||--o{ rules : "per-project rule facts snapshot"
+  projects ||--o{ alerts : "one row per rule match"
+  projects ||--o{ verdicts : "payload | param | combo"
+  alerts ||--o{ alert_tags : "normalized tags"
+  requests ||--o{ alerts : "unique_id"
+  rules ||--o{ alerts : "rule facts join"
+
+  projects {
+    int id PK
+    string name
+    string created_at
+    string format "netnea or caddy"
+  }
+  requests {
+    int id PK
+    int project_id FK
+    string unique_id "UNIQUE(project_id, uid)"
+    string client_ip
+    string ts
+    string method
+    string uri "path + query"
+    int status
+    int score_in
+    int score_out
+  }
+  rules {
+    int project_id PK
+    int rule_id PK
+    string msg
+    int pl
+    string attack_class
+  }
+  alerts {
+    int id PK
+    int project_id FK
+    string unique_id
+    int rule_id
+    string severity "points computed at read"
+    string uri "alert's own path-only evidence"
+    string target
+    string matched_value
+    string full_value
+    string data
+    string label "fp or tp"
+    string label_note
+    string label_source "verdict:id, signature:key, NULL explicit"
+  }
+  alert_tags {
+    int alert_id PK
+    string tag PK
+  }
+  verdicts {
+    int id PK
+    int project_id FK
+    string kind "payload, param, combo"
+    string value
+    string uri "combo half"
+    string target "combo half"
+    string label "false-positive / true-positive"
+    string note "justification required"
+    string created_at
+    string deleted_at "tombstone"
+  }
+  ingest_stats {
+    int project_id PK
+    int requests
+    int alerts
+    int checked
+    int mismatches
+    int mass_requests
+    int mass_alerts
+    string app_host "caddy: one app"
+  }
+  ingest_mismatch_sample {
+    int project_id PK
+    int position PK
+    string uid
+  }
+</pre></div>
+</section>
+
+<section id="seq-ingest">
+<h2>Sequence — ingest (netnea / Apache)</h2>
+<p class="note">The ingest refuses to trust data that doesn't reconstruct: per-request scores are cross-checked against the sum of alert points before anything is stored.</p>
+<div class="diagram"><pre class="mermaid">
+sequenceDiagram
+  participant B as Browser
+  participant M as main.py
+  participant P as parsers.py
+  participant D as db.py
+  participant S as SQLite
+
+  B->>M: POST /projects/create (access log + error log)
+  M->>M: _split_apache, _decode_log, _stash_upload (staging token)
+  B->>M: confirm (token → texts)
+  M->>P: ingest(access_text, error_text)
+  P->>P: parse_access_line × N → AccessRecord[]
+  P->>P: parse_error_line × N → AlertRecord[]
+  P->>P: verification: sum(alert.points) vs score_in per uid
+  P-->>M: IngestResult (+ verification_summary)
+  M->>D: create_project(name, verify, fmt)
+  D->>S: INSERT projects, ingest_stats, mismatch sample
+  M->>D: insert_dataset(pid, requests, alerts, rule_facts)
+  D->>S: INSERT requests, alerts, alert_tags, rules
+  M-->>B: redirect /p/{pid} (dashboard w/ verification banner)
+</pre></div>
+</section>
+
+<section id="seq-label">
+<h2>Sequence — hunt → label → exclusion candidate</h2>
+<p class="note">The core loop of Tutorial 8: score distribution → highest first → label the pattern (not each alert) → the engine derives the narrowest ModSecurity exclusion and costs it live from the analyst's own labels.</p>
+<div class="diagram"><pre class="mermaid">
+sequenceDiagram
+  participant B as Browser
+  participant M as main.py
+  participant A as analysis.py
+  participant K as kb.py
+  participant D as db.py
+
+  B->>M: GET /p/{pid}
+  M->>A: worklist_summary / clusters / hotspots
+  A->>D: alerts_iter, requests_iter, verdicts
+  A->>K: entry(rule_id) — msg, phase, PL, attack class
+  A-->>M: ranked rules + coverage stats
+  M-->>B: worklist (lens: rules / candidates)
+
+  B->>M: GET /p/{pid}/cluster/{rid}
+  M->>A: cluster_detail(pid, rid)
+  A->>A: _cluster_scan → payload / param-echo / combo groups
+  A->>A: cluster_summary (judgment + concentration hints)
+  M-->>B: cluster detail (evidence: raw lines, samples)
+
+  B->>M: POST /p/{pid}/label-value (label + justification)
+  M->>M: _clean_label, _justification_error (gate)
+  M->>D: add_verdict(kind, value, label, note)
+  M->>D: label_alert_group / bulk_set_alert_label
+  note over D: label_source = verdict:{id} — pattern-owned labels<br/>never clobber explicit ones
+  M-->>B: partial / redirect back
+
+  B->>M: GET /p/{pid}/overview (candidates lens)
+  M->>A: exclusion_candidates(pid)
+  A->>A: live alerts per pattern → phase, reachable split
+  A->>A: _candidate_cost (fp gains vs tp risk)
+  A->>A: SecRuleUpdateTarget / SecRuleRemoveById directives
+  M-->>B: candidates + conf export (copy/paste)
+</pre></div>
+</section>
+
+<footer>
+Generated from the source tree (module line counts, routes, dataclasses, schema). Open docs/uml.html in any browser — diagrams render locally via mermaid.js from a CDN, so the first load needs internet.
+</footer>
+<script>mermaid.initialize({ startOnLoad: true, theme: "dark", securityLevel: "loose" });</script>
+</body>
+</html>
