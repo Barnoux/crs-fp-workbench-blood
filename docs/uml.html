@@ -88,22 +88,22 @@ flowchart TB
 
 <section id="classes">
 <h2>Domain class diagram (app/parsers.py dataclasses)</h2>
-<p class="note">The three dataclasses are the whole domain model; everything downstream (analysis.py, db.py) works on plain dicts built from them. Properties are computed, never stored — points derive from severity, so an alert's score is always consistent.</p>
+<p class="note">The three dataclasses are the whole domain model; everything downstream (analysis.py, db.py) works on plain dicts built from them. Properties are modeled as accessor methods — they are computed, never stored (points derive from severity, so an alert's score is always consistent). Fields shown without a default are Optional in the source (None where the log had no value).</p>
 <div class="diagram"><pre class="mermaid">
 classDiagram
   class AccessRecord {
     +unique_id: str
-    +client_ip: str?
-    +ts: str?
-    +method: str?
-    +uri: str?
-    +protocol: str?
-    +status: int?
-    +referer: str?
-    +user_agent: str?
-    +content_type: str?
-    +score_in: int?
-    +score_out: int?
+    +client_ip: str
+    +ts: str
+    +method: str
+    +uri: str
+    +protocol: str
+    +status: int
+    +referer: str
+    +user_agent: str
+    +content_type: str
+    +score_in: int
+    +score_out: int
     +path() str
     +raw() str
   }
@@ -114,12 +114,12 @@ classDiagram
     +severity: str
     +uri: str
     +target: str
-    +matched_value: str?
-    +full_value: str?
+    +matched_value: str
+    +full_value: str
     +data: str
     +tags: list~str~
-    +pl: int?
-    +attack_class: str?
+    +pl: int
+    +attack_class: str
     +points() int
     +collection() str
     +param_name() str
@@ -136,7 +136,7 @@ classDiagram
   }
   class SEVERITY_POINTS {
     <<constant>>
-    severity str to CRS points int
+    +severity_to_points: dict
   }
   IngestResult *-- "0..*" AccessRecord : requests
   IngestResult *-- "0..*" AlertRecord : alerts
