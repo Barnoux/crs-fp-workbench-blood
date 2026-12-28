@@ -271,24 +271,30 @@ const thresholdZone = {
 
 // One resolution for the click and the hover cursor: the nearest segment
 // of the score column under the pointer, within a few pixels of aim.
-// Exact geometry alone breaks on the thin attack tail — a segment that
-// spans a handful of requests on top of a tall stack is sub-pixel
-// geometry on the log axis (the border and hatch still PAINT it, and
-// the column-wide tooltip promises "click to inspect these requests"),
-// but its own bounds contain no whole pixel to hit, so a click aimed
-// at the visible sliver resolves nothing and navigates nowhere. The
-// slack resolves the sliver the analyst can see; off the bars there is
-// still no cursor and no navigation.
+// Two things to know about Chart.js here:
+// - getElementsAtEventForMode returns interaction ITEMS — {element,
+//   datasetIndex, index} — the bar's geometry (x, y, base, width) lives
+//   on item.ELEMENT, and the item carries no parsed value at all.
+//   Reading a .parsed score off the item threw on every click, so the
+//   drill went nowhere; reading geometry off the item is NaN and skips
+//   everything.
+// - Exact geometry alone breaks on the thin attack tail — a segment that
+//   spans a handful of requests on top of a tall stack is sub-pixel
+//   geometry on the log axis (the border and hatch still PAINT it, and
+//   the column-wide tooltip promises "click to inspect these requests"),
+//   so the slack resolves the sliver the analyst can see. Off the bars
+//   there is still no cursor and no navigation.
 function resolveSegment(chart, evt) {
   const column = chart.getElementsAtEventForMode(evt.native, 'index',
                                                  { intersect: false }, false);
   let best = null, bestD = 7;             // px of aim slack around a segment
-  for (const el of column) {
+  for (const item of column) {
+    const el = item.element;               // the bar's geometry
     const top = Math.min(el.base, el.y), bot = Math.max(el.base, el.y);
     if (!(bot - top)) continue;           // zero-count series: nothing drawn
     if (Math.abs(evt.x - el.x) > el.width / 2 + 1) continue;  // off the bar
     const d = Math.max(top - evt.y, 0, evt.y - bot);
-    if (d < bestD) { bestD = d; best = el; }
+    if (d < bestD) { bestD = d; best = item; }
   }
   return best;
 }
@@ -336,8 +342,11 @@ window.fpwbDrawDistChart = function () {
         const seg = resolveSegment(chart, evt);
         if (!seg) return;
         const s = VERDICT_SERIES[seg.datasetIndex];
+        // the score comes from OUR data — the interaction item carries
+        // element/datasetIndex/index only, no parsed value
+        const score = chart.data.datasets[seg.datasetIndex].data[seg.index].x;
         window.location.href =
-          `/p/${cfg.pid}/explore?view=requests&score=${seg.parsed.x}&label=${s.key}`;
+          `/p/${cfg.pid}/explore?view=requests&score=${score}&label=${s.key}`;
       },
       scales: {
         x: { type: 'linear', min: 0,

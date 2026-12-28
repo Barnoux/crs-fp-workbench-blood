@@ -99,13 +99,19 @@ def test_overview_chart_renders_with_threshold_context(client_with_shared_demo):
     assert "y: { type: 'logarithmic', stacked: true" in body
     assert "beginAtZero" not in body          # log axes have no zero
     assert "'requests (log scale)'" in body   # the axis says what it is
-    # click-through: a segment navigates to that score AND that verdict —
-    # resolved as the nearest segment of the column within a few pixels
-    # of aim (the column-wide tooltip would otherwise hand the click the
-    # first dataset's segment; exact geometry alone leaves a sub-pixel
-    # TP sliver visible but unclickable — the reported bug)
-    assert "/explore?view=requests&score=${seg.parsed.x}&label=${s.key}" in body
+    # click-through: a segment navigates to that score AND that verdict.
+    # Chart.js interaction items are {element, datasetIndex, index} — no
+    # parsed value (seg.parsed.x threw on every click: the drill was dead
+    # for ALL segments), and the bar geometry lives on item.element (the
+    # first fix read geometry off the item itself — NaN, every segment
+    # skipped, still dead). The score comes from our own data; the click
+    # resolves the nearest segment of the column within a few px of aim.
+    assert ("`/p/${cfg.pid}/explore?view=requests&score=${score}"
+            "&label=${s.key}`") in body
+    assert "chart.data.datasets[seg.datasetIndex].data[seg.index].x" in body
+    assert "seg.parsed" not in body
     assert "function resolveSegment(chart, evt)" in body
+    assert "const el = item.element" in body
     assert "bestD = 7" in body
     # zero-count series are never resolved, and a click off the bars
     # navigates nowhere
