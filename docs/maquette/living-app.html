@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Living-app UI maquette — CRS FP Workbench</title>
+<!--
+  MAQUETTE — static mockup of the living-app UI (docs/living-app-architecture.md §8).
+  Self-contained: house design tokens copied verbatim from app/static/style.css,
+  no JavaScript, no network. Open in a browser; dark mode follows the OS theme.
+  Numbers are the real ones from the design walkthrough (drupal-prod after baseline).
+  Design notes appear inline as small muted asides [n] — they annotate the rule,
+  they are NOT part of the shipped UI.
+-->
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f4f6f8; --card: #ffffff; --ink: #1c2733; --muted: #5f6e80;
+    --line: #dbe2ea; --line-input: #7c8a9e; --accent: #0a56d6; --accent-ink: #ffffff;
+    --green: #16a34a; --yellow: #ca8a04; --orange: #ea580c; --red: #dc2626;
+    --ink-green: #15803d; --ink-yellow: #a16207; --ink-orange: #c2410c; --ink-red: #b91c1c;
+    --th-bg: #eef2f6; --zebra: #f8fafc; --hover: #eef3f8;
+    --shadow-card: 0 1px 2px rgba(2, 6, 23, .06);
+    --fs-small: 12.5px; --fs-table: 14px; --fs-body: 15px;
+    --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b1220; --card: #151f31; --ink: #e2e8f0; --muted: #94a3b8;
+      --line: #2c3a52; --line-input: #53658a; --accent: #60a5fa; --accent-ink: #0b1220;
+      --green: #4ade80; --yellow: #facc15; --orange: #fb923c; --red: #f87171;
+      --ink-green: #4ade80; --ink-yellow: #facc15; --ink-orange: #fb923c; --ink-red: #f87171;
+      --th-bg: #22314b; --zebra: rgba(148, 163, 184, .05); --hover: #1b2942;
+      --shadow-card: none;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+         background: var(--bg); color: var(--ink); font-size: var(--fs-body); line-height: 1.45; }
+  main { padding: 20px; max-width: 1200px; margin: 0 auto; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  :where(a, button, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+
+  .topnav { display: flex; gap: 4px; align-items: center; padding: 8px 20px;
+            border-bottom: 1px solid var(--line); background: var(--card); flex-wrap: wrap; }
+  .topnav .brand { font-weight: 700; margin-right: 12px; color: var(--ink); }
+  .topnav a.navlink { padding: 4px 10px; border-radius: 6px; color: var(--muted); }
+  .topnav a.navlink:hover { text-decoration: none; background: var(--hover); color: var(--ink); }
+  .topnav a.active { color: var(--ink); font-weight: 600; background: var(--hover); }
+
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px;
+           font-weight: 600; white-space: nowrap; }
+  .v-green  { background: #dcfce7; color: var(--ink-green); }
+  .v-yellow { background: #fef9c3; color: var(--ink-yellow); }
+  .v-orange { background: #ffedd5; color: var(--ink-orange); }
+  .v-red    { background: #fee2e2; color: var(--ink-red); }
+  .l-fp    { background: #dcfce7; color: var(--ink-green); }
+  .l-tp    { background: #fee2e2; color: var(--ink-red); }
+  .l-unrev { background: #e2e8f0; color: #475569; }
+  @media (prefers-color-scheme: dark) {
+    .v-green, .l-fp { background: rgba(74, 222, 128, .14); }
+    .v-yellow       { background: rgba(250, 204, 21, .14); }
+    .v-orange       { background: rgba(251, 146, 60, .14); color: var(--ink-orange); }
+    .v-red, .l-tp   { background: rgba(248, 113, 113, .14); }
+    .l-unrev        { background: rgba(148, 163, 184, .16); color: #cbd5e1; }
+  }
+  button, .btn { background: var(--accent); color: var(--accent-ink); border: 0; border-radius: 6px;
+                 padding: 7px 14px; font-size: 14px; cursor: pointer; font-family: inherit; }
+  .btn-ghost { background: transparent; color: var(--accent); border: 1px solid var(--line-input); }
+  .btn-sm { padding: 3px 10px; font-size: 13px; }
+
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+          box-shadow: var(--shadow-card); padding: var(--sp-4); margin-bottom: var(--sp-5); }
+  h1 { font-size: 22px; margin: 8px 0 4px; }
+  h2 { font-size: 17px; margin: 0 0 var(--sp-3); }
+  h3 { font-size: 16px; margin: 0 0 var(--sp-2); }
+  .small { font-size: var(--fs-small); color: var(--muted); }
+  .mono { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 13px; }
+
+  /* KPI strip — the coverage sentence as drillable stat cards */
+  .kpis { display: flex; gap: var(--sp-3); flex-wrap: wrap; margin-bottom: var(--sp-5); }
+  .kpi { flex: 1 1 150px; background: var(--card); border: 1px solid var(--line);
+         border-radius: 10px; padding: 10px 14px; box-shadow: var(--shadow-card);
+         border-left: 3px solid var(--line); min-width: 0; }
+  .kpi .num { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .kpi.k-green { border-left-color: var(--green); }
+  .kpi.k-red   { border-left-color: var(--red); }
+  .kpi.k-yellow{ border-left-color: var(--yellow); }
+  .kpi.k-grey  { border-left-color: var(--line-input); }
+  .kpi a { color: inherit; }
+  .kpi a:hover { text-decoration: none; }
+  .kpi a:hover .num { text-decoration: underline; }
+
+  table { border-collapse: collapse; width: 100%; font-size: var(--fs-table); }
+  th { background: var(--th-bg); text-align: left; padding: 6px 10px;
+       border-bottom: 1px solid var(--line); font-size: var(--fs-small); }
+  td { padding: 6px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tbody tr:nth-child(odd) { background: var(--zebra); }
+  tbody tr:hover { background: var(--hover); }
+
+  .revision { display: flex; gap: var(--sp-4); align-items: center; flex-wrap: wrap; }
+  .revision .grow { flex: 1; min-width: 240px; }
+  details.history { margin-top: var(--sp-3); }
+  details.history summary { cursor: pointer; color: var(--muted); }
+  .note { background: rgba(10, 86, 214, .06); border-left: 3px solid var(--accent);
+          padding: 8px 12px; margin: var(--sp-3) 0; border-radius: 0 6px 6px 0;
+          font-size: var(--fs-small); color: var(--muted); }
+  .empty { text-align: center; padding: var(--sp-5); color: var(--muted); }
+  .win { display: flex; gap: var(--sp-4); align-items: baseline; padding: 6px 0;
+         border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  .win:last-child { border-bottom: 0; }
+  .win .date { width: 120px; font-weight: 600; }
+  .qstrip { display: flex; align-items: center; gap: 8px; margin-bottom: var(--sp-2); }
+  .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .labels-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
+  .trend-table { margin-top: 8px; }
+  .legend-line { display: inline-flex; align-items: center; gap: 6px; margin-right: 14px;
+                 font-size: var(--fs-small); }
+  .swatch { width: 22px; height: 0; border-top: 2px solid var(--ink); display: inline-block; }
+  .swatch.dashed { border-top-style: dashed; }
+  .swatch.dotted { border-top-style: dotted; }
+</style>
+</head>
+<body>
+
+<nav class="topnav">
+  <span class="brand">CRS&nbsp;FP&nbsp;Workbench</span>
+  <a class="navlink" href="#coverage">drupal-prod</a>
+  <span aria-hidden="true" class="small">›</span>
+  <a class="navlink active" href="#coverage">Coverage</a>
+  <a class="navlink" href="#queue">Queue <span class="badge l-tp">3</span></a>
+  <a class="navlink" href="#patterns">Patterns</a>
+  <a class="navlink" href="#draft">Draft <span class="badge v-yellow">2</span></a>
+  <a class="navlink" href="#windows">Windows</a>
+  <a class="navlink" href="#audit">Audit</a>
+</nav>
+
+<main>
+
+<!-- ══════════════════════════════════════════════════════════════════
+     1. COVERAGE — the app home in living mode
+     ══════════════════════════════════════════════════════════════════ -->
+<section id="coverage">
+  <h1>drupal-prod — coverage</h1>
+  <p class="small">window w12 · Mar 18 · threshold 5 · CRS 4.3.1 — <a href="#queue">3 findings await review, 1 needs judgment before any deploy</a></p>
+  <div class="note">[1] The status line is <span class="mono">role="status" aria-atomic</span> with a
+  contextual sentence — never a bare count. The queue badges stay visually but the sentence carries the meaning.</div>
+
+  <!-- KPI strip: the coverage sentence. Three numbers for FP, three for TP —
+       never two: the unjudged remainder is part of the reading. -->
+  <div class="kpis">
+    <div class="kpi k-green">
+      <a href="#coverage"><div class="num">12,401</div><div class="small">FP covered <span class="l-fp badge">benign passes</span></div></a>
+    </div>
+    <div class="kpi k-yellow">
+      <a href="#coverage"><div class="num">12</div><div class="small">FP residual — still blocked</div></a>
+    </div>
+    <div class="kpi k-green">
+      <a href="#coverage"><div class="num">63</div><div class="small">TP caught &amp; blocked</div></a>
+    </div>
+    <div class="kpi k-red">
+      <a href="#coverage"><div class="num">1</div><div class="small">TP slipping <span class="l-tp badge">thin margin</span></div></a>
+    </div>
+    <div class="kpi k-grey">
+      <a href="#coverage"><div class="num">300</div><div class="small">unjudged — the honest remainder</div></a>
+    </div>
+  </div>
+  <div class="note">[2] Stat cards, not a trend chart: fewer than 4 windows ⇒ chart comes at w4+.
+  Severity never rides on hue alone — every number carries its words; the KPI rail color is a redundant cue.</div>
+
+  <!-- Deployed revision card -->
+  <div class="card">
+    <div class="revision">
+      <div class="grow">
+        <h3>Deployed — R2</h3>
+        <div class="small">exported Mar 12 · deployed Mar 12, acked by you · 12 conf lines ·
+          predicted → realized: <span class="v-green badge">✓ 11 delivered · 1 over-delivered</span></div>
+      </div>
+      <button>Export delta (2)</button>
+      <button class="btn-ghost">Verify now</button>
+    </div>
+  </div>
+
+  <!-- Queue preview (primary table, top 3) -->
+  <div class="card">
+    <div class="qstrip">
+      <h2 style="margin:0">Review queue</h2>
+      <span class="small">3 findings from w12 verification</span>
+      <span style="flex:1"></span>
+      <a href="#queue">view all →</a>
+    </div>
+    <table>
+      <thead><tr><th>severity</th><th>finding</th><th>actions</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><span class="v-red badge">red</span></td>
+          <td><strong>slip_candidate</strong> — conf line <span class="mono">id:10001</span>
+              silences 2 TP-shaped alerts on w12 · top: rule 942190 on <span class="mono">/search/node</span></td>
+          <td><div class="row-actions"><button class="btn-sm">Open evidence</button></div></td>
+        </tr>
+        <tr>
+          <td><span class="v-yellow badge">amber</span></td>
+          <td><strong>residual_fp</strong> — 12 blocked requests on
+              <span class="mono">/api/v2/orders/export</span> match no deployed exclusion</td>
+          <td><div class="row-actions"><button class="btn-sm">Open evidence</button>
+              <button class="btn-sm btn-ghost">Judge endpoint</button></div></td>
+        </tr>
+        <tr>
+          <td><span class="l-unrev badge">grey</span></td>
+          <td><strong>unjudged_mass</strong> — 300 blocked requests no pattern explains</td>
+          <td><div class="row-actions"><button class="btn-sm btn-ghost">Triage</button></div></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- Windows timeline -->
+  <div class="card">
+    <h2>Windows</h2>
+    <div class="win"><span class="date">w12 · Mar 18</span>
+      <span>10,402 requests · 29,105 alerts</span>
+      <span class="v-green badge">verified ✓</span>
+      <span class="v-yellow badge">3 findings</span>
+      <span style="flex:1"></span><a href="#windows">evidence →</a></div>
+    <div class="win"><span class="date">w11 · Mar 11</span>
+      <span>9,871 requests · 28,430 alerts</span>
+      <span class="v-green badge">verified ✓</span>
+      <span class="v-green badge">0 findings</span>
+      <span style="flex:1"></span><a href="#windows">evidence →</a></div>
+    <div class="win"><span class="date">w10 · Mar 4</span>
+      <span>9,954 requests · 27,988 alerts</span>
+      <span class="v-green badge">verified ✓</span>
+      <span class="v-yellow badge">1 finding</span>
+      <span style="flex:1"></span><a href="#windows">evidence →</a></div>
+  </div>
+</section>
+
+<!-- ══════════════════════════════════════════════════════════════════
+     2. QUEUE — the primary data table, one row per finding
+     ══════════════════════════════════════════════════════════════════ -->
+<section id="queue">
+  <h1>Review queue</h1>
+  <p class="small"><span role="status" aria-atomic="true">6 findings await review — 1 needs judgment before any deploy, 2 confirm with one click.</span></p>
+  <div class="note">[3] Each finding type maps to a known micro-decision — the action column IS the workflow.
+  Rows are keyboard-navigable (the request-inspector pattern: ↑↓ Enter). Chips are nowrap; nothing is hover-only.</div>
+  <div class="card">
+    <table>
+      <thead><tr><th>severity</th><th>finding</th><th>window</th><th>actions</th></tr></thead>
+      <tbody>
+        <tr><td><span class="v-red badge">red</span></td>
+            <td><strong>slip_candidate</strong> — line <span class="mono">id:10001</span> silences 2 TP-shaped alerts (rule 942190, /search/node)</td>
+            <td>w12</td>
+            <td><div class="row-actions"><button class="btn-sm">Open evidence</button></div></td></tr>
+        <tr><td><span class="v-red badge">red</span></td>
+            <td><strong>pattern_conflict</strong> — FP pattern <em>union select from users</em> matches a request whose score it does not explain (40 vs 5)</td>
+            <td>w12</td>
+            <td><div class="row-actions"><button class="btn-sm">Open evidence</button><button class="btn-sm btn-ghost">Split pattern</button></div></td></tr>
+        <tr><td><span class="v-yellow badge">amber</span></td>
+            <td><strong>residual_fp</strong> — 12 blocked on <span class="mono">/api/v2/orders/export</span></td>
+            <td>w12</td>
+            <td><div class="row-actions"><button class="btn-sm">Open evidence</button><button class="btn-sm btn-ghost">Judge endpoint</button></div></td></tr>
+        <tr><td><span class="v-yellow badge">amber</span></td>
+            <td><strong>over_delivered</strong> — line <span class="mono">id:10000</span> (<span class="mono">beginsWith /drupal/index.php/contextual/render</span>) now also matches <span class="mono">render-v2</span> (shipped Thu)</td>
+            <td>w12</td>
+            <td><div class="row-actions"><button class="btn-sm">Open audit</button><button class="btn-sm btn-ghost">Narrow scope</button></div></td></tr>
+        <tr><td><span class="v-yellow badge">amber</span></td>
+            <td><strong>thin_margin</strong> — worst TP-scored request passes at 4 vs threshold 5 (1-point margin, rule 931130)</td>
+            <td>w11</td>
+            <td><div class="row-actions"><button class="btn-sm">Open evidence</button><button class="btn-sm btn-ghost">Price threshold 4</button></div></td></tr>
+        <tr><td><span class="v-orange badge">cleanup</span></td>
+            <td><strong>dead_line</strong> — <span class="mono">ruleRemoveById=920300</span>: rule retired in CRS 4.3.1</td>
+            <td>w12</td>
+            <td><div class="row-actions"><button class="btn-sm btn-ghost">Remove line</button></div></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- Clean replay: the confirm-all flow -->
+  <div class="card">
+    <h2>Clean replays — suggested labels</h2>
+    <div class="qstrip">
+      <span class="small">Pattern <em>union select from users</em> replayed on w12: 214 matches, zero novelty.
+      Suggested labels are visible everywhere but <strong>excluded from candidate costing</strong> until confirmed.</span>
+      <span style="flex:1"></span>
+      <button>Confirm all 214</button>
+    </div>
+    <div class="note">[4] The two-state label rule, made visible: suggested rows carry the
+    <span class="l-unrev badge">suggested</span> state, confirmed rows the <span class="l-fp badge">confirmed</span> one.
+    The cost grammar only ever counts confirmed labels.</div>
+  </div>
+
+  <!-- Empty state -->
+  <div class="card empty">
+    <strong>Coverage verified. Nothing needs a decision.</strong><br>
+    <span class="small">Next window: none scheduled — <a href="#coverage">add one</a> to verify again.</span>
+  </div>
+</section>
+
+<!-- ══════════════════════════════════════════════════════════════════
+     3. PATTERNS — app-level judgment knowledge + history
+     ══════════════════════════════════════════════════════════════════ -->
+<section id="patterns">
+  <h1>Patterns</h1>
+  <p class="small">Judgment knowledge for drupal-prod — app-level, re-tested on every window.</p>
+  <div class="card">
+    <table>
+      <thead><tr><th>pattern</th><th>label</th><th>status</th><th>last eval (w12)</th><th>coverage</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">union select from users</td><td><span class="l-fp badge">FP</span></td>
+            <td><span class="v-green badge">active</span></td>
+            <td>214 matches · no novelty</td><td>7 rules · 1,064 alerts · 76 unblocks (w1)</td></tr>
+        <tr><td class="mono">/drupal/index.php/contextual/render → ARGS:ids[]</td><td><span class="l-fp badge">FP</span></td>
+            <td><span class="v-green badge">active</span></td>
+            <td>62 matches · no novelty</td><td>1 rule · 85 alerts</td></tr>
+        <tr><td class="mono">password params (account[pass][pass1|pass2], pass)</td><td><span class="l-fp badge">FP</span></td>
+            <td><span class="v-green badge">active</span></td>
+            <td>33 matches · no novelty</td><td>range 930000–944999 · startup</td></tr>
+        <tr><td class="mono">javascript: URI in ARGS:redirect_to</td><td><span class="l-tp badge">TP</span></td>
+            <td><span class="v-green badge">active</span></td>
+            <td>2 matches · no novelty</td><td>1 rule · thin margin 4/5</td></tr>
+        <tr><td class="mono">hex session cookie (REQUEST_COOKIES)</td><td><span class="l-fp badge">FP</span></td>
+            <td><span class="v-yellow badge">conflict</span></td>
+            <td>9 matches · <strong>score unexplained by pattern (40)</strong></td>
+            <td><a href="#queue">review →</a></td></tr>
+      </tbody>
+    </table>
+    <details class="history">
+      <summary>History — 1 retired pattern (tombstone keeps the reason)</summary>
+      <table>
+        <tbody><tr>
+          <td class="mono">search keys on /drupal/index.php/search/node</td>
+          <td><span class="l-fp badge">FP</span></td>
+          <td><span class="v-red badge">retired</span></td>
+          <td class="small">withdrawn Mar 18 — incident #3: the pattern conflated benign searches
+          with attack payloads; split into <em>union select from users</em> (FP) + TP pattern above.</td>
+        </tr></tbody>
+      </table>
+    </details>
+  </div>
+</section>
+
+<!-- ══════════════════════════════════════════════════════════════════
+     4. DRAFT — the delta, arrived at from a finding (never cold)
+     ══════════════════════════════════════════════════════════════════ -->
+<section id="draft">
+  <h1>Draft — delta vs deployed R2</h1>
+  <p class="small">Appears only when non-empty. Every line traces to a finding and a judgment.</p>
+  <div class="card">
+    <table>
+      <thead><tr><th></th><th>line</th><th>predicted cost</th><th>from</th></tr></thead>
+      <tbody>
+        <tr><td><span class="v-green badge">+ add</span></td>
+            <td class="mono">SecRule REQUEST_URI "@beginsWith /api/v2/orders/export" "id:10013,phase:1,pass,nolog,ctl:ruleRemoveTargetById=942200;ARGS:format"</td>
+            <td>removes 12 alerts (60 pts) · unblocks 12 · 0 TPs touched</td>
+            <td class="small">residual_fp (w12) · judgment: benign export filter, Mar 18</td></tr>
+        <tr><td><span class="v-orange badge">− remove</span></td>
+            <td class="mono">ctl:ruleRemoveById=920300  (from id:10001)</td>
+            <td>covers nothing — rule retired in CRS 4.3.1</td>
+            <td class="small">dead_line (w12) · CRS upgrade detected from ver strings</td></tr>
+      </tbody>
+    </table>
+    <div class="qstrip"><span class="small">Validated: SecLang parse OK · crs-linter: 0 problems</span>
+      <span style="flex:1"></span><button>Export delta</button></div>
+  </div>
+</section>
+
+<!-- ══════════════════════════════════════════════════════════════════
+     5. TREND (the ≥4-window state) — chart rule demonstration
+     ══════════════════════════════════════════════════════════════════ -->
+<section id="trend">
+  <h1>Coverage trend <span class="small">(what the KPI strip becomes at window 4+)</span></h1>
+  <div class="note">[5] Chart rules, applied: distinct line <em>styles</em> + direct labels (never hue alone);
+  3 series max; the data table below is the a11y fallback and carries the exact numbers — house pattern.</div>
+  <div class="card">
+    <div class="labels-row">
+      <span class="legend-line"><span class="swatch"></span> FP residual (blocked)</span>
+      <span class="legend-line"><span class="swatch dashed"></span> TP slipping</span>
+      <span class="legend-line"><span class="swatch dotted"></span> unjudged</span>
+    </div>
+    <svg viewBox="0 0 600 180" width="100%" role="img" aria-label="Blocked, slipping and unjudged counts per window — exact numbers in the table below">
+      <polyline points="20,40 200,52 380,58 580,60" fill="none" stroke="currentColor" stroke-width="2"/>
+      <polyline points="20,120 200,116 380,112 580,110" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="6 4"/>
+      <polyline points="20,150 200,144 380,148 580,146" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="2 4"/>
+      <text x="20" y="30" font-size="11" fill="currentColor">w9 · baseline deployed</text>
+      <text x="580" y="50" font-size="11" text-anchor="end" fill="currentColor">residual 12</text>
+      <text x="580" y="100" font-size="11" text-anchor="end" fill="currentColor">slipping 1</text>
+      <text x="580" y="140" font-size="11" text-anchor="end" fill="currentColor">unjudged 300</text>
+    </svg>
+    <table class="trend-table">
+      <thead><tr><th>window</th><th>FP residual</th><th>TP slipping</th><th>unjudged</th></tr></thead>
+      <tbody>
+        <tr><td>w9</td><td>76</td><td>0</td><td>1,204</td></tr>
+        <tr><td>w10</td><td>18</td><td>0</td><td>560</td></tr>
+        <tr><td>w11</td><td>14</td><td>0</td><td>380</td></tr>
+        <tr><td>w12</td><td>12</td><td>1</td><td>300</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ══════════════════════════════════════════════════════════════════
+     6. AUDIT — the sandbox, plus the deployed-revision target
+     ══════════════════════════════════════════════════════════════════ -->
+<section id="audit">
+  <h1>Audit</h1>
+  <div class="card">
+    <div class="qstrip">
+      <h3 style="margin:0">Replay a conf against window w12</h3>
+    </div>
+    <div class="labels-row">
+      <label class="small"><input type="radio" name="tgt" checked> deployed R2</label>
+      <label class="small"><input type="radio" name="tgt"> paste conf (drift check)</label>
+    </div>
+    <div class="note">[6] The drift check: the operator pastes the WAF's actual conf; the cost
+    cards show what it really silences on fresh traffic — including TP slips and dead lines.</div>
+    <table>
+      <thead><tr><th>line</th><th>matches</th><th>silences</th><th>verdict</th><th>why</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">id:10000 (contextual/render)</td><td>68</td><td>90</td>
+            <td><span class="v-yellow badge">amber</span></td>
+            <td class="small">8 unreviewed alerts also match — render-v2 scope widened</td></tr>
+        <tr><td class="mono">id:10001 (search/node)</td><td>228</td><td>1,672</td>
+            <td><span class="v-red badge">red</span></td>
+            <td class="small">would let 1 blocked attack request through — do not write</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ══════════════════════════════════════════════════════════════════
+     7. BASELINE MODE — a new app, no deployment yet
+     ══════════════════════════════════════════════════════════════════ -->
+<section id="baseline">
+  <h1>Baseline mode <span class="small">(what a NEW app shows instead)</span></h1>
+  <div class="card empty">
+    <strong>No deployment yet — the baseline wizard starts here.</strong><br>
+    <span class="small">ingest logs → judge → cost candidates → export conf → deploy → mark deployed.<br>
+    After the first deployment ack, this walkthrough disappears and Coverage + Queue take over.</span>
+    <div style="margin-top:12px"><button>Load tutorial-8 demo</button>
+         <button class="btn-ghost">Ingest logs</button></div>
+  </div>
+</section>
+
+</main>
+</body>
+</html>
