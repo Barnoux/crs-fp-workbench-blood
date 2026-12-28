@@ -312,6 +312,26 @@ def phase(rule_id: int) -> int | None:
     return kb_generated.RULES.get(rule_id, {}).get("phase")
 
 
+def rules_with_tag(tag: str) -> frozenset[int] | None:
+    """The rules carrying a tag — answered from the generated layer's
+    MECHANICAL facts, without regenerating the KB for tags:
+
+    - 'OWASP_CRS' is every rule in the generated layer (true for CRS
+      rules — they all carry the tag);
+    - an 'attack-*' tag matches the rule's attack_class, which the CRS
+      source derives from the same tag;
+    - any other tag ('paranoia-level-N', 'language-*', ...) is answered
+    None: never guessed, because an undercount here would understate
+    what a tag-based exclusion disarms."""
+    if tag == "OWASP_CRS":
+        return frozenset(kb_generated.RULES)
+    if tag.startswith("attack-"):
+        return frozenset(
+            rid for rid, e in kb_generated.RULES.items()
+            if e.get("attack_class") == tag)
+    return None
+
+
 def _stub(rule_id: int, alert_meta: dict) -> dict:
     """Fallback for a rule neither layer knows (custom/local rules)."""
     meta = alert_meta or {}

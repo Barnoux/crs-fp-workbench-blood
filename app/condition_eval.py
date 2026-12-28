@@ -413,6 +413,7 @@ def evaluate(pid: int, blocks: list[dict], threshold: int = 5) -> dict:
                     marker_line = b["skip_after_line"]
 
     cards = []
+    fired = {a["rule_id"] for a in alerts}
     for b in blocks:
         st = stats[id(b)]
         silenced = st["alerts"]
@@ -436,6 +437,7 @@ def evaluate(pid: int, blocks: list[dict], threshold: int = 5) -> dict:
                       "n_matched": len(st["matched"]),
                       "n_switched_off": len(st["switched_off"]),
                       "n_silenced": len(silenced),
+                      "tag_exposure": _tag_exposure(b["ctls"], fired),
                       "dead_rules": dead_ids, "cost": cost,
                       "verdict": _cost_verdict(cost),
                       "reason": _cost_reason(cost), "warning": warning})
@@ -470,6 +472,25 @@ def evaluate(pid: int, blocks: list[dict], threshold: int = 5) -> dict:
             "blocked_after": blocked_after,
             "unblocked": blocked_before - blocked_after,
             "threshold": threshold, "audit": audit}
+
+
+def _tag_exposure(ctls: list[tuple], fired_rules: set[int]) -> list[dict]:
+    """The unobserved exposure of a tag-based removal: the tag covers
+    every rule that carries it (kb.rules_with_tag, from the KB's
+    mechanical facts), the project observed only the ones that fired —
+    the difference is what a tag line would also disarm on this scope,
+    with zero observed alerts. Tags the KB cannot answer are skipped
+    (never guessed); ctl forms without a tag have no exposure to name."""
+    out = []
+    for tag in sorted({c[1] for c in ctls if c[0] == "bytag"}):
+        with_tag = kb.rules_with_tag(tag)
+        if not with_tag:
+            continue
+        observed = len(with_tag & fired_rules)
+        out.append({"tag": tag, "total": len(with_tag),
+                    "observed": observed,
+                    "extra": len(with_tag) - observed})
+    return out
 
 
 def _card_warning(b: dict, st: dict, silenced: list, n_requests: int) -> str:

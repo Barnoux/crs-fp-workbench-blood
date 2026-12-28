@@ -102,6 +102,9 @@ evaluated against the evidence.</p>
         {% if c.dead_rules %}<br>
         <span class="badge v-yellow" title="A ctl action only disarms rules that execute after it: these phase-1 rules run before this phase-2 condition, so their ctl lines would be silent no-ops">phase-1 {{ c.dead_rules | join(', ') }} out of reach</span>
         {% endif %}
+        {% for t in c.tag_exposure %}<br>
+        <span class="badge v-yellow" title="The tag covers {{ t.total }} CRS rule(s); {{ t.observed }} fired on this traffic — the other {{ t.extra }} would also be disarmed on this scope, with zero observed alerts">tag {{ t.tag }}: +{{ t.extra | num }} unobserved rule(s) also disarmed</span>
+        {% endfor %}
         {% if c.warning %}<br><span class="badge v-yellow">{{ c.warning }}</span>{% endif %}
       </td>
       <td>

@@ -1843,10 +1843,30 @@ def _candidate_for(v: dict, alerts: list[dict], phase: int, dead: list[int],
             "note": v["note"] or "", "rules": rules,
             "reach_rules": reach_rules, "n_rules": len(reach_rules),
             "n_reach": len(reach_rules), "dead_rules": dead, "phase": phase,
+            "tag_alt": _tag_alternative(reach_rules),
             "cost": cost,
             "verdict": _cost_verdict(cost),
             "reason": _cost_reason(cost),
             "directive": directive}
+
+
+def _tag_alternative(reach_rules: list[int]) -> dict | None:
+    """The OWASP_CRS tag alternative for a candidate covering many rules:
+    the per-rule-ID list disarms exactly what fired; a
+    ruleRemoveTargetByTag=OWASP_CRS line would also disarm every other
+    CRS rule on the same scope — unobserved here, and that number is the
+    'how narrow must it be' decision. Offered from five rules up (a
+    handful of rules is already the right width); None when the KB
+    cannot answer the tag."""
+    if len(reach_rules) < 5:
+        return None
+    with_tag = kb.rules_with_tag("OWASP_CRS")
+    if not with_tag:
+        return None
+    covered = set(reach_rules)
+    return {"tag": "OWASP_CRS", "total": len(with_tag),
+            "observed": len(covered & with_tag),
+            "extra": len(with_tag - covered)}
 
 
 def exclusion_candidates(pid: int, threshold: int = 5) -> dict:

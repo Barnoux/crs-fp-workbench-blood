@@ -174,3 +174,17 @@ setup?").
 3. **Stateless** — a POST form, results rendered on the response page,
    nothing persisted. A persisted "conf under review" with a diff
    against the live export is a possible v2.
+4. **Shipped since this design was written** (the "make it work" pass):
+   startup-time directives (`SecRuleRemoveById`,
+   `SecRuleUpdateTarget*` with negated targets — unconditional blocks,
+   no phase penalty); `SecMarker`/`skipAfter` section gates, applied
+   per request per phase in file order (the WP plugin's
+   front-end/wp-admin sectioning, replayed faithfully); the package
+   audit (covered FPs, the residual-worklist gaps, the disarmed TPs);
+   and the tag exposure — every tag-based ctl card carries the
+   UNOBSERVED count: the tag covers N CRS rules, M fired here, N−M
+   would also be disarmed on this scope with zero observed alerts
+   (`kb.rules_with_tag`, answered from the KB's mechanical facts —
+   OWASP_CRS = every generated rule, `attack-*` = the rule's attack
+   class, other tags honestly unanswered). The candidates lens offers
+   the same number as each broad candidate's tag alternative.

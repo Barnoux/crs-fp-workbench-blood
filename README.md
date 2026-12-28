@@ -325,7 +325,16 @@ These design goals are retained for a future iteration. The current app has no
 routes, pages, or behavioral tests that present them as working features:
 
 - **Remaining scope-ladder rungs** — the candidates lens costs
-  payload/parameter/endpoint candidates. Remaining: rule-global candidates
+  payload/parameter/endpoint candidates, and each candidate covering
+  five or more rules now carries its **tag alternative** costed
+  (`tag scope: +N unobserved rule(s)` — a
+  `ruleRemoveTargetByTag=OWASP_CRS` line on the same scope would also
+  disarm every CRS rule that never fired on this traffic; the count
+  comes from `kb.rules_with_tag`, answered from the KB's mechanical
+  facts — OWASP_CRS = every generated rule, an `attack-*` tag = the
+  rule's attack class, anything else honestly unanswered). The sandbox
+  shows the same number on every tag-based ctl it evaluates. Remaining:
+  rule-global candidates
   with exposure measured across URIs, paranoia-level weighting, and
   armed-sibling warnings carried from the cluster pages into the export.
 - **Simulation** — apply proposed exclusions and recompute the score

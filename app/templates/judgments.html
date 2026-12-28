@@ -90,6 +90,7 @@ write.</p>
         {% if c.feeds %} <span class="badge v-yellow" title="This exclusion covers a feeder rule — the rules it feeds go silent on this traffic too, and the loss leaves no log evidence (chain verified against the CRS source)">disarms {{ c.feeds | join(', ') }} too</span>{% endif %}
         {% if c.feeders_armed %} <span class="badge pl" title="The exclusion covers only the dependent rule — its feeder stays armed, the chain is contained">feeder {{ c.feeders_armed | join(', ') }} stays armed</span>{% endif %}
         {% if c.dead_rules %} <span class="badge v-yellow" title="A ctl action only disarms rules that execute after it: these phase-1 rules run before a phase-2 exclusion does, so their ctl lines would be silent no-ops — the directive drops them, and covering them needs a phase-1 companion condition">{% if c.n_reach == 0 %}no reachable rules{% else %}phase-1 {{ c.dead_rules | join(', ') }} out of reach{% endif %}</span>{% endif %}
+        {% if c.tag_alt %} <span class="badge pl" title="The tag alternative: a ruleRemoveTargetByTag=OWASP_CRS line on this scope would also disarm {{ c.tag_alt.extra }} CRS rule(s) that never fired on this traffic — unobserved families, future attacks in them would not be caught here. The per-rule list below covers exactly what fired.">tag scope: +{{ c.tag_alt.extra | num }} unobserved rule(s)</span>{% endif %}
       </td>
       <td class="small"><span class="why-bound">{{ c.reason }}</span></td>
     </tr>
