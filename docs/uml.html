@@ -135,7 +135,7 @@ classDiagram
     +verification_summary() dict
   }
   class SEVERITY_POINTS {
-    <<constant>>
+    &lt;&lt;constant&gt;&gt;
     +severity_to_points: dict
   }
   IngestResult *-- "0..*" AccessRecord : requests
@@ -289,7 +289,7 @@ sequenceDiagram
   M->>M: _clean_label, _justification_error (gate)
   M->>D: add_verdict(kind, value, label, note)
   M->>D: label_alert_group / bulk_set_alert_label
-  note over D: label_source = verdict:{id} — pattern-owned labels<br/>never clobber explicit ones
+  note over D: label_source = verdict:{id} — pattern-owned labels&lt;br/&gt;never clobber explicit ones
   M-->>B: partial / redirect back
 
   B->>M: GET /p/{pid}/overview (candidates lens)
