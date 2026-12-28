@@ -30,8 +30,15 @@ the sandbox ACCEPTS is unchanged and deliberately narrow, honest about it:
   non-negated SecRuleUpdateTarget* spec ADDS a target — not an
   exclusion, refused.
 - accepted actions: id, phase (required), pass, nolog, t:none, ver,
-  chain, ctl. Everything else (skipAfter, SecMarker, transformations,
-  counters) is a hard ParseError with the line number.
+  chain, ctl, skipAfter. Everything else (transformations, counters,
+  deny, ...) is a hard ParseError with the line number.
+- SecMarker lines are inert labels; a `skipAfter:LABEL` action resolves
+  against them (the label must exist and jump forward) and the evaluator
+  applies the skip per request, per phase, in file order: when a skip
+  rule matches, the rules between it and the marker are switched off for
+  that request — the WP plugin's section gates, replayed faithfully.
+  Startup directives are config-load facts: every request, no skip
+  switches them off.
 - unknown rule ids / tags in ctl actions are not errors — they simply
   silence nothing on this traffic, which the card reports.
 - phase reachability (kb.phase) applies exactly as in the candidates:
@@ -39,6 +46,7 @@ the sandbox ACCEPTS is unchanged and deliberately narrow, honest about it:
 """
 from __future__ import annotations
 
+import collections
 import re
 
 from . import db, kb
@@ -102,9 +110,9 @@ def _ctl_from_action(a: dict, line: int) -> tuple:
 
 def _actions_from_entry(e: dict) -> tuple:
     """A SecRule's AST actions -> (phase or None, rule_id or None,
-    ctls, is_chain). Unknown actions raise with the first offender,
-    keeping the error path one raise per rule."""
-    phase, rule_id, ctls, chain = None, None, [], False
+    ctls, is_chain, skipAfter label or None). Unknown actions raise with
+    the first offender, keeping the error path one raise per rule."""
+    phase, rule_id, ctls, chain, skip_after = None, None, [], False, None
     for a in e.get("actions", []):
         name, arg, line = a["act_name"], a["act_arg"], a["lineno"]
         if name == "id":
@@ -122,11 +130,13 @@ def _actions_from_entry(e: dict) -> tuple:
                 raise _err(line, f"t:{arg}")
         elif name == "chain":
             chain = True
+        elif name == "skipAfter":
+            skip_after = arg
         elif name in _PLAIN_ACTIONS or name == "ver":
             continue
         else:
             raise _err(line, name)
-    return phase, rule_id, ctls, chain
+    return phase, rule_id, ctls, chain, skip_after
 
 
 def _stanza_from_entry(e: dict) -> tuple:
@@ -203,23 +213,38 @@ def parse_rules(text: str) -> list[dict]:
     sandbox accepts is the v1 contract — everything outside it is a
     hard error naming the construct and the line. A stanza carrying
     `chain` makes the next SecRule a further stanza of the same
-    block."""
+    block.
+
+    SecMarker lines are inert labels (a section boundary, not a rule);
+    a `skipAfter:LABEL` action resolves against them — the label must
+    exist and jump forward, or the file is not the file ModSecurity
+    would load."""
     entries = parse_entries(text)
     source = logical_lines(text)
+    markers: dict[str, int] = {}
+    for e in entries:
+        if e["type"] == "SecMarker":
+            args = [a["argument"] for a in e.get("arguments", [])]
+            if len(args) != 1 or not args[0]:
+                raise ParseError(f"line {e['lineno']}: bad SecMarker —"
+                                 " exactly one label is required")
+            markers[args[0]] = e["lineno"]
     blocks: list[dict] = []
     open_block: dict | None = None
     for e in entries:
         kind, n = e["type"], e["lineno"]
-        if kind == "Comment":
+        if kind == "Comment" or kind == "SecMarker":
             continue
         if kind != "SecRule":
             if open_block is not None:
                 raise ParseError(
                     f"line {open_block['line']}: unterminated chain")
-            blocks.append(_startup_block(e, source.get(n, "")))
+            startup = _startup_block(e, source.get(n, ""))
+            startup["startup"] = True
+            blocks.append(startup)
             continue
         stanza = _stanza_from_entry(e)
-        phase, rule_id, ctls, chain = _actions_from_entry(e)
+        phase, rule_id, ctls, chain, skip_after = _actions_from_entry(e)
         if open_block is None:
             if phase is None:
                 raise ParseError(f"line {n}: no phase action — the sandbox"
@@ -227,17 +252,43 @@ def parse_rules(text: str) -> list[dict]:
                                  " reachability")
             open_block = {"id": rule_id, "line": n, "phase": phase,
                           "stanzas": [stanza], "ctls": list(ctls),
-                          "source": source.get(n, "")}
+                          "source": source.get(n, ""),
+                          "skip_after": skip_after,
+                          "skip_after_line": None}
         else:
             # a chained stanza inherits the block's phase; its ctl
             # actions collect (ModSecurity executes them all)
             open_block["stanzas"].append(stanza)
             open_block["ctls"].extend(ctls)
+            if skip_after is not None:
+                raise ParseError(
+                    f"line {n}: skipAfter on a chained stanza — the skip"
+                    " belongs to the rule's first stanza")
         if not chain:
             blocks.append(open_block)
             open_block = None
     if open_block is not None:
         raise ParseError(f"line {open_block['line']}: unterminated chain")
+
+    # resolve skipAfter labels against the markers: the jump must name
+    # a marker that exists further down the file
+    for b in blocks:
+        if not b.get("skip_after"):
+            continue
+        marker_line = markers.get(b["skip_after"])
+        if marker_line is None:
+            raise ParseError(
+                f"line {b['line']}: skipAfter:{b['skip_after']} names no"
+                " SecMarker in this file")
+        if marker_line <= b["line"]:
+            raise ParseError(
+                f"line {b['line']}: skipAfter:{b['skip_after']} must jump"
+                f" forward (the marker is at line {marker_line})")
+        b["skip_after_line"] = marker_line
+        b["switches_off"] = sum(
+            1 for o in blocks
+            if o.get("startup") is None and o["phase"] == b["phase"]
+            and b["line"] < o["line"] < marker_line)
     return blocks
 
 
@@ -302,10 +353,16 @@ def _ctl_covers(ctl: tuple, alert: dict) -> bool:
 def evaluate(pid: int, blocks: list[dict], threshold: int = 5) -> dict:
     """Replay parsed rule blocks over the project's evidence.
 
-    Returns one cost card per block in the candidates-lens grammar, plus
-    the aggregate: the requests the whole paste would unblock at the
-    project's threshold (union — ModSecurity applies every matching
-    rule's ctl actions)."""
+    Returns one cost card per block in the candidates-lens grammar,
+    the aggregate blocked-before/after, and the package audit (which of
+    the analyst's confirmed FPs the paste covers, which it leaves, which
+    TPs it silences).
+
+    Runtime rules are applied per request, per phase, in file order —
+    a matching skipAfter rule switches the rules between it and the
+    marker off for that request, exactly as the WP plugin's section
+    gates do. Startup directives are config-load facts: they apply to
+    every request and no skip switches them off."""
     requests = list(db.requests_iter(pid))
     scores = {r["unique_id"]: (r["score_in"] or 0) for r in requests}
     alerts = list(db.crs_alerts_iter(pid))
@@ -318,12 +375,47 @@ def evaluate(pid: int, blocks: list[dict], threshold: int = 5) -> dict:
     tp_uids = {a["unique_id"] for a in db.alerts_iter(pid)
                if a["label"] == "true-positive"}
 
-    cards, unblocked = [], set()
+    startup = [b for b in blocks if b.get("startup")]
+    runtime = [b for b in blocks if not b.get("startup")]
+    # per-block accumulators, in file order
+    stats = {id(b): {"matched": set(), "switched_off": set(),
+                    "alerts": []} for b in blocks}
+    silenced_ids: set[int] = set()          # the paste's union, per alert
+    for r in requests:
+        uid = r["unique_id"]
+        # startup directives: config-load facts, no condition, no skip
+        for b in startup:
+            stats[id(b)]["matched"].add(uid)
+            for a in by_uid.get(uid, ()):
+                if any(_ctl_covers(c, a) for c in b["ctls"]):
+                    stats[id(b)]["alerts"].append(a)
+                    silenced_ids.add(a["id"])
+        # runtime rules: per phase, in file order, with skip semantics
+        for phase in (1, 2):
+            marker_line: int | None = None
+            for b in runtime:
+                if b["phase"] != phase:
+                    continue
+                if marker_line is not None:
+                    if b["line"] > marker_line:
+                        marker_line = None     # past the marker: back on
+                    else:
+                        stats[id(b)]["switched_off"].add(uid)
+                        continue
+                if not all(_stanza_match(r, s) for s in b["stanzas"]):
+                    continue
+                stats[id(b)]["matched"].add(uid)
+                for a in by_uid.get(uid, ()):
+                    if any(_ctl_covers(c, a) for c in b["ctls"]):
+                        stats[id(b)]["alerts"].append(a)
+                        silenced_ids.add(a["id"])
+                if b.get("skip_after_line") is not None:
+                    marker_line = b["skip_after_line"]
+
+    cards = []
     for b in blocks:
-        matched = [r for r in requests
-                   if all(_stanza_match(r, s) for s in b["stanzas"])]
-        silenced = [a for r in matched for a in by_uid.get(r["unique_id"], ())
-                    if any(_ctl_covers(c, a) for c in b["ctls"])]
+        st = stats[id(b)]
+        silenced = st["alerts"]
         # phase reachability, exactly as in the candidates: a phase-2
         # condition cannot silence a phase-1 rule
         dead_ids = sorted({a["rule_id"] for a in silenced
@@ -336,30 +428,72 @@ def evaluate(pid: int, blocks: list[dict], threshold: int = 5) -> dict:
         cost["dead_rules"] = dead_ids
         cost["n_dead_alerts"] = len(silenced) - len(reach)
         _scope_context(reach, silenced, cost)
-        # the aggregate is "the paste as written": FP unblocks AND attack
-        # slips — the WAF does not know the analyst's labels, so a red
-        # rule's slips count too (the card says do-not-write; the number
-        # says what deploying the paste as-is would do)
-        unblocked.update(cost["unblock_uids"])
-        unblocked.update(cost["tp_slips"])
-        warning = ""
-        if not matched:
-            warning = (f"this condition never matches any of the"
-                       f" {len(requests):,} ingested requests — a typo, or"
-                       " a package written for a different setup?")
-        elif not silenced:
-            warning = ("the condition matches"
-                       f" {len(matched):,} request(s) but the ctl actions"
-                       " silence nothing on this traffic")
+        warning = _card_warning(b, st, silenced, len(requests))
         cards.append({"id": b["id"], "line": b["line"], "phase": b["phase"],
                       "stanzas": b["stanzas"], "ctls": b["ctls"],
                       "source": b.get("source", ""),
-                      "n_matched": len(matched), "n_silenced": len(silenced),
+                      "switches_off": b.get("switches_off"),
+                      "n_matched": len(st["matched"]),
+                      "n_switched_off": len(st["switched_off"]),
+                      "n_silenced": len(silenced),
                       "dead_rules": dead_ids, "cost": cost,
                       "verdict": _cost_verdict(cost),
                       "reason": _cost_reason(cost), "warning": warning})
+
+    # the aggregate is "the paste as written": every silenced point
+    # comes off its request (the WAF does not know the analyst's labels)
+    pts_by_uid: dict[str, int] = {}
+    for a in alerts:
+        if a["id"] in silenced_ids:
+            pts_by_uid[a["unique_id"]] = (pts_by_uid.get(a["unique_id"], 0)
+                                          + a["points"])
     blocked_before = sum(1 for s in scores.values() if s >= threshold)
+    blocked_after = sum(
+        1 for uid, s in scores.items()
+        if s >= threshold and s - pts_by_uid.get(uid, 0) < threshold)
+
+    # the package audit: the paste judged against the analyst's labels
+    fp = [a for a in alerts if a["label"] == "false-positive"]
+    tp = [a for a in alerts if a["label"] == "true-positive"]
+    fp_gaps = collections.Counter(a["rule_id"] for a in fp
+                                 if a["id"] not in silenced_ids)
+    tp_silenced = collections.Counter(a["rule_id"] for a in tp
+                                     if a["id"] in silenced_ids)
+    audit = {"fp_total": len(fp),
+             "fp_covered": sum(1 for a in fp if a["id"] in silenced_ids),
+             "fp_gaps": sorted(fp_gaps.items(), key=lambda kv: (-kv[1],
+                                                                kv[0])),
+             "tp_silenced": sorted(tp_silenced.items(),
+                                   key=lambda kv: (-kv[1], kv[0]))}
     return {"cards": cards, "n_rules": len(blocks),
             "blocked_before": blocked_before,
-            "blocked_after": blocked_before - len(unblocked),
-            "unblocked": len(unblocked), "threshold": threshold}
+            "blocked_after": blocked_after,
+            "unblocked": blocked_before - blocked_after,
+            "threshold": threshold, "audit": audit}
+
+
+def _card_warning(b: dict, st: dict, silenced: list, n_requests: int) -> str:
+    """The honest caption when a rule does nothing — each case its own
+    sentence, never a generic 'no effect'."""
+    if b.get("switches_off") is not None:
+        return (f"skip switch — when it matches, the next"
+                f" {b['switches_off']} rule(s) until the marker are"
+                " skipped for those requests")
+    if not st["matched"]:
+        if st["switched_off"]:
+            return (f"switched off on {len(st['switched_off']):,}"
+                    " request(s) by an earlier skip rule — its condition"
+                    " matched none of the others")
+        return (f"this condition never matches any of the {n_requests:,}"
+                " ingested requests — a typo, or a package written for a"
+                " different setup?")
+    if not silenced:
+        if st["switched_off"]:
+            return (f"switched off on {len(st['switched_off']):,}"
+                    " request(s) by an earlier skip rule")
+        return (f"the condition matches {len(st['matched']):,} request(s)"
+                " but the ctl actions silence nothing on this traffic")
+    if st["switched_off"]:
+        return (f"switched off on {len(st['switched_off']):,} request(s)"
+                " by an earlier skip rule")
+    return ""

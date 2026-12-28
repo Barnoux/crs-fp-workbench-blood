@@ -264,10 +264,20 @@ Run the tests:
    (`SecRuleRemoveById` id-or-range, `SecRuleRemoveByTag`,
    `SecRuleUpdateTarget*` with a negated target — modeled as
    unconditional blocks, because a config-load removal hits every
-   request before any phase); anything else — ARGS or
-   cookie conditions, counters, transformations other than `t:none`,
-   `skipAfter`, `SecMarker` — is a hard error naming the line, because a
-   wrong number here would deploy a bad exclusion. Parsing itself is the
+   request before any phase) and the **section gates** the WordPress
+   plugin uses (`SecMarker` labels are inert; a matching
+   `skipAfter:LABEL` rule switches the rules between it and the marker
+   off for that request, per phase, in file order — replayed faithfully
+   per request, and the cards say which requests switched a rule off);
+   anything else — ARGS or
+   cookie conditions, counters, transformations other than `t:none` —
+   is a hard error naming the line, because a
+   wrong number here would deploy a bad exclusion. With the whole file
+   evaluating, the response carries the **package audit** — the paste
+   judged against the analyst's own labels: which of the confirmed FPs
+   it covers (redundant with your own conf), which it leaves (your
+   residual worklist, per rule), and which true-positive alerts it
+   would silence (the damage, per rule). Parsing itself is the
    CRS project's own SecLang parser (**msc_pyparser**, the engine under
    the CRS linter) with two never-guess guards on top: a construct
    truncated at end-of-input — which the parser would otherwise accept

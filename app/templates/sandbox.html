@@ -25,12 +25,17 @@ evaluated against the evidence.</p>
     <span class="mono">ruleRemoveByTag</span> and
     <span class="mono">ruleRemoveTargetByTag</span> ctl actions.</p>
     <p>Anything else — ARGS or cookie conditions, counters, transformations
-    other than <span class="mono">t:none</span>, <span class="mono">skipAfter</span>,
-    <span class="mono">SecMarker</span>, a non-negated
+    other than <span class="mono">t:none</span>, a non-negated
     <span class="mono">SecRuleUpdateTarget*</span> spec (that ADDS a target) —
     is a hard error naming the line.
     The sandbox never guesses what a construct would do: a wrong number
     here would deploy a bad exclusion.</p>
+    <p><span class="mono">SecMarker</span> lines are inert labels and
+    <span class="mono">skipAfter:LABEL</span> section gates evaluate
+    faithfully: when a skip rule matches a request, the rules between it
+    and the marker are switched off for that request — the WordPress
+    plugin's front-end/wp-admin sectioning, replayed against your own
+    traffic.</p>
     <p>Startup-time exclusion directives —
     <span class="mono">SecRuleRemoveById</span>,
     <span class="mono">SecRuleRemoveByTag</span>,
@@ -91,6 +96,9 @@ evaluated against the evidence.</p>
       </td>
       <td class="small">matches {{ c.n_matched | num }} request(s) ·
         silences {{ c.n_silenced | num }} alert(s)
+        {% if c.n_switched_off %} ·
+        <span class="badge pl" title="A matching skipAfter rule earlier in this file switches this rule off for those requests — its ctl actions never run there">switched off on {{ c.n_switched_off | num }}</span>
+        {% endif %}
         {% if c.dead_rules %}<br>
         <span class="badge v-yellow" title="A ctl action only disarms rules that execute after it: these phase-1 rules run before this phase-2 condition, so their ctl lines would be silent no-ops">phase-1 {{ c.dead_rules | join(', ') }} out of reach</span>
         {% endif %}
@@ -107,6 +115,38 @@ evaluated against the evidence.</p>
     </tbody>
   </table>
   </div>
+</div>
+
+<div class="card">
+  <h2>Package audit — your judgments against this paste</h2>
+  {% set audit = report.audit %}
+  {% if not audit.fp_total and not audit.tp_silenced %}
+  <p>You have no confirmed false positives yet — label your traffic first,
+  then the audit can say what this paste would buy and what it would
+  cost.</p>
+  {% else %}
+  <p><b>Covered:</b> silences {{ audit.fp_covered | num }} of your {{ audit.fp_total | num }} confirmed false-positive alert(s) — those need no line of your own.</p>
+  {% if audit.fp_gaps %}
+  <p><b>Gaps — your residual worklist:</b>
+  {{ audit.fp_gaps | length | num }} confirmed false-positive alert(s)
+  this paste does <i>not</i> silence:
+  {% for r, n in audit.fp_gaps[:6] %}<span class="badge pl">{{ r }}</span>
+  ×{{ n | num }} {% endfor %}{% if audit.fp_gaps | length > 6 %}+{{ audit.fp_gaps | length - 6 }} more rules{% endif %}</p>
+  {% else %}
+  <p><b>Gaps:</b> none — every confirmed false positive you have labeled
+  is covered by this paste.</p>
+  {% endif %}
+  {% if audit.tp_silenced %}
+  <p><b>Damage:</b> disarms {{ audit.tp_silenced | sum(attribute='1') | num }}
+  true-positive alert(s) you judged as real attacks:
+  {% for r, n in audit.tp_silenced[:6] %}<span class="badge v-red">{{ r }}</span>
+  ×{{ n | num }} {% endfor %}{% if audit.tp_silenced | length > 6 %}+{{ audit.tp_silenced | length - 6 }} more rules{% endif %}
+  — the per-rule cards above say which requests would slip.</p>
+  {% else %}
+  <p><b>Damage:</b> disarms no attack you have judged — no
+  true-positive alert is silenced by this paste.</p>
+  {% endif %}
+  {% endif %}
 </div>
 {% else %}
 <div class="card"><p>No rules found in the conf — paste a

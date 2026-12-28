@@ -137,14 +137,6 @@ def test_directives_the_sandbox_does_not_evaluate_are_named():
 
 
 def test_parse_rejects_unsupported_actions_and_directives():
-    with pytest.raises(ParseError) as skip:
-        parse_rules('SecRule REQUEST_FILENAME "!@contains /wp-admin/" '
-                    '"id:9507400,phase:1,pass,nolog,'
-                    'skipAfter:END-WORDPRESS-ADMIN"')
-    assert "skipAfter" in str(skip.value)
-    with pytest.raises(ParseError) as marker:
-        parse_rules('SecMarker "END-WORDPRESS-ADMIN"')
-    assert "SecMarker" in str(marker.value)
     with pytest.raises(ParseError) as transform:
         parse_rules('SecRule REQUEST_URI "@rx /x" '
                     '"id:1,phase:1,pass,nolog,t:lowercase"')
@@ -152,6 +144,10 @@ def test_parse_rejects_unsupported_actions_and_directives():
     with pytest.raises(ParseError) as nophase:
         parse_rules('SecRule REQUEST_URI "@rx /x" "id:1,pass,nolog"')
     assert "phase" in str(nophase.value)
+    with pytest.raises(ParseError) as action:
+        parse_rules('SecRule REQUEST_URI "@rx /x" '
+                    '"id:1,phase:1,pass,nolog,deny"')
+    assert "deny" in str(action.value)
 
 
 # ---------------------------------------------------------- evaluator
@@ -482,3 +478,128 @@ def test_tutorial_runtime_plus_startup_file_evaluates_end_to_end(
     # 3 runtime rules + 8 startup directives = 11 cards
     assert r.text.count('class="verdict-') == 11
     assert "blocked" in r.text
+
+
+# ------------------------------------------------- skipAfter / SecMarker
+
+WP_SECTIONED = '''# front-end rule: active everywhere
+SecRule REQUEST_FILENAME "@endsWith /wp-comments-post.php" \
+    "id:9507120,phase:1,pass,nolog,ctl:ruleRemoveTargetById=942431;ARGS:author"
+
+# skip the wp-admin section unless the request is under /wp-admin/
+SecRule REQUEST_FILENAME "!@contains /wp-admin/" \
+    "id:9507400,phase:1,pass,nolog,skipAfter:END-WORDPRESS-ADMIN"
+
+# wp-admin rule: switched off for front-end requests by the skip above
+SecRule REQUEST_FILENAME "@endsWith /wp-admin/setup-config.php" \
+    "id:9507410,phase:1,pass,nolog,ctl:ruleRemoveTargetById=920273;REQUEST_BODY"
+
+SecMarker "END-WORDPRESS-ADMIN"'''
+
+
+def test_secmarker_and_skipafter_parse():
+    """SecMarker is an inert label, not a block; skipAfter:LABEL resolves
+    to the marker's position and counts the rules it switches off."""
+    blocks = parse_rules(WP_SECTIONED)
+    assert len(blocks) == 3                       # the marker is not a block
+    skip = blocks[1]
+    assert skip["skip_after"] == "END-WORDPRESS-ADMIN"
+    assert skip["skip_after_line"] > blocks[2]["line"]  # jumps forward
+    assert skip["switches_off"] == 1              # one rule until the marker
+    assert blocks[2].get("skip_after") is None
+
+
+def test_skipafter_without_a_marker_is_an_error():
+    with pytest.raises(ParseError) as e:
+        parse_rules('SecRule REQUEST_FILENAME "!@contains /wp-admin/" '
+                    '"id:1,phase:1,pass,nolog,skipAfter:NOWHERE"')
+    assert "NOWHERE" in str(e.value)
+    assert "line 1" in str(e.value)
+
+
+def test_skip_rule_switches_off_later_rules_per_request(project_cleanup):
+    """The WP file's performance gate is also semantics: for a request
+    that matches the skip rule, the rules between it and the marker do
+    not apply — even when their own condition would match. The admin
+    rule's alert stays scored on the front-end request, silenced on the
+    admin one."""
+    from app import db
+    from app.main import app
+    from fastapi.testclient import TestClient
+
+    db.init_db()
+    pid = db.create_project("sandbox-skip", {})
+    project_cleanup.append(pid)
+    _carrier(pid, "u-admin", 920273, "REQUEST_BODY", "noise",
+             uri="/wp-admin/setup-config.php")
+    # same alert shape on a front-end URI: the skip rule matches this
+    # request, so the admin rule is never evaluated for it — switched
+    # off is a fact about rule execution, not about what its condition
+    # would have said
+    _carrier(pid, "u-front", 920273, "REQUEST_BODY", "noise",
+             uri="/front/setup-config.php")
+
+    report = evaluate(pid, parse_rules(WP_SECTIONED))
+    cards = {c["id"]: c for c in report["cards"]}
+    # the admin rule: applies to u-admin, switched off for u-front
+    admin = cards[9507410]
+    assert admin["n_matched"] == 1          # u-admin only
+    assert admin["n_switched_off"] == 1     # u-front skipped past it
+    assert admin["n_silenced"] == 1         # only u-admin's alert
+    # the skip rule itself: matched u-front, switched off one rule
+    skip = cards[9507400]
+    assert skip["n_matched"] == 1 and skip["switches_off"] == 1
+    # the front-end rule is untouched by the skip (it precedes it)
+    assert cards[9507120]["n_switched_off"] == 0
+
+
+# --------------------------------------------------------- package audit
+
+def test_audit_answers_covered_gaps_and_damage(project_cleanup):
+    """The package audit: paste a file, get the three questions answered
+    against your own labels — which of your confirmed FPs it covers,
+    which it leaves (your residual worklist), and which TPs it would
+    silence (the damage)."""
+    from app import db
+    from app.main import app
+    from fastapi.testclient import TestClient
+
+    db.init_db()
+    pid = db.create_project("sandbox-audit", {})
+    project_cleanup.append(pid)
+    client = TestClient(app)
+    # covered: FP on the endpoint + parameter the paste silences
+    _carrier(pid, "u-cover", 942431, "ARGS:author", "bob <bob@x>",
+             uri="/wp-comments-post.php")
+    _label_fp(client, pid, "u-cover", 942431, "ARGS:author", "bob <bob@x>")
+    # gap: FP the paste does NOT touch (different rule, no ctl for it)
+    _carrier(pid, "u-gap", 932236, "ARGS:author", "system('x')",
+             uri="/wp-comments-post.php")
+    _label_fp(client, pid, "u-gap", 932236, "ARGS:author", "system('x')")
+    # damage: a TP the paste would silence on the same endpoint
+    _carrier(pid, "u-tp", 942431, "ARGS:author",
+             "'; drop table users; --", uri="/wp-comments-post.php")
+    assert client.post(f"/p/{pid}/req/u-tp/label-group",
+                       data={"rule_id": "942431", "target": "ARGS:author",
+                             "matched_value": "a",
+                             "full_value": "'; drop table users; --",
+                             "label": "true-positive", "note": "real sqli"},
+                       follow_redirects=False).status_code == 303
+
+    paste = ('SecRule REQUEST_FILENAME "@endsWith /wp-comments-post.php" '
+             '"id:9507120,phase:1,pass,nolog,'
+             'ctl:ruleRemoveTargetById=942431;ARGS:author"')
+    report = evaluate(pid, parse_rules(paste))
+    audit = report["audit"]
+    # covered: exactly the 942431 FP
+    assert audit["fp_total"] == 2
+    assert audit["fp_covered"] == 1
+    assert audit["fp_gaps"] == [(932236, 1)]
+    # damage: the TP the paste silences
+    assert audit["tp_silenced"] == [(942431, 1)]
+
+    # and the route renders the audit section
+    r = client.post(f"/p/{pid}/sandbox", data={"conf": paste})
+    assert "of your 2 confirmed" in r.text
+    assert "residual worklist" in r.text
+    assert "disarms" in r.text
