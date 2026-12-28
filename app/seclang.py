@@ -85,7 +85,6 @@ def lint_problems(text: str) -> list[str]:
     (the same checks its CI runs over the ruleset). Style findings are
     advisory for an exclusion file this app generates; the caller
     reports them, it does not fail on them."""
-    import msc_pyparser
     from crs_linter.linter import Linter
 
     entries = parse_entries(text)

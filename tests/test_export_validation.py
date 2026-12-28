@@ -12,7 +12,6 @@ shape the export can emit — payload (ARGS, cookie), parameter echo,
 combo, with and without phase-1 companion TODOs — must parse and lint
 clean, or the gate would only prove the shapes the demo happens to
 produce."""
-import pytest
 
 
 def _conf(*directives) -> str:
@@ -28,7 +27,7 @@ def test_every_directive_shape_parses_and_lints_clean():
     comments on rule lines) included."""
     from app import seclang
     from app.analysis import (_payload_directive, _param_directive,
-                              _combo_directive, _dead_rules_comment)
+                              _combo_directive)
 
     cookie_alerts = [{"target": "REQUEST_COOKIES:SESS"},
                      {"target": "REQUEST_COOKIES:wp"}]
