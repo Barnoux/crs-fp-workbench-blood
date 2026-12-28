@@ -15,6 +15,14 @@ false-positive pattern as the ModSecurity exclusion it implies, costed live
 from the analyst's own labels) and the **conf export**. Simulation and the
 remaining scope-ladder rungs are roadmap items, not current features.
 
+Every deliberate behavioral rule behind that emphasis — what was decided,
+why, and where it is enforced — is written up in
+[`docs/decisions.md`](docs/decisions.md): 65 decisions in ten sections,
+each walked with examples and reviewed one by one (64 kept, 1 dropped —
+the legacy-label accommodation). Where this README describes a behavior,
+the decision record explains the reasoning and carries the code
+reference.
+
 ## Log formats
 
 Two WAF setups are supported. Format detection is **per upload batch**: keep
@@ -35,8 +43,9 @@ Apache and Caddy logs in separate uploads rather than mixing them in one batch.
   multiple matches into one line with `[data_match_N]` pairs — every match
   scores, so every match becomes its own alert. The access log has no score
   column: per-request scores are taken from the rule 980170 correlation
-  report and cross-checked against the alert reconstruction (the ingest
-  refuses to trust data that doesn't reconstruct). **Custom/local rules**
+  report and cross-checked against the alert reconstruction — mismatches
+  are counted, sampled, and warned, never ignored (a request without an
+  independent score gets the reconstruction, never a guess). **Custom/local rules**
   (rule ids below the CRS 900000–999999 range — e.g.
   a previous conf's business-event monitor rules) are kept at ingest — they
   never mix into CRS analysis, and their 'emergency' severity scores 0 — but
@@ -70,8 +79,11 @@ Run the tests:
 
 1. **Ingest & verify** — upload the netnea extended access log + ModSecurity
    error log. The app cross-checks that every request's anomaly score equals
-   the sum of its alert contributions (CRITICAL=5 / ERROR=4 / WARNING=3 / NOTICE=2)
-   and refuses to trust data that doesn't reconstruct.
+   the sum of its alert contributions (CRITICAL=5 / ERROR=4 / WARNING=3 / NOTICE=2).
+   Mismatches are counted, sampled (kept permanently in the project's audit
+   record), and warned on the Overview — the upload still loads, so a
+   slightly noisy log stays workable with the doubt visible; a request
+   without an independent score gets the reconstruction, never a guess.
 2. **Overview** — score distribution (table + chart), threshold slider showing
    blocked requests, label filter. The chart shows the decision, not just the
    data: the blocked side of the threshold is a shaded, labeled zone, and
@@ -383,10 +395,14 @@ Legacy databases migrate in place at startup (schema evolution in
   noise to measure collateral.
 - Severity→points mapping is configurable in `app/parsers.py`.
 - **Rule knowledge base, two layers**: mechanical facts (names, PLs, attack
-  classes, sibling families) are generated from the CRS rules source into
+  classes, phases, sibling families) are generated from the CRS rules source into
   `app/kb_generated.py` by `tools/generate_kb.py` — regenerate against the
   ruleset your logs actually ran (`python tools/generate_kb.py
-  /path/to/coreruleset/rules`). Curated analyst judgment (known FP classes,
+  /path/to/coreruleset/rules`). The phase facts drive the candidates'
+  reachability arithmetic and the sandbox's dead-line detection;
+  `kb.rules_with_tag` answers tag coverage from the same generated facts
+  (OWASP_CRS = every rule, `attack-*` = the attack class, anything else
+  honestly unanswered). Curated analyst judgment (known FP classes,
   sibling notes, dependency warnings) lives in `app/kb.py`; curated entries,
   rule references, and explicit PL claims that contradict the generated layer
   fail the drift tests.
