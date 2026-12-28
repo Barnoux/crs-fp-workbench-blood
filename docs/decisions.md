@@ -290,6 +290,19 @@ revisit, the file reference takes you to the argument.
     keyboard focus; the popover is absolutely positioned, so revealing
     it never shifts layout; no JavaScript is involved
     (`templates/_glossary.html`, `.term`/`.term-def` in style.css).
+67. **[worklist by-endpoint pass] The queue leads with the verb.** Each
+    endpoint-tuple row opens with the decision owed, as a link to the
+    place it is made: *review N blocked* (blind spot → the combo
+    drill-down), *judge N open* (→ the labeling), or *done* — muted, no
+    link owed. A fully-judged tuple whose blocked requests were all
+    labeled true-positive says *WAF stopped real attacks*, so the
+    analyst reads success, not noise. Judgment progress is a stacked
+    FP/TP/open bar WITH text counts (never color-only — the #58 grammar);
+    status chips (all / blind spots / needs judgment / done) are
+    server-side links whose counts describe the whole queue, never the
+    filtered slice; the blind-spot banner is a one-line count — the
+    table is the queue and already sorts blind spots first
+    (`worklist` endpoints lens, `tests/test_worklist_endpoints_ux.py`).
 59. **The ordinate is logarithmic and says so;** the table keeps the
     exact numbers (overview).
 60. **The suppress-confirmed-FP-noise switch drops its drill links**

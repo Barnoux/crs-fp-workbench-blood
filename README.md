@@ -116,7 +116,12 @@ Run the tests:
    next?", in two lenses: *by rule* (one cluster per rule, owed judgment first,
    then confirmed-FP tuning candidates, with FP / TP / unreviewed
    counts) and *by endpoint* ((endpoint, target) tuples ranked by alert mass,
-   blind spots first). Each cluster page exposes its payload and sub-split
+   blind spots first — each row leads with the action verb: *review N blocked*
+   for blind spots, *judge N open* for work, *done* when fully judged, *WAF
+   stopped real attacks* when the blocked traffic was judged true-positive; a
+   stacked FP/TP/open progress bar with text counts rides each row, and status
+   chips (all / blind spots / needs judgment / done) scope the queue
+   server-side). Each cluster page exposes its payload and sub-split
    evidence and its rule dependencies; the summary states which rules stay
    armed on the same requests if the cluster is excluded (residual detection).
 4. **Explore** — the nitty-gritty workbench (raw request table, pivot explorer,

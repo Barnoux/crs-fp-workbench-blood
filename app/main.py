@@ -433,12 +433,14 @@ def _worklist_rank(c: dict) -> tuple:
 
 @app.get("/p/{pid}", response_class=HTMLResponse)
 def worklist(request: Request, pid: int, lens: str = "rules",
-             threshold: int = 5, show: str = ""):
+             threshold: int = 5, show: str = "", status: str = "all"):
     """The project home: one queue answering 'what needs my judgment next?'
 
     Two lenses on the same question — by rule (clusters ranked by owed
     judgment, then tuning candidates) and by endpoint ((endpoint, target)
-    tuples, blind spots first)."""
+    tuples, blind spots first). The endpoints lens carries status chips
+    (all / blind spots / needs judgment / done): a server-side filter,
+    so the queue answers 'what needs me' directly, without JavaScript."""
     if lens not in ("rules", "endpoints"):
         # A mistyped/bookmarked lens falls back to the default queue
         # instead of a bare error page.
@@ -455,9 +457,27 @@ def worklist(request: Request, pid: int, lens: str = "rules",
                          key=lambda c: -c["mass_fp"])[:5]
         extra = {"clusters": cs, "next_up": next_up}
     else:
-        extra = {"rows": analysis.hotspots(pid, threshold),
+        all_rows = analysis.hotspots(pid, threshold)
+        # the chips' counts describe the whole queue, whatever the filter
+        n_blind = sum(1 for r in all_rows if r["blocked_unrev"])
+        n_open = sum(1 for r in all_rows if r["n_unrev"])
+        n_done = sum(1 for r in all_rows if not r["n_unrev"])
+        if status not in ("all", "blind", "open", "done"):
+            status = "all"
+        if status == "blind":
+            rows = [r for r in all_rows if r["blocked_unrev"]]
+        elif status == "open":
+            rows = [r for r in all_rows if r["n_unrev"]]
+        elif status == "done":
+            rows = [r for r in all_rows if not r["n_unrev"]]
+        else:
+            rows = all_rows
+        extra = {"rows": rows,
                  "gaps": analysis.coverage_gaps(pid, threshold),
-                 "show": show if show == "all" else ""}
+                 "show": show if show == "all" else "",
+                 "status": status, "n_blind": n_blind,
+                 "n_open": n_open, "n_done": n_done,
+                 "n_total": len(all_rows)}
     return templates.TemplateResponse(request, "worklist.html", ctx(
         request, pid, lens=lens, threshold=threshold,
         summary=analysis.worklist_summary(pid, threshold),

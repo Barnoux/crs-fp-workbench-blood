@@ -153,7 +153,11 @@ def test_hotspots_render_fp_label_count(labeling_client):
     page = client.get(f"/p/{pid}?lens=endpoints")
 
     assert page.status_code == 200
-    assert '<span class="badge l-fp">FP 1</span>' in page.text
+    # the judgment progress cell carries the FP count twice — as text
+    # beside the bar (never color-only) and inside the bar's label
+    assert '<div class="jp"' in page.text
+    assert "FP 1" in page.text
+    assert "1 false positive" in page.text
 
 
 def test_hotspots_blocked_tp_is_computed_per_request(labeling_client):
