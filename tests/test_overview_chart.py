@@ -49,8 +49,11 @@ same detail as hover; data table as the a11y fallback; reduced motion):
   move under the pointer with the server's own math (the debounced htmx
   swap then lands identical values);
 - the tooltip shows the whole score column's verdict breakdown (a mirror
-  of the table row, zero-count series filtered); clicks resolve the exact
-  segment under the pointer;
+  of the table row, zero-count series filtered); clicks resolve the
+  nearest segment of the column within a few pixels of aim — a sub-pixel
+  TP sliver is visible (border + hatch) but unclickable on its exact
+  geometry, so exact-only resolution made the tooltip's "click to
+  inspect" promise a dead click;
 - the legend is a KEY, not a filter — hiding a series would silently
   shorten every stack, so bar height would no longer mean request count;
   the verdict filter above isolates a verdict honestly;
@@ -97,12 +100,20 @@ def test_overview_chart_renders_with_threshold_context(client_with_shared_demo):
     assert "beginAtZero" not in body          # log axes have no zero
     assert "'requests (log scale)'" in body   # the axis says what it is
     # click-through: a segment navigates to that score AND that verdict —
-    # resolved as the exact element under the pointer (the column-wide
-    # tooltip would otherwise hand the click the first dataset's segment)
+    # resolved as the nearest segment of the column within a few pixels
+    # of aim (the column-wide tooltip would otherwise hand the click the
+    # first dataset's segment; exact geometry alone leaves a sub-pixel
+    # TP sliver visible but unclickable — the reported bug)
     assert "/explore?view=requests&score=${seg.parsed.x}&label=${s.key}" in body
-    # hover feedback on the one clickable element — same exact-segment
-    # resolution as the click
-    assert "style.cursor = hit.length ? 'pointer' : 'default'" in body
+    assert "function resolveSegment(chart, evt)" in body
+    assert "bestD = 7" in body
+    # zero-count series are never resolved, and a click off the bars
+    # navigates nowhere
+    assert "if (!(bot - top)) continue" in body
+    assert "el.width / 2 + 1" in body
+    # hover feedback on the clickable element — the SAME resolution as
+    # the click, so the pointer cursor never promises a dead click
+    assert "style.cursor =\n          resolveSegment(chart, evt) ? 'pointer' : 'default'" in body
     # the legend names the series
     assert "position: 'top', align: 'end'" in body
     # the blocked-side palette comes from the CSS custom properties
@@ -161,8 +172,10 @@ def test_overview_chart_interaction_layer(client_with_shared_demo):
     # column-wide tooltip mirrors the table row; zero-count series stay out
     assert "interaction: { mode: 'index', intersect: false }" in body
     assert "filter: (item) => item.raw.y > 0" in body
-    # clicks resolve the exact segment under the pointer
-    assert "getElementsAtEventForMode(evt.native, 'nearest'" in body
+    # clicks resolve the nearest segment of the hovered column — within a
+    # few px of aim, never the exact geometry alone (sub-pixel slivers)
+    assert "getElementsAtEventForMode(evt.native, 'index'" in body
+    assert "getElementsAtEventForMode(evt.native, 'nearest'" not in body
     # the legend is a key, not a filter
     assert "onClick: () => {}" in body
     # no animation: no grow-in replay on swap, reduced motion trivially ok

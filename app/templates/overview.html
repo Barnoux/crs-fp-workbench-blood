@@ -269,6 +269,30 @@ const thresholdZone = {
   }
 };
 
+// One resolution for the click and the hover cursor: the nearest segment
+// of the score column under the pointer, within a few pixels of aim.
+// Exact geometry alone breaks on the thin attack tail — a segment that
+// spans a handful of requests on top of a tall stack is sub-pixel
+// geometry on the log axis (the border and hatch still PAINT it, and
+// the column-wide tooltip promises "click to inspect these requests"),
+// but its own bounds contain no whole pixel to hit, so a click aimed
+// at the visible sliver resolves nothing and navigates nowhere. The
+// slack resolves the sliver the analyst can see; off the bars there is
+// still no cursor and no navigation.
+function resolveSegment(chart, evt) {
+  const column = chart.getElementsAtEventForMode(evt.native, 'index',
+                                                 { intersect: false }, false);
+  let best = null, bestD = 7;             // px of aim slack around a segment
+  for (const el of column) {
+    const top = Math.min(el.base, el.y), bot = Math.max(el.base, el.y);
+    if (!(bot - top)) continue;           // zero-count series: nothing drawn
+    if (Math.abs(evt.x - el.x) > el.width / 2 + 1) continue;  // off the bar
+    const d = Math.max(top - evt.y, 0, evt.y - bot);
+    if (d < bestD) { bestD = d; best = el; }
+  }
+  return best;
+}
+
 window.fpwbDrawDistChart = function () {
   const el = document.getElementById('distChart');
   if (!el) return;
@@ -299,17 +323,17 @@ window.fpwbDrawDistChart = function () {
       animation: false,
       // hovering a score column shows that score's whole verdict breakdown
       // (the tooltip mirrors the table row); clicks and the pointer cursor
-      // resolve the exact segment under the pointer, so the drill stays
+      // share one resolution — the nearest segment of the column within a
+      // few pixels of aim (see resolveSegment: a sub-pixel TP sliver is
+      // visible but unclickable on its exact geometry), so the drill stays
       // score + verdict precise even with the column-wide tooltip
       interaction: { mode: 'index', intersect: false },
       onHover: (evt, els, chart) => {
-        const hit = chart.getElementsAtEventForMode(evt.native, 'nearest',
-                                                    { intersect: true }, false);
-        evt.native.target.style.cursor = hit.length ? 'pointer' : 'default';
+        evt.native.target.style.cursor =
+          resolveSegment(chart, evt) ? 'pointer' : 'default';
       },
       onClick: (evt, els, chart) => {
-        const seg = chart.getElementsAtEventForMode(evt.native, 'nearest',
-                                                    { intersect: true }, false)[0];
+        const seg = resolveSegment(chart, evt);
         if (!seg) return;
         const s = VERDICT_SERIES[seg.datasetIndex];
         window.location.href =
