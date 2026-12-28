@@ -26,9 +26,18 @@ evaluated against the evidence.</p>
     <span class="mono">ruleRemoveTargetByTag</span> ctl actions.</p>
     <p>Anything else — ARGS or cookie conditions, counters, transformations
     other than <span class="mono">t:none</span>, <span class="mono">skipAfter</span>,
-    <span class="mono">SecMarker</span> — is a hard error naming the line.
+    <span class="mono">SecMarker</span>, a non-negated
+    <span class="mono">SecRuleUpdateTarget*</span> spec (that ADDS a target) —
+    is a hard error naming the line.
     The sandbox never guesses what a construct would do: a wrong number
     here would deploy a bad exclusion.</p>
+    <p>Startup-time exclusion directives —
+    <span class="mono">SecRuleRemoveById</span>,
+    <span class="mono">SecRuleRemoveByTag</span>,
+    <span class="mono">SecRuleUpdateTargetById</span> /
+    <span class="mono">SecRuleUpdateTargetByTag</span> with a negated
+    target — evaluate as unconditional: they hit every request, which is
+    exactly the blast radius the card shows.</p>
   </div>
 </details>
 
@@ -71,9 +80,14 @@ evaluated against the evidence.</p>
     <tr class="verdict-{{ c.verdict }}">
       <td>
         {% if c.id %}<span class="badge pl">{{ c.id }}</span> {% endif %}
+        {% if c.stanzas %}
         {% for s in c.stanzas %}
         <span class="mono small">{{ s.0 }} {{ "!" if s.3 }}@{{ s.1 }} {{ s.2 }}</span><br>
         {% endfor %}
+        {% else %}
+        <span class="mono small">{{ c.source }}</span>
+        <div class="small">startup-time directive — applies to every request</div>
+        {% endif %}
       </td>
       <td class="small">matches {{ c.n_matched | num }} request(s) ·
         silences {{ c.n_silenced | num }} alert(s)

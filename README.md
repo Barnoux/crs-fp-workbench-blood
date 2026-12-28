@@ -254,7 +254,12 @@ Run the tests:
    (`REQUEST_URI`/`REQUEST_FILENAME`/`REQUEST_METHOD`/`REQUEST_PROTOCOL`,
    `@rx/@streq/@beginsWith/@endsWith/@contains/@unconditionalMatch`,
    chained stanzas, `ruleRemoveById` id-or-range / `ruleRemoveTargetById` /
-   `ruleRemoveByTag` / `ruleRemoveTargetByTag`); anything else — ARGS or
+   `ruleRemoveByTag` / `ruleRemoveTargetByTag`) plus the **startup-time
+   exclusion directives** the tutorial-8 conf mixes into the same file
+   (`SecRuleRemoveById` id-or-range, `SecRuleRemoveByTag`,
+   `SecRuleUpdateTarget*` with a negated target — modeled as
+   unconditional blocks, because a config-load removal hits every
+   request before any phase); anything else — ARGS or
    cookie conditions, counters, transformations other than `t:none`,
    `skipAfter`, `SecMarker` — is a hard error naming the line, because a
    wrong number here would deploy a bad exclusion. The Coverage page is the feedback half of

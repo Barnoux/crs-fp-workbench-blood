@@ -34,8 +34,8 @@ def test_parse_wp_style_endpoint_rule():
     assert b["id"] == 9507100 and b["phase"] == 1
     assert b["stanzas"] == [("REQUEST_FILENAME", "endsWith",
                              "/wp-login.php", False)]
-    assert b["ctls"] == [("target", 942431, "ARGS:redirect_to"),
-                         ("target", 932236, "ARGS:pwd")]
+    assert b["ctls"] == [("target", 942431, 942431, "ARGS:redirect_to"),
+                         ("target", 932236, 932236, "ARGS:pwd")]
 
 
 def test_parse_chain_stanzas_and_negation():
@@ -289,3 +289,139 @@ def test_sandbox_route_roundtrip(project_cleanup):
                                   '"id:1,phase:2,pass,nolog"'})
     assert "ARGS:x" in r.text and "line 1" in r.text
     assert "removes" not in r.text
+
+
+# ------------------------------------------- startup-time exclusion directives
+
+# The tutorial-8 runtime exclusions file, runtime section first — the
+# app's own reference workflow, mixing SecRule blocks with the startup
+# directives the v1 sandbox originally refused.
+TUTORIAL_FILE = '''# === ModSec Core Rule Set: Runtime Exclusion Rules (ids: 10000-49999)
+
+SecRule REQUEST_URI "@beginsWith /drupal/index.php/contextual/render" \\
+    "phase:1,nolog,pass,id:10000,ctl:ruleRemoveTargetById=942431;ARGS:ids[]"
+SecRule REQUEST_URI "@beginsWith /drupal/index.php/quickedit/attachments" \\
+    "phase:1,nolog,pass,id:10001,ctl:ruleRemoveTargetById=942431;ARGS:ajax_page_state[libraries]"
+
+SecRule REQUEST_URI "@beginsWith /drupal/index.php/search/node" \\
+    "phase:1,nolog,pass,id:10002,ctl:ruleRemoveTargetByTag=attack-sqli;ARGS:keys"
+
+
+# === ModSec Core Rule Set: Startup Time Rules Exclusions
+
+SecRuleRemoveById 920273
+
+SecRuleRemoveById 942432
+
+SecRuleUpdateTargetById 942450 "!REQUEST_COOKIES"
+SecRuleUpdateTargetById 942450 "!REQUEST_COOKIES_NAMES"
+
+SecRuleRemoveById 921180
+
+SecRuleUpdateTargetById 930000-944999 "!ARGS:account[pass][pass1]"
+SecRuleUpdateTargetById 930000-944999 "!ARGS:account[pass][pass2]"
+SecRuleUpdateTargetById 930000-944999 "!ARGS:pass"'''
+
+TUTORIAL_STARTUP = '''# ModSec Rule Exclusion: 920273 : Invalid character in request
+SecRuleRemoveById 920273
+
+# ModSec Rule Exclusion: 942450 : SQL Hex Encoding Identified
+SecRuleUpdateTargetById 942450 "!REQUEST_COOKIES"
+SecRuleUpdateTargetById 942450 "!REQUEST_COOKIES_NAMES"
+
+# ModSec Rule Exclusion: password parameters, all app rules
+SecRuleUpdateTargetById 930000-944999 "!ARGS:account[pass][pass1]"
+SecRuleUpdateTargetById 930000-944999 "!ARGS:pass"'''
+
+
+def test_startup_directives_parse_as_unconditional_blocks():
+    """SecRuleRemoveById / SecRuleUpdateTargetById are startup-time
+    directives: no condition, they apply to every request, before any
+    phase. The sandbox models them as stanza-less (unconditional) blocks
+    at phase 1 — no phase-reachability penalty, because a startup removal
+    disarms the rule everywhere."""
+    blocks = parse_rules(TUTORIAL_STARTUP)
+    assert len(blocks) == 5
+    assert blocks[0]["stanzas"] == [] and blocks[0]["phase"] == 1
+    assert blocks[0]["ctls"] == [("byid", 920273, 920273)]
+    assert blocks[1]["ctls"] == [("target", 942450, 942450,
+                                  "REQUEST_COOKIES")]
+    # the range form keeps its range — 150k rules are never expanded
+    assert blocks[3]["ctls"] == [("target", 930000, 944999,
+                                  "ARGS:account[pass][pass1]")]
+
+
+def test_startup_directive_without_negated_target_is_an_error():
+    """SecRuleUpdateTargetById ADDS a target when the spec is not negated
+    — that is not an exclusion, and the sandbox refuses to guess."""
+    with pytest.raises(ParseError) as e:
+        parse_rules('SecRuleUpdateTargetById 942450 "ARGS:keys"')
+    assert "SecRuleUpdateTargetById" in str(e.value)
+    assert "line 1" in str(e.value)
+
+
+def test_startup_remove_by_id_silences_the_rule_everywhere(project_cleanup):
+    """The honest card for a global removal: every alert of the rule, on
+    every request — exactly the blast radius the analyst must see before
+    deploying a tutorial-style blunt instrument."""
+    from app import db
+    from app.main import app
+    from fastapi.testclient import TestClient
+
+    db.init_db()
+    pid = db.create_project("sandbox-startup", {})
+    project_cleanup.append(pid)
+    client = TestClient(app)
+    _carrier(pid, "u1", 920273, "ARGS:keys", "union select from users")
+    _carrier(pid, "u2", 920273, "REQUEST_BODY", "body noise",
+             uri="/other/page")
+    _label_fp(client, pid, "u1", 920273, "ARGS:keys",
+              "union select from users")
+    _label_fp(client, pid, "u2", 920273, "REQUEST_BODY", "body noise")
+
+    report = evaluate(pid, parse_rules("SecRuleRemoveById 920273"))
+    card = report["cards"][0]
+    assert card["n_matched"] == 2          # unconditional: every request
+    assert card["n_silenced"] == 2         # both alerts, both targets
+    assert card["cost"]["n_fp"] == 2 and card["cost"]["unblocks"] == 2
+
+
+def test_startup_update_target_scopes_to_the_collection(project_cleanup):
+    """SecRuleUpdateTargetById 942450 "!REQUEST_COOKIES" removes the whole
+    cookie collection from the rule — the card shows the FP mass it would
+    silence and nothing else (the ARGS alerts of the same rule stay)."""
+    from app import db
+    from app.main import app
+    from fastapi.testclient import TestClient
+
+    db.init_db()
+    pid = db.create_project("sandbox-startup-target", {})
+    project_cleanup.append(pid)
+    client = TestClient(app)
+    _carrier(pid, "u-cookie", 942450, "REQUEST_COOKIES:SESS", "0x034")
+    _carrier(pid, "u-arg", 942450, "ARGS:q", "0x034")
+    _label_fp(client, pid, "u-cookie", 942450, "REQUEST_COOKIES:SESS",
+              "0x034")
+
+    report = evaluate(pid, parse_rules(
+        'SecRuleUpdateTargetById 942450 "!REQUEST_COOKIES"'))
+    card = report["cards"][0]
+    assert card["n_matched"] == 2
+    assert card["n_silenced"] == 1         # only the cookie-target alert
+    assert card["cost"]["n_fp"] == 1
+
+
+def test_tutorial_runtime_plus_startup_file_evaluates_end_to_end(
+        client_with_demo):
+    """The tutorial-8 exclusions file — the app's own reference workflow —
+    parses and evaluates whole: runtime SecRules AND the startup section,
+    one card per directive, and the aggregate answers what deploying the
+    file would change on the demo traffic."""
+    client, pid = client_with_demo
+
+    r = client.post(f"/p/{pid}/sandbox", data={"conf": TUTORIAL_FILE})
+    assert r.status_code == 200
+    assert "Cannot evaluate" not in r.text
+    # 3 runtime rules + 8 startup directives = 11 cards
+    assert r.text.count('class="verdict-') == 11
+    assert "blocked" in r.text

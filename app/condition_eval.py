@@ -18,6 +18,13 @@ v1 contract — deliberately narrow, honest about it:
 - chained stanzas AND together; each stanza's ctl actions collect.
 - ctl actions: ruleRemoveById (id or A-B range), ruleRemoveTargetById,
   ruleRemoveByTag, ruleRemoveTargetByTag.
+- STARTUP-time exclusion directives evaluate too (the tutorial-8
+  conf mixes them into the same file): SecRuleRemoveById (id or range),
+  SecRuleRemoveByTag, SecRuleUpdateTargetById / SecRuleUpdateTargetByTag
+  with a NEGATED target — modelled as unconditional blocks at phase 1,
+  since a config-load removal hits every request before any phase. A
+  non-negated SecRuleUpdateTarget* spec ADDS a target — not an
+  exclusion, refused.
 - accepted actions: id, phase (required), pass, nolog, t:none, ver,
   chain, ctl. Everything else (skipAfter, SecMarker, transformations,
   counters) is a hard ParseError with the line number.
@@ -73,9 +80,12 @@ def _parse_ctl(line: int, arg: str) -> tuple:
         return ("byid", lo, int(m.group(2) or m.group(1)))
     if kind == "ruleRemoveTargetById":
         rid, _, target = value.partition(";")
-        if not rid.isdigit():
-            raise ParseError(f"line {line}: bad ruleRemoveTargetById {value!r}")
-        return ("target", int(rid), target)
+        m = _RANGE_RE.match(rid)
+        if not m:
+            raise ParseError(
+                f"line {line}: bad ruleRemoveTargetById {value!r}")
+        return ("target", int(m.group(1)), int(m.group(2) or m.group(1)),
+                target)
     if kind == "ruleRemoveByTag":
         return ("bytag", value, None)
     if kind == "ruleRemoveTargetByTag":
@@ -149,16 +159,22 @@ def parse_rules(text: str) -> list[dict]:
         line = line.strip()          # WP packages indent chained stanzas
         if not line or line.startswith("#"):
             continue
-        if line.startswith("SecMarker"):
-            raise _err(n, "SecMarker")
-        if line.startswith("SecAction"):
-            raise _err(n, "SecAction")
+        if line.startswith(("SecMarker", "SecAction")):
+            raise _err(n, line.split()[0])
+        startup = _parse_startup_directive(line, n)
+        if startup is not None:
+            blocks.append(startup)
+            continue
         if not line.startswith("SecRule"):
             raise _err(n, line.split()[0])
         m = _RULE_RE.match(line)
         if m is None:
-            raise ParseError(f"line {n}: cannot parse SecRule — expected "
-                             'SecRule VARS "@op arg" "actions"')
+            raise ParseError(
+                f"line {n}: {line.split()[0]} is not a runtime-exclusion"
+                ' rule the sandbox evaluates — expected'
+                ' SecRule VARS "@op arg" "actions" (endpoint conditions,'
+                " chain, ctl) or a SecRuleRemoveById /"
+                " SecRuleUpdateTargetById exclusion directive")
         variables, op, actions = m.group(1), m.group(2), m.group(3) or ""
         stanza = _parse_stanza(n, variables, op)
         phase, rule_id, ctls, chain = _parse_actions(n, actions)
@@ -168,7 +184,8 @@ def parse_rules(text: str) -> list[dict]:
                                  " needs the rule's phase to check ctl"
                                  " reachability")
             open_block = {"id": rule_id, "line": n, "phase": phase,
-                          "stanzas": [stanza], "ctls": list(ctls)}
+                          "stanzas": [stanza], "ctls": list(ctls),
+                          "source": line}
         else:
             # a chained stanza inherits the block's phase; its ctl
             # actions collect (ModSecurity executes them all)
@@ -183,6 +200,48 @@ def parse_rules(text: str) -> list[dict]:
 
 
 # ----------------------------------------------------------- evaluator
+
+def _parse_startup_directive(line: int, line_no: int) -> dict | None:
+    """SecRuleRemoveById / SecRuleUpdateTargetById / SecRuleRemoveByTag /
+    SecRuleUpdateTargetByTag: STARTUP-time exclusion directives — no
+    condition, applied at config load, so they hit every request before
+    any phase. Modelled as a stanza-less (unconditional) block at phase 1:
+    no phase-reachability penalty, because a startup removal disarms the
+    rule everywhere. SecRuleUpdateTarget* without a negated target ADDS
+    a target — not an exclusion, refused."""
+    parts = line.split(None, 1)
+    head = parts[0]
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    spec = rest.strip('"').strip()
+    if head == "SecRuleRemoveById":
+        m = _RANGE_RE.match(spec)
+        if not m:
+            raise ParseError(f"line {line_no}: bad SecRuleRemoveById"
+                             f" {spec!r}")
+        ctls = [("byid", int(m.group(1)), int(m.group(2) or m.group(1)))]
+    elif head == "SecRuleRemoveByTag":
+        ctls = [("bytag", spec, None)]
+    elif head in ("SecRuleUpdateTargetById", "SecRuleUpdateTargetByTag"):
+        bits = rest.split(None, 1)
+        if len(bits) != 2 or not bits[1].strip().startswith('"!'):
+            raise _err(line_no, head + " (a non-negated target ADDS a"
+                       " target — the sandbox evaluates exclusions only)")
+        target = bits[1].strip()[2:-1] if bits[1].strip().endswith('"') \
+            else bits[1].strip()[2:]
+        if head == "SecRuleUpdateTargetById":
+            m = _RANGE_RE.match(bits[0].strip())
+            if not m:
+                raise ParseError(f"line {line_no}: bad"
+                                 f" SecRuleUpdateTargetById {bits[0]!r}")
+            ctls = [("target", int(m.group(1)),
+                     int(m.group(2) or m.group(1)), target)]
+        else:
+            ctls = [("bytag", bits[0].strip('"'), target)]
+    else:
+        return None
+    return {"id": None, "line": line_no, "phase": 1, "stanzas": [],
+            "ctls": ctls, "source": line}
+
 
 def _request_var(request: dict, var: str) -> str:
     uri = request.get("uri") or ""
@@ -232,8 +291,8 @@ def _ctl_covers(ctl: tuple, alert: dict) -> bool:
     if kind == "byid":
         return ctl[1] <= alert["rule_id"] <= ctl[2]
     if kind == "target":
-        return alert["rule_id"] == ctl[1] and _target_matches(ctl[2],
-                                                              alert["target"])
+        return (ctl[1] <= alert["rule_id"] <= ctl[2]
+                and _target_matches(ctl[3], alert["target"]))
     # bytag: ruleRemoveByTag=T (whole target) / ruleRemoveTargetByTag=T;TGT
     if ctl[1] not in (alert.get("tags_list") or []):
         return False
@@ -294,6 +353,7 @@ def evaluate(pid: int, blocks: list[dict], threshold: int = 5) -> dict:
                        " silence nothing on this traffic")
         cards.append({"id": b["id"], "line": b["line"], "phase": b["phase"],
                       "stanzas": b["stanzas"], "ctls": b["ctls"],
+                      "source": b.get("source", ""),
                       "n_matched": len(matched), "n_silenced": len(silenced),
                       "dead_rules": dead_ids, "cost": cost,
                       "verdict": _cost_verdict(cost),

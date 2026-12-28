@@ -5,7 +5,11 @@
 is the "make it work first" version: endpoint conditions only
 (REQUEST_URI / REQUEST_FILENAME / REQUEST_METHOD / REQUEST_PROTOCOL),
 `@rx/@streq/@beginsWith/@endsWith/@contains/@unconditionalMatch`,
-chained stanzas, and the four ruleRemove* ctl forms; everything else is
+chained stanzas, the four ruleRemove* ctl forms, AND the startup-time
+exclusion directives the tutorial-8 conf mixes into the same file
+(SecRuleRemoveById id-or-range, SecRuleRemoveByTag,
+SecRuleUpdateTarget* with a negated target — unconditional blocks,
+no phase penalty); everything else is
 a hard ParseError naming the line. Strict parser, phase reachability,
 the candidates' cost grammar, and the honest never-fires warning are in.
 The open questions below are answered as shipped: (1) v1 is the narrow
