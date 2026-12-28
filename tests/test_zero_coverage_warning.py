@@ -68,7 +68,7 @@ def test_real_value_verdict_carries_no_zero_flag(client_with_demo):
                     headers={"HX-Request": "true"}, follow_redirects=False)
     assert r.status_code == 200
     parts = r.headers["X-FPWB-Undo"].split(";")
-    assert len(parts) == 3 and parts[-1] != "z"    # no zero-match flag
+    assert len(parts) == 4 and parts[-1] != "z"    # vid;n;desc;open, no zero flag
     assert int(parts[1]) > 0                      # real matches were labeled
 
 
@@ -96,6 +96,6 @@ def test_undo_js_parses_the_zero_flag():
     """Source check (no JS runtime in this suite): the toast script knows
     the ';z' flag, the warning message, and the alert role."""
     js = (_JS / "undo.js").read_text(encoding="utf-8")
-    assert 'parts[3] === "z"' in js
+    assert 'parts[parts.length - 1] === "z"' in js
     assert "matched 0 alerts" in js
     assert '"alert" : "status"' in js or 'zeroMatch ? "alert" : "status"' in js

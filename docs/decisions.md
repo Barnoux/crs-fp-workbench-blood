@@ -106,7 +106,14 @@ revisit, the file reference takes you to the argument.
     The row displays the pattern's *open remainder* ("912 open alerts
     remain across all rules") — the broad step is taken with the
     evidence visible, never guessed at label time (sub-split rows, the
-    fill action).
+    fill action). [UX move 2] The remainder now rides the action too:
+    the undo toast is a plain-language receipt — what was decided, how
+    many alerts it covered, and how many are still open across all
+    rules (`_apply_pattern`'s `undo["open"]`, carried by the toast and
+    the X-FPWB-Undo header) — and the label form's preview shows the
+    scope ladder's rungs with live counts at decision time (this rule /
+    all occurrences / whole parameter), so the scope choice is made
+    with the numbers in view.
 21. **The fill / "all occurrences" / every broad action touches only
     matching UNREVIEWED alerts under ANY rule, and is idempotent** —
     safe by construction: explicit judgments are never overwritten,

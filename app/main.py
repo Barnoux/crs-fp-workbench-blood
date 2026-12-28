@@ -217,7 +217,7 @@ def _redirect_back(request: Request, fallback: str,
     if undo:
         sep = "&" if "?" in ref else "?"
         params = {"fpwb_undo": undo["vid"], "fpwb_n": undo["n"],
-                  "fpwb_desc": undo["desc"]}
+                  "fpwb_desc": undo["desc"], "fpwb_open": undo.get("open", 0)}
         if undo.get("zero"):
             params["fpwb_zero"] = "1"
         ref += sep + urlencode(params)
@@ -840,12 +840,14 @@ def _cluster_respond(request: Request, pid: int, rid: int, threshold: int = 5,
 
 
 def _undo_header(undo: dict) -> str:
-    """Header format: vid;n;urlencoded-desc[;z] (semicolons in desc are
-    escaped by the quoting, so splitting on ';' is safe). The trailing ';z'
-    marks a pattern that matched 0 alerts — the toast turns into a warning
-    that still offers Undo."""
+    """Header format: vid;n;urlencoded-desc;open[;z] (semicolons in desc
+    are escaped by the quoting, so splitting on ';' is safe). `open` is the
+    receipt's open remainder — what the pattern still owes across all
+    rules. The trailing ';z' marks a pattern that matched 0 alerts — the
+    toast turns into a warning that still offers Undo."""
     from urllib.parse import quote
-    h = f"{undo['vid']};{undo['n']};{quote(str(undo['desc']), safe='')}"
+    h = (f"{undo['vid']};{undo['n']};"
+         f"{quote(str(undo['desc']), safe='')};{undo.get('open', 0)}")
     return h + ";z" if undo.get("zero") else h
 
 
@@ -886,7 +888,13 @@ def _apply_pattern(request: Request, pid: int, kind: str, value: str,
     undo = ({"vid": verdict_id, "n": len(alerts), "desc": desc}
             if lab and previous is None else None)
     if undo is not None:
-        _zero_match(undo, analysis.alerts_for_pattern(pid, kind, value))
+        scope = analysis.alerts_for_pattern(pid, kind, value)
+        _zero_match(undo, scope)
+        # the receipt's open remainder: what this pattern still owes
+        # across ALL rules (decision #20's number, at the moment of
+        # acting) — the labeled selection is already judged by now
+        undo["open"] = sum(1 for a in scope
+                           if a["label"] not in (analysis.FP, analysis.TP))
     return respond(undo)
 
 
@@ -932,11 +940,17 @@ def _broad_action_alerts(alerts: list[dict], lab: str | None,
 
 
 def _preview_response(request: Request, alerts: list[dict], lab: str | None,
-                      pid: int | None = None) -> HTMLResponse:
+                      pid: int | None = None,
+                      ladder: list[tuple] | None = None) -> HTMLResponse:
     """UX plan 1.4: the blast radius before a broad action — computed from
     the SAME selection the apply path uses, so the preview cannot drift
     from the action. Facts only (preservation semantics differ per
     selection path and are stated in the form copy). Mutates nothing.
+
+    `ladder` (UX move 2) is the scope ladder: one row per rung the form
+    can produce — (label, count, how-to-select) — so the choice between
+    this rule / all occurrences / whole parameter is made with the live
+    counts in view, not discovered afterwards.
 
     HTMX gets the inline fragment (swapped next to the form); a plain
     no-JS POST gets a full page inside the app shell with a way back —
@@ -949,12 +963,20 @@ def _preview_response(request: Request, alerts: list[dict], lab: str | None,
     counts = (analysis.pc(n, "alert"), analysis.pc(reqs, "request"),
               analysis.pc(rules, "rule"))
     tail = f"{unrev:,} currently unreviewed, {n - unrev:,} already judged."
+    rungs = ""
+    if ladder:
+        rungs = "<br>" + " · ".join(
+            f"{text} (<b>{count:,}</b>{how})"
+            for text, count, how in ladder)
     if _is_htmx(request):
         return HTMLResponse(
             f'<p class="ok preview-note">Would {verb} <b>{counts[0]}</b> '
-            f'across <b>{counts[1]}</b> and <b>{counts[2]}</b> — {tail}</p>')
+            f'across <b>{counts[1]}</b> and <b>{counts[2]}</b> — {tail}'
+            f'{rungs}</p>')
     text = (f"Would {verb} {counts[0]} across "
-            f"{counts[1]} and {counts[2]} — {tail}")
+            f"{counts[1]} and {counts[2]} — {tail}"
+            + ("" if not ladder else " " + " · ".join(
+                f"{text} ({count:,}{how})" for text, count, how in ladder)))
     back = request.headers.get("referer") or (f"/p/{pid}" if pid else "/")
     return _error_page(request, text, status=200, pid=pid, back=back,
                        back_label="Back to the form", tone="ok")
@@ -1051,9 +1073,22 @@ def cluster_label_value(pid: int, rid: int, request: Request,
     if preview:
         # UX plan 1.4: blast radius first, from the apply path's own
         # selection; no verdict is recorded and nothing is labeled.
+        # UX move 2: the ladder beside it — every rung the form can
+        # produce, with live counts, so the scope choice is made with
+        # the numbers in view (computed on demand, never per row).
         alerts = _value_alerts_to_label(pid, rid, value, kind, lab,
                                         apply_matches, previous)
-        return _preview_response(request, alerts, lab, pid)
+        here = len(analysis.alerts_for_value(pid, rid, value))
+        ladder = [(f"this rule only ({rid})", here, ""),
+                  ("this value on all rules",
+                   analysis.pattern_matches(pid, "payload", value)["alerts"],
+                   " — check &ldquo;all occurrences&rdquo;")]
+        pm = analysis.pattern_matches(pid, "param", value)
+        if pm["alerts"]:
+            ladder.append((f"the whole parameter &lsquo;{value}&rsquo;",
+                           pm["alerts"],
+                           " — check &ldquo;whole parameter&rdquo;"))
+        return _preview_response(request, alerts, lab, pid, ladder=ladder)
     return _apply_pattern(
         request, pid, kind, value, lab, note, previous,
         selection=lambda: _value_alerts_to_label(

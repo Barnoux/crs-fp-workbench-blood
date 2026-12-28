@@ -193,11 +193,14 @@
 {% set fpwb_undo = request.query_params.get('fpwb_undo') %}
 {% if fpwb_undo %}
 {% set fpwb_n = request.query_params.get('fpwb_n', '') %}
+{% set fpwb_open = request.query_params.get('fpwb_open', '') %}
 {% set fpwb_zero = request.query_params.get('fpwb_zero') %}
 <div class="fpwb-toast" id="fpwb-toast" role="{{ 'alert' if fpwb_zero else 'status' }}">
-  <span>{% if fpwb_zero %}Verdict recorded — {{ request.query_params.get('fpwb_desc', '') }} ·
-    but the pattern matched 0 alerts — check the value and scope.{% else %}Verdict recorded — {{ request.query_params.get('fpwb_desc', '') }} ·
-    {{ fpwb_n | pc('alert') }} labeled.{% endif %}</span>
+  <span>{% if fpwb_zero %}Judgment recorded — {{ request.query_params.get('fpwb_desc', '') }} ·
+    but the pattern matched 0 alerts — check the value and scope.{% else %}Judgment recorded — {{ request.query_params.get('fpwb_desc', '') }} ·
+    {{ fpwb_n | pc('alert') }} labeled ·
+    {%- if fpwb_open == '0' %} nothing left open for this pattern.
+    {%- else %} {{ fpwb_open | num }} still open across all rules.{% endif %}{% endif %}</span>
   <form method="post" class="inline"
         action="/p/{{ project.id }}/judgments/{{ fpwb_undo | urlencode }}/undo">
     <button type="submit" class="btn-sm">Undo</button>

@@ -2,9 +2,11 @@
  *
  * Two delivery paths, one UI:
  * - htmx in-place labeling: the server sets an X-FPWB-Undo response header
- *   (vid;n;urlencoded-desc[;z]) on the swapped partial; read after the
- *   request. The trailing ;z marks a pattern that matched 0 alerts — the
- *   toast becomes a warning (role=alert) that still offers Undo.
+ *   (vid;n;urlencoded-desc;open[;z]) on the swapped partial; read after
+ *   the request. `open` is the receipt's remainder — what the pattern
+ *   still owes across all rules. The trailing ;z marks a pattern that
+ *   matched 0 alerts — the toast becomes a warning (role=alert) that
+ *   still offers Undo.
  * - plain-POST fallback: the redirect carries one-time ?fpwb_undo=… params
  *   and base.html renders the toast server-side (this script only arms the
  *   auto-dismiss; the base template strips the params from the URL).
@@ -42,7 +44,7 @@
     arm();
   }
 
-  function show(vid, n, desc, zeroMatch) {
+  function show(vid, n, desc, openN, zeroMatch) {
     dismiss();
     var pid = document.body.dataset.pid || "";
     var el = document.createElement("div");
@@ -51,9 +53,12 @@
     el.setAttribute("role", zeroMatch ? "alert" : "status");
     var span = document.createElement("span");
     span.textContent = zeroMatch
-      ? "Verdict recorded — " + desc +
+      ? "Judgment recorded — " + desc +
         " · but the pattern matched 0 alerts — check the value and scope."
-      : "Verdict recorded — " + desc + " · " + n + " alert(s) labeled.";
+      : "Judgment recorded — " + desc + " · " + n + " alert(s) labeled · " +
+        (openN === "0"
+          ? "nothing left open for this pattern."
+          : openN + " still open across all rules.");
     el.appendChild(span);
     var form = document.createElement("form");
     form.method = "post";
@@ -76,17 +81,19 @@
   }
 
   // htmx path: the header rides on the labeling response (previews and
-  // non-pattern actions never set it). Format: vid;n;desc[;z] — the ';z'
-  // flag means the new pattern matched 0 alerts (warning toast).
+  // non-pattern actions never set it). Format:
+  // vid;n;desc;open[;z] — the ';z' flag means the new pattern matched 0
+  // alerts (warning toast).
   document.body.addEventListener("htmx:afterRequest", function (ev) {
     var xhr = ev.detail && ev.detail.xhr;
     var h = xhr && xhr.getResponseHeader && xhr.getResponseHeader("X-FPWB-Undo");
     if (!h) return;
     var parts = h.split(";");
-    if (parts.length < 3) return;
+    if (parts.length < 4) return;
     var desc = parts[2];
     try { desc = decodeURIComponent(desc); } catch (e) {}
-    show(parts[0], parts[1], desc, parts[3] === "z");
+    var zero = parts[parts.length - 1] === "z";
+    show(parts[0], parts[1], desc, parts[3], zero);
   });
 
   // plain-POST path: the toast was rendered server-side

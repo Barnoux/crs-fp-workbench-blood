@@ -324,8 +324,12 @@ Run the tests:
   justification and press Enter to apply. **Esc** closes the form, **↑↓**
   move between rows, and focus advances to the next row that still has
   unreviewed alerts after each applied verdict.
-- **Undo toast** — applying a NEW payload/parameter/combo verdict pattern shows
-  a brief "Verdict recorded … [Undo]" toast. Undo clears only the labels owned
+- **Undo toast — a plain-language receipt** — applying a NEW payload/parameter/combo
+  judgment pattern shows a brief "Judgment recorded … [Undo]" toast that is also
+  the receipt: what was decided, how many alerts it covered, and the pattern's
+  open remainder across ALL rules ("1,064 alerts labeled · 912 still open across
+  all rules" — or "nothing left open for this pattern" when the fill covered it).
+  Undo clears only the labels owned
   by that verdict and withdraws the pattern; explicit judgments are never
   touched. Re-judgments offer no undo (the previous verdict record is replaced,
   so no prior state exists to restore). Without JavaScript the same toast is
@@ -334,6 +338,13 @@ Run the tests:
   turns into a warning — "matched 0 alerts — check the value and scope"
   (role=alert, Undo still offered): a dead pattern is almost always a typo'd
   value or a mangled scope, not a judgment.
+- **The scope ladder in the preview** — the cluster label form's *preview*
+  shows every rung it can produce with live counts — *this rule only (152) ·
+  this value on all rules (1,064 — check "all occurrences") · the whole
+  parameter 'keys' (1,976 — check "whole parameter")* — so the scope choice is
+  made with the numbers in view (computed on demand, never per row), and the
+  blast radius line above it comes from the apply path's own selection, so
+  the preview cannot drift from the action.
 - **Request list pagination** — Explore's request table pages through all
   matching requests (100 per page by default, `?limit=` overrides); out-of-range
   pages clamp into the valid range.

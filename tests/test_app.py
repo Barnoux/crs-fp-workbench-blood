@@ -72,8 +72,9 @@ def test_full_demo_flow(project_cleanup):
                for a in labeled)
 
     # the by-rule worklist shows the cluster with confirmed FP mass
+    # ("tuning candidates" is a defined term — lowercase in the dfn)
     r = client.get(f"/p/{pid}?lens=rules")
-    assert "942431" in r.text and "Tuning candidates" in r.text
+    assert "942431" in r.text and "tuning candidates" in r.text
 
     # worklist by endpoint: tuples by alert mass, with coverage badges
     r = client.get(f"/p/{pid}?lens=endpoints")
