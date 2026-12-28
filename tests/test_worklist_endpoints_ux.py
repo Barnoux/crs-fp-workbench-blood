@@ -136,6 +136,65 @@ def test_banner_counts_instead_of_duplicating_the_queue(
     assert "<a " not in banner
 
 
+def _row_for(page_text, *needles):
+    """The row (as text) that contains every needle — several tuples can
+    share a target, so identify rows by endpoint AND target."""
+    for chunk in page_text.split("<tr>")[1:]:
+        row = chunk[:chunk.find("</tr>")]
+        if all(n in row for n in needles):
+            return row
+    raise AssertionError(f"no table row contains {needles}")
+
+
+def test_fully_judged_tuple_notes_open_alerts_elsewhere(project_cleanup):
+    """A tuple's own alerts are all judged, but its blocked requests still
+    carry unreviewed alerts from OTHER rules (the row-7 case): the row's
+    verb is its own state (done), and a note links to the open evidence —
+    the verb no longer claims work this row cannot clear, and the note
+    does not let the request-level blind spot vanish either."""
+    client, pid = _seed(project_cleanup, (
+        AccessRecord(unique_id="u4", client_ip="9.9.9.9",
+                     ts="2026-01-01 00:00:00", method="POST",
+                     uri="/api/ciphers/00000000-0000-0000-0000-000000000001",
+                     protocol="HTTP/2.0", status=200, score_in=5),
+    ), (
+        # u4 fires BOTH rules: the tuple's own 942460 × ARGS:x alert, and
+        # an unreviewed 920273 on another target — so once the tuple is
+        # fully judged, u4 is still a blocked request with open alerts
+        # from another rule (the row-7 shape)
+        AlertRecord(unique_id="u4", rule_id=942460, msg="m", severity="critical",
+                    uri="/api/ciphers/00000000-0000-0000-0000-000000000001",
+                    target="ARGS:x", matched_value="a", full_value="alpha",
+                    data="d", pl=3, attack_class="attack-sqli"),
+        AlertRecord(unique_id="u4", rule_id=920273, msg="m", severity="warning",
+                    uri="/api/ciphers/00000000-0000-0000-0000-000000000001",
+                    target="ARGS:fields[]", matched_value="x", full_value="xx",
+                    data="d", pl=3, attack_class="attack-rce"),
+    ))
+
+    # judge the 942460 × ARGS:x tuple fully (u1 blocked, u4 blocked too —
+    # both carry the tuple's alerts)
+    for uid in ("u1", "u4"):
+        assert client.post(f"/p/{pid}/req/{uid}/label-group",
+                           data={"rule_id": "942460", "target": "ARGS:x",
+                                 "matched_value": "a", "full_value": "alpha",
+                                 "label": "false-positive", "note": "session noise"},
+                           follow_redirects=False).status_code == 303
+
+    r = client.get(f"/p/{pid}?lens=endpoints&show=all")
+    assert r.status_code == 200
+    row = _row_for(r.text, "ARGS:x", "/api/ciphers/{id}")  # the tuple's row
+    # the verb is the tuple's own state: done, not a blind-spot review
+    assert "done" in row
+    assert 'badge l-blocked' not in row
+    # the note keeps the request-level blind spot visible, linked
+    assert "open alerts from other rules" in row
+    assert f"/p/{pid}/req/u4" in row
+    # the other rule's tuple is where that work lives: still owed
+    row2 = _row_for(r.text, "ARGS:fields[]", "/api/ciphers/{id}")
+    assert "review" in row2 and 'badge l-blocked' in row2
+
+
 def test_blocked_tp_row_says_the_waf_stopped_real_attacks(
         project_cleanup):
     """A fully-judged tuple whose requests were blocked as true attacks

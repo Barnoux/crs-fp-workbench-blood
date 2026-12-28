@@ -1293,7 +1293,13 @@ def _hotspot_row(key: tuple, r: dict, scores: dict, unrev_uids: set,
                  covered: dict, threshold: int) -> dict:
     """Add request-level blind-spot and custom-coverage context to a tuple."""
     blocked = [u for u in r["reqs"] if scores.get(u, 0) >= threshold]
-    blocked_unrev = [u for u in blocked if u in unrev_uids]
+    # The verb describes THIS tuple: its own unreviewed alerts on blocked
+    # requests. Unreviewed alerts from other rules on the same requests
+    # belong to those tuples' rows — kept visible as a note, not claimed
+    # as this row's work.
+    blocked_unrev = [u for u in blocked if u in r["unrev_uids"]]
+    elsewhere = [u for u in blocked if u in unrev_uids
+                 and u not in r["unrev_uids"]]
     n_unrev = r["labels"].get("unreviewed", 0)
     # The blocked request itself must carry the TP; another request's TP does not count.
     blocked_tp = n_unrev == 0 and any(u in r["tp_uids"] for u in blocked)
@@ -1302,6 +1308,8 @@ def _hotspot_row(key: tuple, r: dict, scores: dict, unrev_uids: set,
         "mass": r["mass"], "mass_fp": r["mass_fp"], "reqs": len(r["reqs"]),
         "blocked": len(blocked), "blocked_unrev": len(blocked_unrev),
         "n_unrev": n_unrev, "full": n_unrev == 0, "blocked_tp": blocked_tp,
+        "open_elsewhere": len(elsewhere),
+        "open_elsewhere_uid": elsewhere[0] if elsewhere else None,
         "rules": r["rules"].most_common(), "labels": dict(r["labels"]),
         "covered_by": sorted(covered.get(key[0], ())),
         # the payload that actually matched inside this tuple — the judgment
@@ -1318,7 +1326,7 @@ def hotspots(pid: int, threshold: int = 5) -> list[dict]:
     does not silence.
 
     Blind spots sort first: tuples whose requests the WAF actually blocked
-    (score_in >= threshold) while some of their CRS alerts are still
+    (score_in >= threshold) while some of THIS TUPLE's alerts are still
     unreviewed — traffic the WAF stopped that nobody has judged yet. Then
     tuples with unreviewed mass (the worklist, heaviest first). Fully labeled
     tuples sort last and are 'ok': the analyst's verdicts already carry the
@@ -1339,7 +1347,7 @@ def hotspots(pid: int, threshold: int = 5) -> list[dict]:
         key = (uri_pattern(a["uri"]), a["target"])
         r = tuples.setdefault(key, {
             "uri": key[0], "target": key[1], "alerts": 0, "mass": 0,
-            "mass_fp": 0, "reqs": set(), "tp_uids": set(),
+            "mass_fp": 0, "reqs": set(), "tp_uids": set(), "unrev_uids": set(),
             "rules": collections.Counter(), "labels": collections.Counter(),
             "values": collections.Counter()})
         r["alerts"] += 1
@@ -1348,6 +1356,8 @@ def hotspots(pid: int, threshold: int = 5) -> list[dict]:
             r["mass_fp"] += a["points"]
         if a["label"] == TP:
             r["tp_uids"].add(a["unique_id"])
+        if not a["label"]:
+            r["unrev_uids"].add(a["unique_id"])
         v = a["full_value"] if a["full_value"] is not None else a["matched_value"]
         if v:
             r["values"][v] += 1

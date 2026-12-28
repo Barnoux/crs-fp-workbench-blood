@@ -303,6 +303,16 @@ revisit, the file reference takes you to the argument.
     filtered slice; the blind-spot banner is a one-line count — the
     table is the queue and already sorts blind spots first
     (`worklist` endpoints lens, `tests/test_worklist_endpoints_ux.py`).
+68. **[worklist by-endpoint pass] The verb is the tuple's own state;
+    the request-level blind spot never disappears.** When a tuple's
+    alerts are all judged but its blocked requests still carry
+    unreviewed CRS alerts from *other* rules, the row says *done* (its
+    own state) plus a quiet note — "open alerts from other rules still
+    sit on N blocked requests here" — linking to a blocked request's
+    evidence; the *review N blocked* verb belongs to the rows where
+    those alerts actually live. `blocked_unrev` is therefore
+    tuple-scoped: blocked requests carrying THIS tuple's unreviewed
+    alerts (`analysis._hotspot_row`, decision 55 refined).
 59. **The ordinate is logarithmic and says so;** the table keeps the
     exact numbers (overview).
 60. **The suppress-confirmed-FP-noise switch drops its drill links**

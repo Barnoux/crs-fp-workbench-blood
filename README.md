@@ -121,7 +121,10 @@ Run the tests:
    stopped real attacks* when the blocked traffic was judged true-positive; a
    stacked FP/TP/open progress bar with text counts rides each row, and status
    chips (all / blind spots / needs judgment / done) scope the queue
-   server-side). Each cluster page exposes its payload and sub-split
+   server-side; the verb reflects the tuple's own alerts — a fully judged
+   tuple whose blocked requests still carry unreviewed alerts from other
+   rules says *done* with a note linking to that evidence). Each cluster page
+   exposes its payload and sub-split
    evidence and its rule dependencies; the summary states which rules stay
    armed on the same requests if the cluster is excluded (residual detection).
 4. **Explore** — the nitty-gritty workbench (raw request table, pivot explorer,

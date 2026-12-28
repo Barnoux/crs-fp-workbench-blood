@@ -143,6 +143,7 @@ in the WAF conf.</p>
         {% elif r.n_unrev %}<a class="badge l-unrev" href="{{ combo }}" title="{{ r.n_unrev | pc('alert') }} not yet judged — the drill-down is where the labeling lives">judge {{ r.n_unrev | num }} open</a>
         {% elif r.blocked_tp %}<span class="badge v-green" title="Blocked and judged true-positive — the WAF stopped a real attack, normal behavior">WAF stopped real attacks — done</span>
         {% else %}<span class="badge v-green" title="Fully judged — your judgments already carry it">done</span>{% endif %}
+        {% if r.open_elsewhere %}<br><span class="small">open alerts from other rules still sit on {{ r.open_elsewhere | pc('blocked request') }} here — <a href="/p/{{ project.id }}/req/{{ r.open_elsewhere_uid }}" title="This tuple is fully judged; these blocked requests still carry unreviewed CRS alerts from other rules">see the evidence</a></span>{% endif %}
       </td>
       <td class="mono"><a href="{{ combo }}" data-pv-kind="uri" data-pv-value="{{ r.uri }}" data-pv-href="{{ combo }}" data-pv-label="Drill into this combo" title="Click for the pivot menu (correlate this endpoint)">{{ r.uri }}</a><br>
         {% if r.target %}<span class="small">{{ r.target }}</span>{% else %}<span class="small"><i>(no variable)</i></span>{% endif %}</td>
@@ -153,7 +154,7 @@ in the WAF conf.</p>
         </div>
         <span class="small">{% if nfp %}FP {{ nfp | num }}{% endif %}{% if ntp %}{% if nfp %} · {% endif %}TP {{ ntp | num }}{% endif %}{% if nun %}{% if nfp or ntp %} · {% endif %}open {{ nun | num }}{% endif %}</span>
       </td>
-      <td class="num small">{{ r.reqs | num }} reqs<br>{% if r.blocked_unrev %}<span class="badge l-blocked" title="{{ r.blocked_unrev | num }} of these blocked requests still have unreviewed alerts">{{ alert() }} {{ r.blocked | num }} blk ({{ r.blocked_unrev | num }} unrev)</span>{% elif r.blocked %}{{ r.blocked | num }} blocked{% else %}0 blocked{% endif %}</td>
+      <td class="num small">{{ r.reqs | num }} reqs<br>{% if r.blocked_unrev %}<span class="badge l-blocked" title="{{ r.blocked_unrev | num }} of these blocked requests still have unreviewed alerts from this tuple">{{ alert() }} {{ r.blocked | num }} blk ({{ r.blocked_unrev | num }} unrev)</span>{% elif r.blocked %}{{ r.blocked | num }} blocked{% else %}0 blocked{% endif %}</td>
       <td class="num">{{ r.mass | num }}</td>
       <td class="small">{% for rid, n in r.rules[:6] %}<a href="/p/{{ project.id }}/cluster/{{ rid }}">{{ rid }}</a>{% if n > 1 %} <span class="badge pl">×{{ n }}</span>{% endif %}{{ ", " if not loop.last }}{% endfor %}{% if r.rules | length > 6 %} +{{ r.rules | length - 6 }} more{% endif %}</td>
       <td>
