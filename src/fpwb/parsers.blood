@@ -257,19 +257,40 @@ pub const DATA_KV_PATTERN: str = r#"^([A-Z_]+(?::[^\s=]+)?)=(.*)\z"#
 
 pub const TAG_PATTERN: str = r#"\[tag "([^"]+)"\]"#
 
-fn target_from_msg(msgtext: str, data: str) -> str {
-    let at = regex.Matcher.compile(TARGET_AT_PATTERN, regex.CompileOptions {}) catch { _ => return "" }
-    match at.captures(msgtext) {
+/// Precompiled alert-line matchers — the Blood equivalent of the Python
+/// module-level compiled regexes. Compile once per batch, not once per line.
+pub struct AlertCtx {
+    alert: regex.Matcher
+    tag: regex.Matcher
+    target_at: regex.Matcher
+    target_in: regex.Matcher
+    target_data: regex.Matcher
+    data_matched: regex.Matcher
+    data_kv: regex.Matcher
+}
+
+pub fn alert_ctx() -> AlertCtx fails { regex.Refused } {
+    AlertCtx {
+        alert: regex.Matcher.compile(ALERT_PATTERN, regex.CompileOptions {})?,
+        tag: regex.Matcher.compile(TAG_PATTERN, regex.CompileOptions {})?,
+        target_at: regex.Matcher.compile(TARGET_AT_PATTERN, regex.CompileOptions {})?,
+        target_in: regex.Matcher.compile(TARGET_IN_PATTERN, regex.CompileOptions {})?,
+        target_data: regex.Matcher.compile(TARGET_DATA_PATTERN, regex.CompileOptions {})?,
+        data_matched: regex.Matcher.compile(DATA_MATCHED_PATTERN, regex.CompileOptions {})?,
+        data_kv: regex.Matcher.compile(DATA_KV_PATTERN, regex.CompileOptions {})?,
+    }
+}
+
+fn target_from_msg(ctx: AlertCtx, msgtext: str, data: str) -> str {
+    match ctx.target_at.captures(msgtext) {
         .Some(caps) => return group_str(caps, msgtext, 1u64) ?? "",
         .None => { }
     }
-    let in_re = regex.Matcher.compile(TARGET_IN_PATTERN, regex.CompileOptions {}) catch { _ => return "" }
-    match in_re.captures(msgtext) {
+    match ctx.target_in.captures(msgtext) {
         .Some(caps) => return group_str(caps, msgtext, 1u64) ?? "",
         .None => { }
     }
-    let data_re = regex.Matcher.compile(TARGET_DATA_PATTERN, regex.CompileOptions {}) catch { _ => return "" }
-    match data_re.captures(data) {
+    match ctx.target_data.captures(data) {
         .Some(caps) => group_str(caps, data, 1u64) ?? "",
         .None => "",
     }
@@ -367,11 +388,10 @@ fn recover_bare_match(move matched_value: str, uri: str) -> (str, Option<str>, s
 /// - "ARGS:x=<value>" key-value form
 /// A non-empty `target` (from the alert message text) wins over the
 /// data-derived one, except in the key-value form.
-fn match_evidence(data: str, uri: str, target: str) -> (str, Option<str>, Option<str>) {
+fn match_evidence(ctx: AlertCtx, data: str, uri: str, target: str) -> (str, Option<str>, Option<str>) {
     if data.starts_with("Matched Data: ") {
         let rest: str = data["Matched Data: ".len()..data.len()].clone()
-        let dm = regex.Matcher.compile(DATA_MATCHED_PATTERN, regex.CompileOptions {}) catch { _ => return (target.clone(), .Some(rest.clone()), .None) }
-        match dm.captures(rest) {
+        match ctx.data_matched.captures(rest) {
             .Some(caps) => {
                 let mv: str = group_str(caps, rest, 1u64) ?? ""
                 let dtgt: str = group_str(caps, rest, 2u64) ?? ""
@@ -388,7 +408,7 @@ fn match_evidence(data: str, uri: str, target: str) -> (str, Option<str>, Option
             }
         }
     }
-    let km = regex.Matcher.compile(DATA_KV_PATTERN, regex.CompileOptions {}) catch { _ => return (target.clone(), .None, .None) }
+    let km = ctx.data_kv
     match km.captures(data) {
         .Some(caps) => {
             let tgt: str = group_str(caps, data, 1u64) ?? ""
@@ -408,12 +428,18 @@ fn match_evidence(data: str, uri: str, target: str) -> (str, Option<str>, Option
 
 /// Parse one ModSecurity alert line from the error log.
 pub fn parse_error_line(line: str) -> Option<AlertRecord> {
+    let ctx = alert_ctx() catch { _ => return .None }
+    parse_error_line_ctx(ctx, line)
+}
+
+/// Context-sharing variant used by the batch ingest path (one compile per
+/// file instead of one per line).
+pub fn parse_error_line_ctx(ctx: AlertCtx, line: str) -> Option<AlertRecord> {
     let line: str = line.trim()
     if !line.contains("ModSecurity: Warning") {
         return .None
     }
-    let m = regex.Matcher.compile(ALERT_PATTERN, regex.CompileOptions {}) catch { _ => return .None }
-    let caps = m.captures(line) ?? return .None
+    let caps = ctx.alert.captures(line) ?? return .None
     let msgtext: str = group_str(caps, line, 1u64) ?? ""
     let rid: str = group_str(caps, line, 2u64) ?? ""
     let msg: str = group_str(caps, line, 3u64) ?? ""
@@ -422,12 +448,11 @@ pub fn parse_error_line(line: str) -> Option<AlertRecord> {
     let uri: str = group_str(caps, line, 6u64) ?? ""
     let uid: str = group_str(caps, line, 7u64) ?? ""
 
-    let msg_target: str = target_from_msg(msgtext, data)
-    let (target, matched_value, full_value) = match_evidence(data, uri, msg_target)
+    let msg_target: str = target_from_msg(ctx, msgtext, data)
+    let (target, matched_value, full_value) = match_evidence(ctx, data, uri, msg_target)
 
-    let tag_re = regex.Matcher.compile(TAG_PATTERN, regex.CompileOptions {}) catch { _ => return .None }
     let tags: Vec<str> = Vec.new<str>()
-    let spans = regex.find_all(tag_re, line)
+    let spans = regex.find_all(ctx.tag, line)
     for i in 0..spans.len() {
         let span = spans[i]
         tags.push(line[span.lo + 6..span.hi - 2].clone())
@@ -538,5 +563,148 @@ pub fn body_from_data(data: str) -> Option<str> {
         .Some(data["REQUEST_BODY=".len()..data.len()].clone())
     } else {
         .None
+    }
+}
+
+// ------------------------------------------------------------------ ingest
+
+/// One ingest's outcome: parsed records plus verification facts.
+pub struct IngestResult {
+    requests: Vec<AccessRecord> = Vec.new<AccessRecord>()
+    alerts: Vec<AlertRecord> = Vec.new<AlertRecord>()
+    skipped_access: i64 = 0
+    skipped_error: i64 = 0
+    /// requests whose reconstructed score != the logged score
+    mismatch_uids: Vec<str> = Vec.new<str>()
+    /// caddy: requests with an independent 980170 score
+    verified_requests: i64 = 0
+    /// caddy: uri / time / unjoined / filtered counts
+    join_stats: Map<str, i64> = Map.new<str, i64>()
+}
+
+/// The verification facts shown after ingest (Python: a dict; here a struct
+/// with the join stats kept as a map).
+pub struct VerificationSummary {
+    requests: i64
+    alerts: i64
+    checked: i64
+    mismatches: i64
+    mass_requests: i64
+    mass_alerts: i64
+    independent_checked: i64
+    join_stats: Map<str, i64>
+}
+
+pub fn IngestResult.verification_summary(res: IngestResult) -> VerificationSummary {
+    let alerts_by_uid: Map<str, i64> = Map.new<str, i64>()
+    for a in res.alerts {
+        let old: i64 = alerts_by_uid.lookup(a.unique_id) ?? 0i64
+        alerts_by_uid.insert(a.unique_id.clone(), old + a.points())
+    }
+    let checked: i64 = 0
+    let mismatches: i64 = 0
+    for r in res.requests {
+        let sin: i64 = match r.score_in {
+            .Some(v) => v,
+            .None => continue,
+        }
+        checked = checked + 1
+        let pts: i64 = alerts_by_uid.lookup(r.unique_id) ?? 0i64
+        if pts != sin {
+            mismatches = mismatches + 1
+        }
+    }
+    let mass_req: i64 = 0
+    for r in res.requests {
+        mass_req = mass_req + (r.score_in ?? 0i64)
+    }
+    let mass_alert: i64 = 0
+    for a in res.alerts {
+        mass_alert = mass_alert + a.points()
+    }
+    VerificationSummary {
+        requests: res.requests.len().to_i64(),
+        alerts: res.alerts.len().to_i64(),
+        checked,
+        mismatches,
+        mass_requests: mass_req,
+        mass_alerts: mass_alert,
+        independent_checked: res.verified_requests,
+        join_stats: res.join_stats.clone(),
+    }
+}
+
+/// Per-uid sum of alert severity points (the score reconstruction).
+pub fn alert_points_by_uid(alerts: Vec<AlertRecord>) -> Map<str, i64> {
+    let by_uid: Map<str, i64> = Map.new<str, i64>()
+    for a in alerts {
+        let old: i64 = by_uid.lookup(a.unique_id) ?? 0i64
+        by_uid.insert(a.unique_id.clone(), old + a.points())
+    }
+    by_uid
+}
+
+fn parse_access_log(text: str) -> (Vec<AccessRecord>, i64) {
+    let reqs: Vec<AccessRecord> = Vec.new<AccessRecord>()
+    let skipped: i64 = 0
+    for line in text.lines() {
+        match parse_access_line(line) {
+            .Some(rec) => reqs.push(rec),
+            .None => {
+                if !line.trim().is_empty() {
+                    skipped = skipped + 1
+                }
+            }
+        }
+    }
+    (reqs, skipped)
+}
+
+fn parse_error_log(ctx: AlertCtx, text: str) -> (Vec<AlertRecord>, i64) {
+    let alerts: Vec<AlertRecord> = Vec.new<AlertRecord>()
+    let skipped: i64 = 0
+    for line in text.lines() {
+        match parse_error_line_ctx(ctx, line) {
+            .Some(rec) => alerts.push(rec),
+            .None => {
+                if line.contains("ModSecurity: Warning") {
+                    skipped = skipped + 1
+                }
+            }
+        }
+    }
+    (alerts, skipped)
+}
+
+/// Ingest a netnea Apache access log + ModSecurity error log pair.
+///
+/// Verifies the reconstruction: per-request score == sum of alert points;
+/// mismatches land in `mismatch_uids`.
+pub fn ingest_netnea(access_text: str, error_text: str) -> IngestResult {
+    let (requests, skipped_access) = parse_access_log(access_text)
+    let (alerts, skipped_error) = match try alert_ctx() {
+        .Ok(ctx) => parse_error_log(ctx, error_text),
+        .Err(_) => (Vec.new<AlertRecord>(), 0i64),
+    }
+    let by_uid: Map<str, i64> = alert_points_by_uid(alerts)
+    let mismatch_uids: Vec<str> = Vec.new<str>()
+    for r in requests {
+        let sin: i64 = match r.score_in {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let pts: i64 = by_uid.lookup(r.unique_id) ?? 0i64
+        if pts != sin {
+            mismatch_uids.push(r.unique_id.clone())
+        }
+    }
+    IngestResult {
+        requests,
+        alerts,
+        skipped_access,
+        skipped_error,
+        mismatch_uids,
+        verified_requests: 0,
+        join_stats: Map.new<str, i64>(),
     }
 }

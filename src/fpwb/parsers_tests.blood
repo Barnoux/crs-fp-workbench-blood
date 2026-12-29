@@ -92,3 +92,88 @@ test "alert collection and param_name helpers" {
     assert b.collection() == "REQUEST_URI"
     assert b.param_name() == "REQUEST_URI"
 }
+
+test "malformed lines are rejected and counted" {
+    let res = ingest_netnea("bad access line\n\n", "ModSecurity: Warning. malformed\nordinary noise\n")
+    assert res.requests.is_empty()
+    assert res.alerts.is_empty()
+    assert res.skipped_access == 1i64
+    assert res.skipped_error == 1i64
+}
+
+/// Full-ingest acceptance against the tutorial-8 example logs (the same
+/// reference numbers as tests/test_parsers.py).
+test "ingest reconstructs the tutorial-8 reference numbers" {
+    provide { std.sys.Host } {
+        let access = std.sys.Fs.read_text("demo/tutorial-8-example-access.log")?
+        let error = std.sys.Fs.read_text("demo/tutorial-8-example-error.log")?
+        let res = ingest_netnea(access, error)
+        assert res.requests.len() == 10000u64
+        assert res.alerts.len() == 28313u64
+        let v = res.verification_summary()
+        assert v.mismatches == 0i64
+        assert v.mass_requests == 126065i64
+        assert v.mass_alerts == 126065i64
+        // the 5,014 zero-score requests carry no alert: the reconstruction
+        // default for them must be 0, never a mismatch
+        assert res.mismatch_uids.is_empty()
+
+        let rules: Map<i64, i64> = Map.new<i64, i64>()
+        for a in res.alerts {
+            let old: i64 = rules.lookup(a.rule_id) ?? 0i64
+            rules.insert(a.rule_id, old + 1i64)
+        }
+        assert (rules.lookup(920273i64) ?? 0i64) == 12961i64
+        assert (rules.lookup(942432i64) ?? 0i64) == 7277i64
+        assert (rules.lookup(942450i64) ?? 0i64) == 4646i64
+        assert (rules.lookup(921180i64) ?? 0i64) == 1171i64
+        assert (rules.lookup(942431i64) ?? 0i64) == 473i64
+        assert (rules.lookup(942190i64) ?? 0i64) == 304i64
+        assert (rules.lookup(942200i64) ?? 0i64) == 304i64
+        assert (rules.lookup(942260i64) ?? 0i64) == 304i64
+        assert (rules.lookup(942270i64) ?? 0i64) == 304i64
+        assert (rules.lookup(942480i64) ?? 0i64) == 304i64
+        assert (rules.lookup(942100i64) ?? 0i64) == 152i64
+        assert (rules.lookup(932160i64) ?? 0i64) == 113i64
+
+        let dist: Map<i64, i64> = Map.new<i64, i64>()
+        for r in res.requests {
+            let key: i64 = r.score_in ?? 0i64
+            let old: i64 = dist.lookup(key) ?? 0i64
+            dist.insert(key, old + 1i64)
+        }
+        assert (dist.lookup(0i64) ?? 0i64) == 5014i64
+        assert (dist.lookup(5i64) ?? 0i64) == 3562i64
+        assert (dist.lookup(8i64) ?? 0i64) == 1i64
+        assert (dist.lookup(10i64) ?? 0i64) == 2i64
+        assert (dist.lookup(20i64) ?? 0i64) == 41i64
+        assert (dist.lookup(24i64) ?? 0i64) == 50i64
+        assert (dist.lookup(30i64) ?? 0i64) == 76i64
+        assert (dist.lookup(35i64) ?? 0i64) == 76i64
+        assert (dist.lookup(37i64) ?? 0i64) == 5i64
+        assert (dist.lookup(74i64) ?? 0i64) == 388i64
+        assert (dist.lookup(78i64) ?? 0i64) == 76i64
+        assert (dist.lookup(79i64) ?? 0i64) == 1i64
+        assert (dist.lookup(93i64) ?? 0i64) == 701i64
+        assert (dist.lookup(144i64) ?? 0i64) == 1i64
+        assert (dist.lookup(171i64) ?? 0i64) == 6i64
+    }
+}
+
+/// The demo logs are CRLF; .lines() handling of \r must not corrupt tokens.
+test "CRLF line endings parse identically" {
+    let access: str = "127.0.0.1 - - [2021-07-05 13:42:54.117618] \"GET /drupal/index.php HTTP/1.1\" 404 196 \"-\" \"curl (local test)\" \"-\" 40208 localhost 127.0.0.1 80 - - + \"-\" YOLwPjVthd6oCpPp2VVvSQAAAAU - - 276 397 -% 5385 3532 78 642 0-0-0-0 0-0-0-0 0 0\r\n127.0.0.1 - - [2021-07-05 13:42:54.135583] \"GET /drupal/core/install.php HTTP/1.1\" 404 196 \"-\" \"curl (local test)\" \"-\" 40210 localhost 127.0.0.1 80 - - + \"-\" YOLwPjVthd6oCpPp2VVvSQAAAAV - - 277 397 -% 5386 3533 79 643 0-0-0-0 0-0-0-0 0 0\r\n"
+    let error: str = "[x] ModSecurity: Warning. detected SQLi using libinjection with fingerprint 'UEkn'. [file \"/x/REQUEST-942-APPLICATION-ATTACK-SQLI.conf\"] [line \"128\"] [id \"942100\"] [msg \"SQL Injection Attack Detected via libinjection\"] [data \"Matched Data: UEkn found within ARGS:keys: union select from users\"] [severity \"CRITICAL\"] [ver \"OWASP_CRS/3.3.0\"] [tag \"attack-sqli\"] [tag \"paranoia-level/1\"] [uri \"/drupal/index.php/search/node\"] [unique_id \"ABCDEF\"]\r\n"
+    let res = ingest_netnea(access, error)
+    assert res.requests.len() == 2u64
+    assert res.alerts.len() == 1u64
+    assert res.skipped_access == 0i64
+    assert res.skipped_error == 0i64
+    let r0 = res.requests[0]
+    assert r0.unique_id == "YOLwPjVthd6oCpPp2VVvSQAAAAU"
+    assert (r0.score_in ?? -1i64) == 0i64
+    let a0 = res.alerts[0]
+    assert a0.unique_id == "ABCDEF"
+    assert a0.target == "ARGS:keys"
+    assert res.mismatch_uids.is_empty()
+}
