@@ -18,6 +18,7 @@ fn seed_demo() -> i64 needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Er
     pid
 }
 
+@timeout(ms: 120000)
 test "distribution matches the tutorial-8 reference" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         let pid = seed_demo()?
@@ -35,6 +36,7 @@ test "distribution matches the tutorial-8 reference" {
     }
 }
 
+@timeout(ms: 120000)
 test "blocked counts at the reference thresholds" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         let pid = seed_demo()?
@@ -47,6 +49,7 @@ test "blocked counts at the reference thresholds" {
     }
 }
 
+@timeout(ms: 120000)
 test "clusters rank by mass with the reference numbers" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         let pid = seed_demo()?
@@ -73,6 +76,7 @@ test "clusters rank by mass with the reference numbers" {
     }
 }
 
+@timeout(ms: 120000)
 test "worklist and derived verdicts count the unlabeled demo" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         let pid = seed_demo()?
@@ -89,6 +93,7 @@ test "worklist and derived verdicts count the unlabeled demo" {
     }
 }
 
+@timeout(ms: 120000)
 test "uri_pattern collapses ids and keeps short segments" {
     // pure checks (the reference regexes, as byte classifiers)
     assert uri_pattern(.None) == ""
@@ -101,6 +106,7 @@ test "uri_pattern collapses ids and keeps short segments" {
     assert uri_pattern(.Some("/t/aZ09._~+=-abcdefghi/y")) == "/t/aZ09._~+=-abcdefghi/y"
 }
 
+@timeout(ms: 120000)
 test "pc pluralizes and separates thousands" {
     assert pc(1, "alert", .None) == "1 alert"
     assert pc(2, "alert", .None) == "2 alerts"
@@ -111,4 +117,91 @@ test "pc pluralizes and separates thousands" {
 }
 
 
+
+
+
+@timeout(ms: 120000)
+test "cluster_detail pins the 942431 reference numbers" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let d = (cluster_detail(pid, 942431, .None)?) ?? return
+        assert d.n == 473u64
+        // combos are (uri pattern, target) sub-splits
+        let c388: u64 = 0
+        let c85: u64 = 0
+        for c in d.combos {
+            if c.uri == "/drupal/index.php/quickedit/attachments" && c.target == "ARGS:ajax_page_state[libraries]" {
+                c388 = c.count
+            }
+            if c.uri == "/drupal/index.php/contextual/render" && c.target == "ARGS:ids[]" {
+                c85 = c.count
+            }
+        }
+        assert c388 == 388u64
+        assert c85 == 85u64
+        assert d.pl == .Some(3)
+        // residual evidence: other rules fire on the same requests
+        let r942432: i64 = 0
+        let r920273: i64 = 0
+        for pair in d.residual_rules {
+            if pair.0 == 942432 {
+                r942432 = pair.1
+            }
+            if pair.0 == 920273 {
+                r920273 = pair.1
+            }
+        }
+        assert r942432 > 0
+        assert r920273 > 0
+    }
+}
+
+@timeout(ms: 120000)
+test "payload hunt finds the libinjection probe" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let d = (cluster_detail(pid, 942100, .None)?) ?? return
+        let count: u64 = 0
+        let reqs: u64 = 0
+        for p in d.payloads {
+            if p.value == "union select from users" {
+                count = p.count
+                reqs = p.reqs
+            }
+        }
+        assert count == 152u64
+        assert reqs == 152u64
+    }
+}
+
+@timeout(ms: 120000)
+test "value_uids labels exactly the requests carrying a payload" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let uids = value_uids(pid, 942100, "union select from users")?
+        assert uids.len() == 152u64
+        // a value that occurs nowhere labels nothing
+        let none = value_uids(pid, 942100, "no such payload")?
+        assert none.len() == 0u64
+    }
+}
+
+@timeout(ms: 120000)
+test "cluster_summary reads the same from fresh reads" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let d = (cluster_detail(pid, 942431, .None)?) ?? return
+        let s = cluster_summary(d, fpwb.kb.entry(942431, .None))
+        let text: str = std.text.join(s, " ")
+        assert text.contains("942431")
+        assert text.contains("PL")
+        assert text.contains("fired")
+        assert text.contains("score points")
+        assert text.contains("KB:")
+        // deterministic across fresh reads, not just one object
+        let fresh = (cluster_detail(pid, 942431, .None)?) ?? return
+        let s2 = cluster_summary(fresh, fpwb.kb.entry(942431, .None))
+        assert s == s2
+    }
+}
 

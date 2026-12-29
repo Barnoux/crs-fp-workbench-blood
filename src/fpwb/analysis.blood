@@ -657,3 +657,909 @@ pub fn label_summary(pid: i64) -> LabelSummary needs { sql.Db } fails { sql.Erro
     s.no_alerts += ((total - derived.len().to_i64()).to_u64())
     s
 }
+
+// ------------------------------------------------------- cluster machinery
+
+/// One cluster's hunt-table scan. Flat counters and (key, uid) sets
+/// throughout: a Map<K, Set<V>> accumulator would clone the set on every
+/// update (O(alerts x set size)); a flat Set<(key, uid)> inserts in
+/// place and its insert() bool drives the distinct count.
+priv struct Scan {
+    uris: Map<str, i64>
+    uri_first: Map<str, u64>
+    targets: Map<str, i64>
+    target_first: Map<str, u64>
+    payloads: Map<str, i64>
+    payload_first: Map<str, u64>
+    /// (value, uid) — distinct request count per value
+    payload_uids: Set<(str, str)>
+    payload_reqs: Map<str, i64>
+    /// first-seen sample request ids, capped at SAMPLE_REQUESTS
+    payload_samples: Map<str, Vec<str>>
+    /// (value, label) -> alert count
+    payload_labels: Map<(str, str), i64>
+    /// (value, param name) — ARGS:/ARGS_NAMES: targets carrying the value
+    payload_params: Set<(str, str)>
+    /// (body-string value, param inside that body)
+    payload_body_params: Set<(str, str)>
+    /// (uri pattern, target) -> alert count
+    combos: Map<(str, str), i64>
+    combo_first: Map<(str, str), u64>
+    combo_uids: Set<(str, str, str)>
+    combo_reqs: Map<(str, str), i64>
+    combo_labels: Map<(str, str, str), i64>
+    /// (pattern, target, literal uri)
+    combo_exact_uris: Set<(str, str, str)>
+    combo_body_params: Set<(str, str, str)>
+    /// literal (uri, target) pairs
+    exact_combos: Set<(str, str)>
+    uids: Set<str>
+    mass: i64
+}
+
+/// Parameter names inside a REQUEST_BODY alert's urlencoded body.
+priv fn body_param_names(a: fpwb.db.Alert) -> Set<str> {
+    let out: Set<str> = Set.new<str>()
+    let body: str = match a.full_value {
+        .Some(v) => v.clone(),
+        .None => (a.matched_value ?? "").clone(),
+    }
+    if body.is_empty() {
+        return out
+    }
+    for pair in fpwb.parsers.parse_urlencoded(body) {
+        let _ = out.insert(pair.first.clone())
+    }
+    out
+}
+
+/// The alert's judgment label, normalized: FP / TP / "unreviewed"
+/// (anything else still owes judgment).
+priv fn label_of(a: fpwb.db.Alert) -> str {
+    let lab: Option<str> = a.label.clone()
+    if lab == .Some(FP) {
+        return FP
+    }
+    if lab == .Some(TP) {
+        return TP
+    }
+    "unreviewed"
+}
+
+/// Counter.most_common(): count desc, first-seen order for ties.
+priv fn most_common_str(counter: Map<str, i64>, first: Map<str, u64>) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64, u64)> = Vec.new<(str, i64, u64)>()
+    for pair in counter.entries() {
+        out.push((pair.0.clone(), pair.1, (first.lookup(pair.0) ?? 0u64)))
+    }
+    out.sort_by { a, b =>
+        if a.1 > b.1 {
+            std.Ordering.Less
+        } else {
+            if a.1 < b.1 {
+                std.Ordering.Greater
+            } else {
+                if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    let rows: Vec<(str, i64)> = Vec.new<(str, i64)>()
+    for e in out {
+        rows.push((e.0.clone(), e.1))
+    }
+    rows
+}
+
+/// The value a payload row keys on (None when the alert kept no value).
+priv fn alert_value(a: fpwb.db.Alert) -> Option<str> {
+    match a.full_value {
+        .Some(v) => .Some(v.clone()),
+        .None => match a.matched_value {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        },
+    }
+}
+
+/// One pass over a cluster's alerts: the hunt tables.
+///
+/// Combos are (uri pattern, target) sub-splits; combo_exact_uris keeps
+/// the literal URIs each pattern row covers (TPs can hide in there)
+/// and exact_combos the literal (uri, target) pairs the ladder's
+/// per-combo exclusions need; payload_params records which parameter
+/// names carry each value.
+priv fn cluster_scan(alerts: Vec<fpwb.db.Alert>) -> Scan {
+    let s: Scan = Scan {
+        uris: Map.new<str, i64>(),
+        uri_first: Map.new<str, u64>(),
+        targets: Map.new<str, i64>(),
+        target_first: Map.new<str, u64>(),
+        payloads: Map.new<str, i64>(),
+        payload_first: Map.new<str, u64>(),
+        payload_uids: Set.new<(str, str)>(),
+        payload_reqs: Map.new<str, i64>(),
+        payload_samples: Map.new<str, Vec<str>>(),
+        payload_labels: Map.new<(str, str), i64>(),
+        payload_params: Set.new<(str, str)>(),
+        payload_body_params: Set.new<(str, str)>(),
+        combos: Map.new<(str, str), i64>(),
+        combo_first: Map.new<(str, str), u64>(),
+        combo_uids: Set.new<(str, str, str)>(),
+        combo_reqs: Map.new<(str, str), i64>(),
+        combo_labels: Map.new<(str, str, str), i64>(),
+        combo_exact_uris: Set.new<(str, str, str)>(),
+        combo_body_params: Set.new<(str, str, str)>(),
+        exact_combos: Set.new<(str, str)>(),
+        uids: Set.new<str>(),
+        mass: 0,
+    }
+    for i in 0..alerts.len() {
+        let a: fpwb.db.Alert = alerts[i]
+        let uid: str = a.unique_id.clone()
+        let target: str = (a.target ?? "").clone()
+        let uri: str = a.uri.clone()
+        let pattern: str = uri_pattern(.Some(uri.clone()))
+        let key: (str, str) = (pattern.clone(), target.clone())
+        let lab: str = label_of(a)
+
+        // uri / target / combo counters (first-seen index for ties)
+        if !s.uris.contains(uri) {
+            s.uri_first.insert(uri.clone(), i)
+        }
+        s.uris.insert(uri.clone(), ((s.uris.lookup(uri) ?? 0) + 1))
+        if !s.targets.contains(target) {
+            s.target_first.insert(target.clone(), i)
+        }
+        s.targets.insert(target.clone(), ((s.targets.lookup(target) ?? 0) + 1))
+        if !s.combos.contains(key) {
+            s.combo_first.insert(key.clone(), i)
+        }
+        s.combos.insert(key.clone(), ((s.combos.lookup(key) ?? 0) + 1))
+        s.combo_labels.insert((pattern.clone(), target.clone(), lab.clone()),
+            ((s.combo_labels.lookup((pattern.clone(), target.clone(), lab.clone())) ?? 0) + 1))
+        let _ = s.combo_exact_uris.insert((pattern.clone(), target.clone(), uri.clone()))
+        let _ = s.exact_combos.insert((uri.clone(), target.clone()))
+        if s.combo_uids.insert((pattern.clone(), target.clone(), uid.clone())) {
+            s.combo_reqs.insert(key.clone(), ((s.combo_reqs.lookup(key) ?? 0) + 1))
+        }
+        if target == "REQUEST_BODY" {
+            // a body target carries its parameters inside the value itself —
+            // the hunt can say which ones, instead of "no parameter evidence"
+            for name in body_param_names(a).items_view() {
+                let _ = s.combo_body_params.insert((pattern.clone(), target.clone(), name.clone()))
+            }
+        }
+
+        // payload hunt
+        let val: Option<str> = alert_value(a)
+        if val is .Some(v) {
+            let vc: str = v
+            if !s.payloads.contains(vc) {
+                s.payload_first.insert(vc.clone(), i)
+            }
+            s.payloads.insert(vc.clone(), ((s.payloads.lookup(vc) ?? 0) + 1))
+            s.payload_labels.insert((vc.clone(), lab.clone()),
+                ((s.payload_labels.lookup((vc.clone(), lab.clone())) ?? 0) + 1))
+            if s.payload_uids.insert((vc.clone(), uid.clone())) {
+                s.payload_reqs.insert(vc.clone(), ((s.payload_reqs.lookup(vc) ?? 0) + 1))
+                // sample requests in first-seen order, capped — the hunt
+                // row links straight into real evidence
+                let samples: Vec<str> = s.payload_samples.lookup(vc) ?? Vec.new<str>()
+                if samples.len() < SAMPLE_REQUESTS {
+                    samples.push(uid.clone())
+                    s.payload_samples.insert(vc.clone(), samples)
+                }
+            }
+            if target.starts_with("ARGS:") || target.starts_with("ARGS_NAMES:") {
+                let parts: Vec<str> = target.split(":")
+                if parts.len() > 1u64 {
+                    let _ = s.payload_params.insert((vc.clone(), parts[1].clone()))
+                }
+            } else {
+                if target == "REQUEST_BODY" {
+                    for name in body_param_names(a).items_view() {
+                        let _ = s.payload_body_params.insert((vc.clone(), name.clone()))
+                    }
+                }
+            }
+        }
+
+        let _ = s.uids.insert(uid)
+        s.mass += a.points
+    }
+    s
+}
+
+/// Cross-rule occurrences (the "relate" view) for payloads and combos:
+/// the same payload / (uri, target) under OTHER rules. Also counts each
+/// pattern's OPEN alerts (unreviewed) in the same pass — the remainder
+/// a narrow cluster label leaves behind, shown next to the pattern badge
+/// with the fill action.
+priv struct CrossRule {
+    /// (value, rule) -> alert count under that rule
+    payload_rules: Map<(str, i64), i64>
+    payload_rule_first: Map<(str, i64), u64>
+    payload_open: Map<str, i64>
+    payload_uid_count: Map<str, i64>
+    payload_uids: Set<(str, str)>
+    /// (pattern<TAB>target, rule) -> alert count
+    combo_rules: Map<(str, i64), i64>
+    combo_rule_first: Map<(str, i64), u64>
+    combo_open: Map<str, i64>
+    combo_uid_count: Map<str, i64>
+    combo_uids: Set<(str, str)>
+}
+
+priv fn cross_rule_occurrences(project_alerts: Vec<fpwb.db.Alert>,
+                               payload_keys: Set<str>,
+                               combo_keys: Set<(str, str)>) -> CrossRule {
+    let x: CrossRule = CrossRule {
+        payload_rules: Map.new<(str, i64), i64>(),
+        payload_rule_first: Map.new<(str, i64), u64>(),
+        payload_open: Map.new<str, i64>(),
+        payload_uid_count: Map.new<str, i64>(),
+        payload_uids: Set.new<(str, str)>(),
+        combo_rules: Map.new<(str, i64), i64>(),
+        combo_rule_first: Map.new<(str, i64), u64>(),
+        combo_open: Map.new<str, i64>(),
+        combo_uid_count: Map.new<str, i64>(),
+        combo_uids: Set.new<(str, str)>(),
+    }
+    for i in 0..project_alerts.len() {
+        let a: fpwb.db.Alert = project_alerts[i]
+        let uid: str = a.unique_id.clone()
+        let val: Option<str> = alert_value(a)
+        if val is .Some(v) {
+            let vc: str = v
+            if payload_keys.contains(vc) {
+                let rk: (str, i64) = (vc.clone(), a.rule_id)
+                if !x.payload_rules.contains(rk) {
+                    x.payload_rule_first.insert(rk.clone(), i)
+                }
+                x.payload_rules.insert(rk.clone(), ((x.payload_rules.lookup(rk) ?? 0) + 1))
+                if x.payload_uids.insert((vc.clone(), uid.clone())) {
+                    x.payload_uid_count.insert(vc.clone(), ((x.payload_uid_count.lookup(vc) ?? 0) + 1))
+                }
+                let lab: Option<str> = a.label.clone()
+                if lab != .Some(FP) && lab != .Some(TP) {
+                    x.payload_open.insert(vc.clone(), ((x.payload_open.lookup(vc) ?? 0) + 1))
+                }
+            }
+        }
+        let ck: (str, str) = (uri_pattern(.Some(a.uri.clone())), (a.target ?? "").clone())
+        if combo_keys.contains(ck) {
+            let cks: str = "${ck.0}\t${ck.1}"
+            let rk: (str, i64) = (cks.clone(), a.rule_id)
+            if !x.combo_rules.contains(rk) {
+                x.combo_rule_first.insert(rk.clone(), i)
+            }
+            x.combo_rules.insert(rk.clone(), ((x.combo_rules.lookup(rk) ?? 0) + 1))
+            if x.combo_uids.insert((cks.clone(), uid.clone())) {
+                x.combo_uid_count.insert(cks.clone(), ((x.combo_uid_count.lookup(cks) ?? 0) + 1))
+            }
+            let lab: Option<str> = a.label.clone()
+            if lab != .Some(FP) && lab != .Some(TP) {
+                x.combo_open.insert(cks.clone(), ((x.combo_open.lookup(cks) ?? 0) + 1))
+            }
+        }
+    }
+    x
+}
+
+/// The other rules that also fired on a payload/combo key, most-common
+/// order (count desc, first-seen ties) minus the cluster's own rule.
+priv fn other_rules(rules: Map<(str, i64), i64>, first: Map<(str, i64), u64>,
+                    key: str, rule_id: i64) -> Vec<i64> {
+    let entries: Vec<(i64, i64, u64)> = Vec.new<(i64, i64, u64)>()
+    for pair in rules.entries() {
+        if pair.0.0 == key {
+            if pair.0.1 != rule_id {
+                entries.push((pair.0.1, pair.1, (first.lookup(pair.0) ?? 0u64)))
+            }
+        }
+    }
+    entries.sort_by { a, b =>
+        if a.1 > b.1 {
+            std.Ordering.Less
+        } else {
+            if a.1 < b.1 {
+                std.Ordering.Greater
+            } else {
+                if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    let out: Vec<i64> = Vec.new<i64>()
+    for e in entries {
+        out.push(e.0)
+    }
+    out
+}
+
+/// Live verdict patterns of the project keyed (kind, value) — the
+/// judgment ladder the cluster page decorates its rows with.
+priv fn known_verdicts(pid: i64) -> Map<(str, str), fpwb.db.Verdict>
+needs { sql.Db } fails { sql.Error } {
+    let known: Map<(str, str), fpwb.db.Verdict> = Map.new<(str, str), fpwb.db.Verdict>()
+    for v in fpwb.db.verdicts(pid)? {
+        known.insert((v.kind.clone(), (v.value ?? "").clone()), v.clone())
+    }
+    known
+}
+
+/// The label counts of one key from a flat (key..., label) counter.
+priv fn labels_of(counter: Map<(str, str), i64>, key: str) -> Vec<(str, u64)> {
+    let rows: Vec<(str, i64, u64)> = Vec.new<(str, i64, u64)>()
+    let first_seen: Map<str, u64> = Map.new<str, u64>()
+    for pair in counter.entries() {
+        if pair.0.0 == key {
+            if !first_seen.contains(pair.0.1) {
+                first_seen.insert(pair.0.1.clone(), rows.len())
+            }
+            rows.push((pair.0.1.clone(), pair.1, (first_seen.lookup(pair.0.1) ?? 0u64)))
+        }
+    }
+    rows.sort_by { a, b =>
+        if a.1 > b.1 {
+            std.Ordering.Less
+        } else {
+            if a.1 < b.1 {
+                std.Ordering.Greater
+            } else {
+                if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    let out: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    for r in rows {
+        out.push((r.0.clone(), r.1.to_u64()))
+    }
+    out
+}
+
+/// Sorted param names recorded for one payload value.
+priv fn params_of(pairs: Set<(str, str)>, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for pair in pairs.items_view() {
+        if pair.0 == key {
+            out.push(pair.1.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Sorted param names recorded for one combo key (pattern, target).
+priv fn combo_params_of(pairs: Set<(str, str, str)>, pat: str, tgt: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for pair in pairs.items_view() {
+        if pair.0 == pat && pair.1 == tgt {
+            out.push(pair.2.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+/// One payload hunt row (the cluster page's payload table).
+pub struct PayloadRow {
+    pub value: str
+    pub count: u64
+    pub reqs: u64
+    pub labels: Vec<(str, u64)>
+    pub verdict: Option<fpwb.db.Verdict> = .None
+    pub verdict_open: u64
+    pub x_reqs: u64
+    pub x_rules: Vec<i64>
+    /// a payload value that IS a parameter name (ARGS_NAMES name echo):
+    /// the analyst's judgment is about the PARAMETER — offer param scope
+    pub is_param: bool
+    /// which parameter(s) carry this value (e.g. 'node/8' is carried by
+    /// entities[] — makes parameter-scope confirmations self-explanatory)
+    pub params: Vec<str>
+    /// a REQUEST_BODY value: the parameters inside the body itself —
+    /// never "no parameter evidence"; the body target carries them
+    pub body_params: Vec<str>
+    /// a TX:paramcounter_ARGS_NAMES:<name> value: the repetition
+    /// counter ABOUT that parameter — relate the two, so a param
+    /// verdict can be offered as the counter's obvious judgment
+    pub tx_param: Option<str> = .None
+    pub tx_param_verdict: Option<fpwb.db.Verdict> = .None
+    /// sample requests where THIS rule fired with THIS payload —
+    /// the row pivots straight into evidence
+    pub samples: Vec<str>
+}
+
+/// One (URI pattern, target) sub-split row (the ladder's granularity).
+pub struct ComboRow {
+    pub uri: str
+    pub target: str
+    pub count: u64
+    pub reqs: u64
+    pub labels: Vec<(str, u64)>
+    pub verdict: Option<fpwb.db.Verdict> = .None
+    pub verdict_open: u64
+    pub x_reqs: u64
+    pub x_rules: Vec<i64>
+    /// a pattern row covers N literal URIs — the dropdown lists them
+    pub n_uris: u64
+    pub uri_examples: Vec<str>
+    pub uri_list: Vec<str>
+    /// body-target rows: which parameters the body carries, and which
+    /// of those already have a live param verdict — those verdicts
+    /// (ARGS:/ARGS_NAMES: scope) never reach REQUEST_BODY alerts, so
+    /// the combo label is the move that covers them
+    pub body_params: Vec<str>
+    pub covered_body_params: Vec<str>
+}
+
+/// Cluster facts + payload hunt + sub-splits + residual evidence.
+pub struct ClusterDetail {
+    pub rule_id: i64
+    pub msg: str
+    pub pl: Option<i64> = .None
+    pub attack_class: Option<str> = .None
+    pub tags: Vec<str>
+    pub severity: Option<str> = .None
+    pub n: u64
+    pub mass: i64
+    pub reqs: u64
+    pub n_fp: u64
+    pub n_tp: u64
+    pub n_unreviewed: u64
+    pub mass_fp: i64
+    pub n_unique_matches: u64
+    pub n_duplicate_alerts: u64
+    pub uids: Set<str>
+    /// most_common order: (uri, alert count)
+    pub uris: Vec<(str, i64)>
+    pub targets: Vec<(str, i64)>
+    pub payloads: Vec<PayloadRow>
+    pub combos: Vec<ComboRow>
+    /// (pattern, target) tuples of the sub-splits
+    pub combo_keys: Set<(str, str)>
+    /// literal URIs: what per-combo exclusions would really cost
+    pub n_exact_combos: u64
+    pub exact_combos: Vec<(str, str)>
+    /// (rule_id, alerts on the affected requests), most-common order
+    pub residual_rules: Vec<(i64, i64)>
+}
+
+/// Combo keys in most_common order (count desc, first-seen ties).
+priv fn most_common_combos(combos: Map<(str, str), i64>, first: Map<(str, str), u64>) -> Vec<((str, str), i64)> {
+    let entries: Vec<((str, str), i64, u64)> = Vec.new<((str, str), i64, u64)>()
+    for pair in combos.entries() {
+        entries.push((pair.0.clone(), pair.1, (first.lookup(pair.0) ?? 0u64)))
+    }
+    entries.sort_by { a, b =>
+        if a.1 > b.1 {
+            std.Ordering.Less
+        } else {
+            if a.1 < b.1 {
+                std.Ordering.Greater
+            } else {
+                if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    let out: Vec<((str, str), i64)> = Vec.new<((str, str), i64)>()
+    for e in entries {
+        out.push((e.0.clone(), e.1))
+    }
+    out
+}
+
+/// Cluster facts + payload hunt + sub-splits + residual evidence.
+///
+/// `all_alerts`: the project's full alert list, prefetched by callers
+/// that analyze several clusters without re-querying the DB each time.
+/// When Option.None the alerts are fetched here (same behaviour).
+pub fn cluster_detail(pid: i64, rule_id: i64, all_alerts: Option<Vec<fpwb.db.Alert>>)
+-> Option<ClusterDetail> needs { sql.Db } fails { sql.Error } {
+    let alerts: Vec<fpwb.db.Alert> = match all_alerts {
+        .Some(all) => {
+            let out: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
+            for a in all {
+                if a.rule_id == rule_id {
+                    out.push(a.clone())
+                }
+            }
+            out
+        },
+        .None => fpwb.db.alerts_iter(pid, .Some(rule_id), true)?,
+    }
+    if alerts.len() == 0u64 {
+        return .None
+    }
+    let project_alerts: Vec<fpwb.db.Alert> = match all_alerts {
+        .Some(all) => all,
+        .None => fpwb.db.alerts_iter(pid, .None, true)?,
+    }
+    let s: Scan = cluster_scan(alerts.clone())
+
+    // label values other than FP/TP count as unreviewed — the judgment is
+    // still owed, and n_fp + n_tp + n_unreviewed always sums to n
+    let label_counts: Map<str, i64> = Map.new<str, i64>()
+    let mass_fp: i64 = 0
+    // unique (request, target) matches: alerts collapse when a request
+    // submits the same parameter several times (array params / parameter
+    // pollution)
+    let unique_matches: Set<(str, str)> = Set.new<(str, str)>()
+    for ai in 0..alerts.len() {
+        let a: fpwb.db.Alert = alerts[ai]
+        let lab: str = label_of(a)
+        label_counts.insert(lab.clone(), ((label_counts.lookup(lab) ?? 0) + 1))
+        if a.label == .Some(FP) {
+            mass_fp += a.points
+        }
+        let _ = unique_matches.insert((a.unique_id.clone(), (a.target ?? "").clone()))
+    }
+
+    let known: Map<(str, str), fpwb.db.Verdict> = known_verdicts(pid)?
+    // payload keys and combo keys for the cross-rule pass
+    let payload_keys: Set<str> = Set.new<str>()
+    for pair in s.payloads.entries() {
+        let _ = payload_keys.insert(pair.0.clone())
+    }
+    let combo_keys: Set<(str, str)> = Set.new<(str, str)>()
+    for pair in s.combos.entries() {
+        let _ = combo_keys.insert(pair.0.clone())
+    }
+    let x: CrossRule = cross_rule_occurrences(project_alerts.clone(), payload_keys, combo_keys)
+
+    // ---- payload rows
+    // param names over all ARGS:/ARGS_NAMES: targets of the cluster
+    let param_names: Set<str> = Set.new<str>()
+    for pair in s.targets.entries() {
+        let t: str = pair.0
+        if t.starts_with("ARGS:") || t.starts_with("ARGS_NAMES:") {
+            let parts: Vec<str> = t.split(":")
+            if parts.len() > 1u64 {
+                let _ = param_names.insert(parts[1].clone())
+            }
+        }
+    }
+    let tx_prefix: str = "TX:paramcounter_ARGS_NAMES:"
+    let payload_rows: Vec<PayloadRow> = Vec.new<PayloadRow>()
+    for pv in most_common_str(s.payloads, s.payload_first) {
+        let v: str = pv.0.clone()
+        let count: i64 = pv.1
+        let tx_param: Option<str> = Option.None
+        if v.starts_with(tx_prefix) && v.len() > tx_prefix.len() {
+            tx_param = .Some(v[tx_prefix.len()..].clone())
+        }
+        let tx_verdict: Option<fpwb.db.Verdict> = Option.None
+        if tx_param is .Some(tp) {
+            tx_verdict = known.lookup(("param", tp.clone()))
+        }
+        payload_rows.push(PayloadRow {
+            value: v.clone(),
+            count: count.to_u64(),
+            reqs: ((s.payload_reqs.lookup(v) ?? 0)).to_u64(),
+            labels: labels_of(s.payload_labels, v),
+            verdict: known.lookup(("payload", v.clone())),
+            verdict_open: ((x.payload_open.lookup(v) ?? 0)).to_u64(),
+            x_reqs: ((x.payload_uid_count.lookup(v) ?? 0)).to_u64(),
+            x_rules: other_rules(x.payload_rules, x.payload_rule_first, v, rule_id),
+            is_param: param_names.contains(v),
+            params: params_of(s.payload_params, v),
+            body_params: params_of(s.payload_body_params, v),
+            tx_param: tx_param,
+            tx_param_verdict: tx_verdict,
+            samples: s.payload_samples.lookup(v) ?? Vec.new<str>(),
+        })
+    }
+
+    // ---- combo rows
+    let combo_rows: Vec<ComboRow> = Vec.new<ComboRow>()
+    for ck in most_common_combos(s.combos, s.combo_first) {
+        let pat: str = ck.0.0.clone()
+        let tgt: str = ck.0.1.clone()
+        let count: i64 = ck.1
+        let cks: str = "${pat}\t${tgt}"
+        // literal URIs the pattern covers, sorted
+        let exact: Vec<str> = Vec.new<str>()
+        for pair in s.combo_exact_uris.items_view() {
+            if pair.0 == pat && pair.1 == tgt {
+                exact.push(pair.2.clone())
+            }
+        }
+        exact.sort()
+        let uri_examples: Vec<str> = Vec.new<str>()
+        let uri_list: Vec<str> = Vec.new<str>()
+        for ei in 0..exact.len() {
+            if ei < 3u64 {
+                uri_examples.push(exact[ei].clone())
+            }
+            if ei < 100u64 {
+                uri_list.push(exact[ei].clone())
+            }
+        }
+        let body_params: Vec<str> = combo_params_of(s.combo_body_params, pat, tgt)
+        let covered: Vec<str> = Vec.new<str>()
+        for bi in 0..body_params.len() {
+            let bp: str = body_params[bi].clone()
+            if known.contains(("param", bp.clone())) {
+                covered.push(bp)
+            }
+        }
+        combo_rows.push(ComboRow {
+            uri: pat,
+            target: tgt,
+            count: count.to_u64(),
+            reqs: ((s.combo_reqs.lookup(ck.0) ?? 0)).to_u64(),
+            labels: labels_of_combo(s.combo_labels, ck.0),
+            verdict: known.lookup(("combo", cks.clone())),
+            verdict_open: ((x.combo_open.lookup(cks) ?? 0)).to_u64(),
+            x_reqs: ((x.combo_uid_count.lookup(cks) ?? 0)).to_u64(),
+            x_rules: other_rules(x.combo_rules, x.combo_rule_first, cks, rule_id),
+            n_uris: exact.len(),
+            uri_examples: uri_examples,
+            uri_list: uri_list,
+            body_params: body_params,
+            covered_body_params: covered,
+        })
+    }
+
+    // ---- residual evidence: which OTHER rules fire on the affected
+    // requests (uid -> rule set is small: at most one entry per rule per
+    // request, so the clone-per-update map stays cheap)
+    let uid_rules: Map<str, Set<i64>> = Map.new<str, Set<i64>>()
+    for a in project_alerts {
+        let rules: Set<i64> = uid_rules.lookup(a.unique_id) ?? Set.new<i64>()
+        let _ = rules.insert(a.rule_id)
+        uid_rules.insert(a.unique_id.clone(), rules)
+    }
+    let residual_counts: Map<i64, i64> = Map.new<i64, i64>()
+    let residual_first: Map<i64, u64> = Map.new<i64, u64>()
+    let seq: u64 = 0
+    for uid in s.uids.items_view() {
+        let rules: Set<i64> = uid_rules.lookup(uid) ?? Set.new<i64>()
+        for rid in rules.items_view() {
+            if rid != rule_id {
+                if !residual_counts.contains(rid) {
+                    residual_first.insert(rid, seq)
+                }
+                residual_counts.insert(rid, ((residual_counts.lookup(rid) ?? 0) + 1))
+            }
+        }
+        seq += 1
+    }
+    let residual_entries: Vec<(i64, i64, u64)> = Vec.new<(i64, i64, u64)>()
+    for pair in residual_counts.entries() {
+        residual_entries.push((pair.0, pair.1, (residual_first.lookup(pair.0) ?? 0u64)))
+    }
+    residual_entries.sort_by { a, b =>
+        if a.1 > b.1 {
+            std.Ordering.Less
+        } else {
+            if a.1 < b.1 {
+                std.Ordering.Greater
+            } else {
+                if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    let residual_rules: Vec<(i64, i64)> = Vec.new<(i64, i64)>()
+    for re in residual_entries {
+        residual_rules.push((re.0, re.1))
+    }
+
+    // ---- literal exact combos, sorted
+    let exact_combos: Vec<(str, str)> = Vec.new<(str, str)>()
+    for pair in s.exact_combos.items_view() {
+        exact_combos.push((pair.0.clone(), pair.1.clone()))
+    }
+    exact_combos.sort_by { a, b =>
+        if a.0 < b.0 {
+            std.Ordering.Less
+        } else {
+            if a.0 > b.0 {
+                std.Ordering.Greater
+            } else {
+                if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+
+    let first: fpwb.db.Alert = alerts[0]
+    .Some(ClusterDetail {
+        rule_id: rule_id,
+        msg: first.msg.clone(),
+        pl: first.pl.clone(),
+        attack_class: first.attack_class.clone(),
+        tags: first.tags_list.clone(),
+        severity: first.severity.clone(),
+        n: alerts.len(),
+        mass: s.mass,
+        reqs: s.uids.len(),
+        n_fp: ((label_counts.lookup(FP) ?? 0)).to_u64(),
+        n_tp: ((label_counts.lookup(TP) ?? 0)).to_u64(),
+        n_unreviewed: ((label_counts.lookup("unreviewed") ?? 0)).to_u64(),
+        mass_fp: mass_fp,
+        n_unique_matches: unique_matches.len(),
+        n_duplicate_alerts: alerts.len() - unique_matches.len(),
+        uids: s.uids,
+        uris: most_common_str(s.uris, s.uri_first),
+        targets: most_common_str(s.targets, s.target_first),
+        payloads: payload_rows,
+        combos: combo_rows,
+        combo_keys: combo_keys,
+        n_exact_combos: exact_combos.len(),
+        exact_combos: exact_combos,
+        residual_rules: residual_rules,
+    })
+}
+
+/// Label counts for one combo key from the flat (pattern, target, label)
+/// counter, most-common order.
+priv fn labels_of_combo(counter: Map<(str, str, str), i64>, key: (str, str)) -> Vec<(str, u64)> {
+    let rows: Vec<(str, i64, u64)> = Vec.new<(str, i64, u64)>()
+    let first_idx: Map<str, u64> = Map.new<str, u64>()
+    for pair in counter.entries() {
+        if pair.0.0 == key.0 && pair.0.1 == key.1 {
+            if !first_idx.contains(pair.0.2) {
+                first_idx.insert(pair.0.2.clone(), rows.len())
+            }
+            rows.push((pair.0.2.clone(), pair.1, (first_idx.lookup(pair.0.2) ?? 0u64)))
+        }
+    }
+    rows.sort_by { a, b =>
+        if a.1 > b.1 {
+            std.Ordering.Less
+        } else {
+            if a.1 < b.1 {
+                std.Ordering.Greater
+            } else {
+                if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    let out: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    for r in rows {
+        out.push((r.0.clone(), r.1.to_u64()))
+    }
+    out
+}
+
+/// Requests of a cluster's (URI, target) sub-split — labeling scope.
+///
+/// Accepts a pattern (as displayed: query stripped, ids collapsed) or a
+/// literal URI; patterns label every request of the group.
+pub fn combo_uids(pid: i64, rule_id: i64, uri: str, target: str) -> Vec<str>
+needs { sql.Db } fails { sql.Error } {
+    let out: Set<str> = Set.new<str>()
+    for a in fpwb.db.alerts_iter(pid, .Some(rule_id), true)? {
+        let a_uri: str = a.uri.clone()
+        if (a_uri == uri || uri_pattern(.Some(a_uri.clone())) == uri) && (a.target ?? "") == target {
+            let _ = out.insert(a.unique_id.clone())
+        }
+    }
+    let uids: Vec<str> = Vec.new<str>()
+    for uid in out.items_view() {
+        uids.push(uid.clone())
+    }
+    uids.sort()
+    uids
+}
+
+/// Requests of a cluster carrying a given payload value — labeling scope.
+pub fn value_uids(pid: i64, rule_id: i64, value: str) -> Vec<str>
+needs { sql.Db } fails { sql.Error } {
+    let out: Set<str> = Set.new<str>()
+    for a in fpwb.db.alerts_iter(pid, .Some(rule_id), true)? {
+        if alert_value(a) == .Some(value.clone()) {
+            let _ = out.insert(a.unique_id.clone())
+        }
+    }
+    let uids: Vec<str> = Vec.new<str>()
+    for uid in out.items_view() {
+        uids.push(uid.clone())
+    }
+    uids.sort()
+    uids
+}
+
+// ------------------------------------------------------- cluster summary
+
+/// f"{pct:.0f}" — the percentage as a whole number (round-half-up is
+/// close enough; the .5 boundary never occurs on real counts).
+priv fn pct0(pct: f64) -> str {
+    let r: f64 = pct + 0.5
+    if r < 0.0 {
+        return "0"
+    }
+    "${r.to_u64()}"
+}
+
+/// Summarize the cluster's existing judgments and remaining caution.
+priv fn summary_judgment(d: ClusterDetail) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if d.n_fp > 0u64 {
+        let pct: f64 = 100.0 * d.n_fp.to_f64() / d.n.to_f64()
+        out.push("${pc(d.n_fp.to_i64(), "alert", .None)} of ${pc(d.n.to_i64(), "alert", .None)} (${pct0(pct)}%) already confirmed false-positive (${pc(d.mass_fp, "point", .None)} of ${pc(d.mass, "point", .None)}) — ${pc(d.n_unreviewed.to_i64(), "alert", .None)} unreviewed remain.")
+    } else {
+        out.push("No FP confirmation yet — ${pc(d.n_unreviewed.to_i64(), "alert", .None)} of ${pc(d.n.to_i64(), "alert", .None)} still await judgment.")
+    }
+    if d.n_tp > 0u64 {
+        out.push("Caution: ${pc(d.n_tp.to_i64(), "true-positive alert", .None)} in this cluster — do not blanket-label.")
+    }
+    out
+}
+
+/// Summarize the heaviest sub-split and dominant payload.
+priv fn summary_concentration(d: ClusterDetail) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if d.combos.len() > 0u64 {
+        let c: ComboRow = d.combos[0]
+        let tgt: str = if c.target.is_empty() { "(no variable)" } else { c.target.clone() }
+        let extra: str = ""
+        if c.x_rules.len() > 0u64 {
+            let ids: Vec<str> = Vec.new<str>()
+            let lim: u64 = if c.x_rules.len() < 5u64 { c.x_rules.len() } else { 5u64 }
+            for xi in 0..lim {
+                ids.push("${c.x_rules[xi]}")
+            }
+            extra = ", also fired there by rules ${std.text.join(ids, ", ")}"
+        }
+        out.push("Heaviest sub-split: ${c.uri} → ${tgt} — ${pc(c.count.to_i64(), "alert", .None)} on ${pc(c.reqs.to_i64(), "request", .None)}${extra}.")
+    }
+    if d.payloads.len() > 0u64 {
+        let p: PayloadRow = d.payloads[0]
+        let v: str = if p.value.len() <= 60u64 {
+            p.value.clone()
+        } else {
+            "${p.value[0..57]}..."
+        }
+        let pct: f64 = 100.0 * p.count.to_f64() / d.n.to_f64()
+        let note: str = if p.is_param {
+            " — a parameter-name echo (structural)"
+        } else {
+            if p.params.len() > 0u64 {
+                " — carried by ${pc(p.params.len().to_i64(), "parameter", .None)}: ${std.text.join(p.params, ", ")}"
+            } else {
+                ""
+            }
+        }
+        out.push("Dominant payload (${pct0(pct)}% of the cluster): “${v}”${note}.")
+    }
+    out
+}
+
+/// Plain-English summary lines for a cluster: what fired, the KB's
+/// judgment support, and what stays armed if it is excluded.
+pub fn cluster_summary(d: ClusterDetail, kb_e: fpwb.kb.Entry) -> Vec<str> {
+    let sev: str = match d.severity {
+        .Some(s) => s.clone(),
+        .None => "None",
+    }
+    let ac: str = match d.attack_class {
+        .Some(a) => a.clone(),
+        .None => "unknown class",
+    }
+    let pl: str = match d.pl {
+        .Some(p) => "${p}",
+        .None => "None",
+    }
+    let out: Vec<str> = Vec.new<str>()
+    out.push("Rule ${d.rule_id} (${ac}, PL${pl}, ${sev}) fired ${pc(d.n.to_i64(), "time", .None)} for ${pc(d.mass, "score point", .None)} across ${pc(d.reqs.to_i64(), "request", .None)}.")
+    for line in summary_judgment(d) {
+        out.push(line.clone())
+    }
+    for line in summary_concentration(d) {
+        out.push(line.clone())
+    }
+    let fp_class: str = kb_e.fp_class.clone()
+    let known_fp: str = kb_e.known_fp.clone()
+    out.push("KB: FP class ${fp_class}. ${known_fp}")
+    if d.residual_rules.len() > 0u64 {
+        let ids: Vec<str> = Vec.new<str>()
+        let lim: u64 = if d.residual_rules.len() < 5u64 { d.residual_rules.len() } else { 5u64 }
+        for ri in 0..lim {
+            ids.push("${d.residual_rules[ri].0}")
+        }
+        out.push("If this cluster is excluded, other rules still fire on the same requests: ${std.text.join(ids, ", ")} — residual detection stays on.")
+    }
+    out
+}
+
