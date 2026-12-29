@@ -1,0 +1,114 @@
+/// Analysis acceptance tests, run against a demo-seeded temp DB —
+/// ported from tests/test_analysis.py (distribution, blocked, clusters)
+/// plus the worklist/derived-verdict counters (the Python tests cover
+/// them through route tests; here they get direct reference numbers).
+/// All expected numbers were verified independently against the
+/// Python oracle.
+namespace fpwb.analysis
+
+/// Seed an in-memory DB with the tutorial-8 demo dataset.
+fn seed_demo() -> i64 needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error, std.sys.IoError, std.Malformed } {
+    let access = std.sys.Fs.read_text("demo/tutorial-8-example-access.log")?
+    let error = std.sys.Fs.read_text("demo/tutorial-8-example-error.log")?
+    let res = fpwb.parsers.ingest_netnea(access, error)
+    let v = res.verification_summary()
+    fpwb.db.init_db()?
+    let pid: i64 = fpwb.db.create_project("analysis-demo", v, res.mismatch_uids.clone(), "netnea")?
+    fpwb.db.insert_dataset(pid, res.requests.clone(), res.alerts.clone())?
+    pid
+}
+
+test "distribution matches the tutorial-8 reference" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let dist = distribution(fpwb.db.requests_iter(pid)?)
+        assert dist.total == 10000u64
+        assert dist.freq_at(171) == 6u64
+        assert dist.freq_at(144) == 1u64
+        assert dist.freq_at(93) == 701u64
+        assert dist.freq_at(74) == 388u64
+        let avg: f64 = dist.avg ?? 0.0
+        let dd: f64 = avg - 12.6065
+        let ad: f64 = if dd < 0.0 { 0.0 - dd } else { dd }
+        assert ad < 0.00005
+        assert dist.sum == 126065i64
+    }
+}
+
+test "blocked counts at the reference thresholds" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let rows = fpwb.db.requests_iter(pid)?
+        assert blocked_count(rows.clone(), 5) == 4986u64
+        // >=100: the 144 (x1) and 171 (x6) outliers
+        assert blocked_count(rows.clone(), 100) == 7u64
+        // >=50: 74(388) + 78(76) + 79(1) + 93(701) + 144(1) + 171(6)
+        assert blocked_count(rows, 50) == 1173u64
+    }
+}
+
+test "clusters rank by mass with the reference numbers" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let cs = clusters(pid)?
+        let by_id: Map<i64, Cluster> = Map.new<i64, Cluster>()
+        for c in cs {
+            by_id.insert(c.rule_id, c.clone())
+        }
+        let c920273 = by_id.lookup(920273) ?? return
+        assert c920273.n == 12961u64
+        assert c920273.mass == 64805i64
+        assert c920273.n_uris == 7u64
+        assert c920273.n_targets == 36u64
+        let c942450 = by_id.lookup(942450) ?? return
+        assert c942450.n == 4646u64
+        assert c942450.mass == 23230i64
+        let c942431 = by_id.lookup(942431) ?? return
+        assert c942431.n == 473u64
+        assert c942431.reqs == 445u64
+        // unreviewed before labeling
+        assert c942431.mass_unreviewed == 1419i64
+        // ranked by mass: 920273 first
+        assert cs[0].rule_id == 920273i64
+    }
+}
+
+test "worklist and derived verdicts count the unlabeled demo" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let ws = worklist_summary(pid, 5)?
+        assert ws.unreviewed_alerts == 28313u64
+        assert ws.unreviewed_mass == 126065i64
+        assert ws.fp_alerts == 0u64
+        assert ws.tp_alerts == 0u64
+        assert ws.blind_spot_requests == 4986u64
+        let ls = label_summary(pid)?
+        assert ls.unreviewed == 4986u64
+        assert ls.no_alerts == 5014u64
+        assert ls.fp == 0u64 && ls.tp == 0u64 && ls.partial == 0u64
+    }
+}
+
+test "uri_pattern collapses ids and keeps short segments" {
+    // pure checks (the reference regexes, as byte classifiers)
+    assert uri_pattern(.None) == ""
+    assert uri_pattern(.Some("/node/8")) == "/node/8"
+    assert uri_pattern(.Some("/api/ciphers/2f0daa45-1234-4abc-9def-0123456789ab/items")) == "/api/ciphers/{id}/items"
+    assert uri_pattern(.Some("/notifications/hub?access_token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9")) == "/notifications/hub"
+    assert uri_pattern(.Some("/x/abcdef012345/y")) == "/x/{id}/y"
+    assert uri_pattern(.Some("/t/aZ09._~+=-abcdefghijk/y")) == "/t/{id}/y"
+    // 19 chars is NOT a long token
+    assert uri_pattern(.Some("/t/aZ09._~+=-abcdefghi/y")) == "/t/aZ09._~+=-abcdefghi/y"
+}
+
+test "pc pluralizes and separates thousands" {
+    assert pc(1, "alert", .None) == "1 alert"
+    assert pc(2, "alert", .None) == "2 alerts"
+    assert pc(12961, "alert", .None) == "12,961 alerts"
+    assert pc(1, "person", .Some("people")) == "1 person"
+    assert pc(3, "person", .Some("people")) == "3 people"
+    assert pc(0, "request", .None) == "0 requests"
+}
+
+
+

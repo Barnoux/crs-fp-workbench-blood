@@ -1,0 +1,659 @@
+/// Analysis: score distributions, FP clusters, hunting views.
+/// (Blood port of app/analysis.py, sub-unit: uri normalization,
+/// distribution, clusters, worklist counters, derived verdicts.)
+///
+/// Mirrors the netnea tutorial-8 methodology:
+/// - score distribution (modsec-positive-stats.rb)
+/// - clusters ranked by score mass, with label confirmation status
+/// - derived request verdicts computed from alert labels
+///
+/// Python's dict rows become fpwb.db row structs; the `key_in` parameter
+/// of distribution()/blocked_count() is dropped — every caller uses
+/// score_in (one decision in one place).
+namespace fpwb.analysis
+
+pub const SAMPLE_REQUESTS: u64 = 3
+
+pub const FP: str = "false-positive"
+pub const TP: str = "true-positive"
+
+// ---------------------------------------------------------- uri normalization
+
+/// Pluralized count with a thousands separator: 1 alert / 12,961 alerts.
+pub fn pc(n: i64, word: str, plural: Option<str>) -> str {
+    let w: str = if n == 1 {
+        word.clone()
+    } else {
+        match plural {
+            .Some(p) => p.clone(),
+            .None => "${word}s",
+        }
+    }
+    "${comma_i64(n)} ${w}"
+}
+
+/// f"{n:,}" — thousands separators, sign preserved. (i64::MIN would
+/// overflow the magnitude; counts never reach it.)
+priv fn comma_i64(n: i64) -> str {
+    let neg: bool = n < 0
+    let mag: u64 = if neg {
+        (0 - n).to_u64()
+    } else {
+        n.to_u64()
+    }
+    // digits, least-significant first
+    let rev: Vec<u64> = Vec.new<u64>()
+    loop (rest: u64 = mag) {
+        rev.push(rest % 10u64)
+        if rest < 10u64 {
+            break
+        }
+        continue(rest / 10u64)
+    }
+    // groups of three digits, each group printed most-significant first
+    let groups: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= rev.len() {
+            break
+        }
+        let end: u64 = if i + 3u64 < rev.len() {
+            i + 3u64
+        } else {
+            rev.len()
+        }
+        let ds: Vec<u64> = rev.slice(i, end)
+        ds.reverse()
+        let grp: Vec<str> = Vec.new<str>()
+        for d in ds {
+            grp.push("${d}")
+        }
+        groups.push(std.text.join(grp, ""))
+        continue(end)
+    }
+    groups.reverse()
+    let digits: str = std.text.join(groups, ",")
+    if neg {
+        return "-${digits}"
+    }
+    digits
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+/// ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$
+priv fn seg_is_uuid(seg: str) -> bool {
+    if seg.len() != 36u64 {
+        return false
+    }
+    for i in 0..36u64 {
+        let b: u8 = seg.byte(i)
+        let dash_pos: bool = i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64
+        if dash_pos {
+            if b != 45u8 {
+                return false
+            }
+        } else {
+            if !is_hex_byte(b) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// ^[0-9a-fA-F]{12,}$ — a multibyte scalar is never a hex byte, so the
+/// byte scan is the same answer as the regex.
+priv fn seg_is_long_hex(seg: str) -> bool {
+    if seg.len() < 12u64 {
+        return false
+    }
+    for i in 0..seg.len() {
+        if !is_hex_byte(seg.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// ^[A-Za-z0-9._~+=-]{20,}$ — a multibyte scalar is never in the class,
+/// so the byte scan is the same answer as the regex.
+priv fn seg_is_long_token(seg: str) -> bool {
+    if seg.len() < 20u64 {
+        return false
+    }
+    for i in 0..seg.len() {
+        let b: u8 = seg.byte(i)
+        let alnum: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let ok: bool = alnum || b == 46u8 || b == 95u8 || b == 126u8
+            || b == 43u8 || b == 61u8 || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Normalize a URI for (URI, target) grouping.
+///
+/// REST APIs put a unique id in the path and tokens in the query:
+/// /api/ciphers/2f0daa45-... or /notifications/hub?access_token=<JWT> —
+/// every request looks like a different endpoint and the sub-splits
+/// explode. The pattern keeps what identifies the endpoint, collapses
+/// the rest: query strings are dropped, uuid / long-hex / long-token
+/// path segments become {id}. Short and numeric segments (like
+/// Drupal's /node/8) stay. (Python memoizes per distinct URI; the
+/// classifiers here are byte scans, so the cache buys nothing.)
+pub fn uri_pattern(uri: Option<str>) -> str {
+    let u: str = uri ?? ""
+    let parts: Vec<str> = u.split("?")
+    let path: str = if parts.len() > 0u64 {
+        parts[0].clone()
+    } else {
+        ""
+    }
+    let out: Vec<str> = Vec.new<str>()
+    for seg in path.split("/") {
+        if seg_is_uuid(seg) || seg_is_long_hex(seg) || seg_is_long_token(seg) {
+            out.push("{id}")
+        } else {
+            out.push(seg.clone())
+        }
+    }
+    std.text.join(out, "/")
+}
+
+// ------------------------------------------------------------ distribution
+
+/// Score distribution like modsec-positive-stats.rb. The stats fields
+/// are Option: Python omits the keys when no request has a score.
+pub struct Distribution {
+    pub total: u64
+    pub missing: u64
+    /// (score, requests) ascending by score
+    pub freq: Vec<(i64, u64)>
+    pub sum: i64
+    pub avg: Option<f64> = .None
+    pub median: Option<f64> = .None
+    pub stddev: Option<f64> = .None
+}
+
+/// Requests that scored exactly `score` (0 when the score never occurs).
+pub fn Distribution.freq_at(d: Distribution, score: i64) -> u64 {
+    for pair in d.freq {
+        if pair.0 == score {
+            return pair.1
+        }
+    }
+    0
+}
+
+pub fn distribution(rows: Vec<fpwb.db.RequestRow>) -> Distribution {
+    let scores: Vec<i64> = Vec.new<i64>()
+    let missing: u64 = 0
+    for r in rows {
+        match r.score_in {
+            .Some(s) => scores.push(s),
+            .None => missing += 1,
+        }
+    }
+    let freqm: Map<i64, u64> = Map.new<i64, u64>()
+    let sum: i64 = 0
+    for i in 0..scores.len() {
+        let s: i64 = scores[i]
+        sum += s
+        freqm.insert(s, ((freqm.lookup(s) ?? 0u64) + 1u64))
+    }
+    let freq: Vec<(i64, u64)> = Vec.new<(i64, u64)>()
+    for pair in freqm.entries() {
+        freq.push((pair.0, pair.1))
+    }
+    freq.sort_by { a, b =>
+        if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    let n: u64 = scores.len()
+    let stats_avg: Option<f64> = Option.None
+    let stats_median: Option<f64> = Option.None
+    let stats_stddev: Option<f64> = Option.None
+    if n > 0u64 {
+        let nf: f64 = n.to_f64()
+        let mean: f64 = sum.to_f64() / nf
+        let sorted: Vec<i64> = scores.clone()
+        sorted.sort()
+        let mid: u64 = (n - 1u64) / 2u64
+        stats_median = .Some(((sorted[mid].to_f64() + sorted[n / 2u64].to_f64()) / 2.0))
+        let var: f64 = 0.0
+        for i in 0..scores.len() {
+            let d: f64 = scores[i].to_f64() - mean
+            var += d * d
+        }
+        var /= nf
+        stats_avg = .Some(mean)
+        stats_stddev = .Some(var.sqrt())
+    }
+    Distribution {
+        total: rows.len(),
+        missing: missing,
+        freq: freq,
+        sum: sum,
+        avg: stats_avg,
+        median: stats_median,
+        stddev: stats_stddev,
+    }
+}
+
+pub fn blocked_count(rows: Vec<fpwb.db.RequestRow>, threshold: i64) -> u64 {
+    let out: u64 = 0
+    for r in rows {
+        if ((r.score_in ?? 0) >= threshold) {
+            out += 1
+        }
+    }
+    out
+}
+
+// --------------------------------------------------------- derived verdicts
+
+/// uid -> derived request verdict, computed from ALERT labels.
+///
+/// The verdict model: alerts are the judgment unit (a request is
+/// legitimate or not — but each alert group is confirmed or left open
+/// independently). Derived request verdict:
+///   true-positive   — any alert labeled TP
+///   false-positive  — ALL alerts labeled FP (fully clean, unblocked-safe)
+///   partial         — some FP alerts, others still unreviewed
+///   unreviewed      — no labeled alerts at all
+/// Requests without alerts are absent from the map ('no-alerts').
+/// Label values other than FP/TP count as unreviewed.
+pub struct ReqStats {
+    pub verdict: str
+    pub total: u64
+    pub tp: u64
+    pub fp: u64
+    pub unreviewed: u64
+}
+
+@derive(sql.Row)
+priv struct ReqStatsRow {
+    unique_id: str
+    total: i64
+    tp: i64
+    fp: i64
+}
+
+pub fn request_stats(pid: i64) -> Map<str, ReqStats> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+SELECT unique_id AS unique_id, COUNT(*) AS total,
+       SUM(CASE WHEN label = 'true-positive' THEN 1 ELSE 0 END) AS tp,
+       SUM(CASE WHEN label = 'false-positive' THEN 1 ELSE 0 END) AS fp
+FROM alerts WHERE project_id = $pid AND rule_id >= 900000
+GROUP BY unique_id
+""".query_as<ReqStatsRow>()?
+    let out: Map<str, ReqStats> = Map.new<str, ReqStats>()
+    for r in rows {
+        let total: u64 = r.total.to_u64()
+        let tp: u64 = r.tp.to_u64()
+        let fp: u64 = r.fp.to_u64()
+        let unrev: u64 = total - tp - fp
+        let verdict: str = if tp > 0u64 {
+            TP
+        } else {
+            if total > 0u64 && unrev == 0u64 {
+                FP
+            } else {
+                if fp > 0u64 {
+                    "partial"
+                } else {
+                    "unreviewed"
+                }
+            }
+        }
+        out.insert(r.unique_id.clone(), ReqStats {
+            verdict: verdict,
+            total: total,
+            tp: tp,
+            fp: fp,
+            unreviewed: unrev,
+        })
+    }
+    out
+}
+
+/// One row of the overview chart's stacked per-score breakdown: request
+/// counts by DERIVED verdict, in the fixed fp/tp/partial/unreviewed/
+/// no-alerts order. (Python emits bare number lists; named fields keep
+/// the web layer honest.)
+pub struct VerdictScoreRow {
+    pub score: i64
+    pub fp: u64
+    pub tp: u64
+    pub partial: u64
+    pub unreviewed: u64
+    pub no_alerts: u64
+}
+
+pub fn distribution_by_verdict(rows: Vec<fpwb.db.RequestRow>,
+                               derived: Map<str, ReqStats>) -> Vec<VerdictScoreRow> {
+    let freq: Map<i64, VerdictScoreRow> = Map.new<i64, VerdictScoreRow>()
+    for r in rows {
+        let score: i64 = match r.score_in {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let row: VerdictScoreRow = freq.lookup(score) ?? VerdictScoreRow {
+            score: score,
+            fp: 0,
+            tp: 0,
+            partial: 0,
+            unreviewed: 0,
+            no_alerts: 0,
+        }
+        let verdict: str = match derived.lookup(r.unique_id.clone()) {
+            .Some(st) => {
+                if st.verdict == FP || st.verdict == TP || st.verdict == "partial" || st.verdict == "unreviewed" {
+                    st.verdict.clone()
+                } else {
+                    "unreviewed"
+                }
+            },
+            .None => "no-alerts",
+        }
+        let upd: VerdictScoreRow = if verdict == FP {
+            VerdictScoreRow { fp: row.fp + 1u64, ..row }
+        } else {
+            if verdict == TP {
+                VerdictScoreRow { tp: row.tp + 1u64, ..row }
+            } else {
+                if verdict == "partial" {
+                    VerdictScoreRow { partial: row.partial + 1u64, ..row }
+                } else {
+                    if verdict == "unreviewed" {
+                        VerdictScoreRow { unreviewed: row.unreviewed + 1u64, ..row }
+                    } else {
+                        VerdictScoreRow { no_alerts: row.no_alerts + 1u64, ..row }
+                    }
+                }
+            }
+        }
+        freq.insert(score, upd)
+    }
+    let out: Vec<VerdictScoreRow> = Vec.new<VerdictScoreRow>()
+    for pair in freq.entries() {
+        out.push(pair.1.clone())
+    }
+    out.sort_by { a, b =>
+        if a.score < b.score { std.Ordering.Less } else if a.score > b.score { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    out
+}
+
+/// uid -> anomaly-score points contributed by confirmed-FP alerts —
+/// the score mass the analyst's false-positive verdicts would remove
+/// once deployed as exclusions (explicit and pattern-owned labels both
+/// count: a confirmed false positive is one).
+pub fn fp_points_per_request(pid: i64) -> Map<str, i64> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, i64> = Map.new<str, i64>()
+    let alerts = fpwb.db.alerts_iter(pid, .None, true)?
+    for a in alerts {
+        if a.label == .Some(FP) {
+            out.insert(a.unique_id.clone(), ((out.lookup(a.unique_id) ?? 0) + a.points))
+        }
+    }
+    out
+}
+
+/// The score distribution AFTER the analyst's FP verdicts: every
+/// confirmed-FP alert's points are removed from its request's score,
+/// floored at 0 — the noise-suppression view of the tuning, before a
+/// single conf line exists. Missing scores stay missing (the same
+/// contract as distribution()).
+pub fn simulate_exclusions(rows: Vec<fpwb.db.RequestRow>,
+                          fp_points: Map<str, i64>) -> Vec<fpwb.db.RequestRow> {
+    let out: Vec<fpwb.db.RequestRow> = Vec.new<fpwb.db.RequestRow>()
+    for r in rows {
+        match r.score_in {
+            .None => out.push(r.clone()),
+            .Some(s) => {
+                let drop: i64 = fp_points.lookup(r.unique_id.clone()) ?? 0
+                let ns: i64 = if s - drop < 0 {
+                    0
+                } else {
+                    s - drop
+                }
+                out.push(fpwb.db.RequestRow {
+                    score_in: .Some(ns),
+                    ..r.clone()
+                })
+            },
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- clusters
+
+/// One cluster per rule_id, ranked by score mass. Label confirmation:
+/// how much of the cluster's alert mass sits on FP-labeled / TP-labeled
+/// / unreviewed requests.
+pub struct Cluster {
+    pub rule_id: i64
+    pub msg: str
+    pub pl: Option<i64> = .None
+    pub attack_class: Option<str> = .None
+    pub n: u64
+    pub mass: i64
+    pub reqs: u64
+    pub n_unique: u64
+    pub n_uris: u64
+    pub n_targets: u64
+    pub mass_fp: i64
+    pub mass_tp: i64
+    pub mass_unreviewed: i64
+    pub n_fp: u64
+    pub n_tp: u64
+    pub n_unreviewed: u64
+}
+
+@derive(sql.Row)
+priv struct ClusterRow {
+    rule_id: i64
+    msg: str
+    pl: Option<i64> = .None
+    attack_class: Option<str> = .None
+    n: i64
+    mass: i64
+    reqs: i64
+    n_unique: i64
+    n_uris: i64
+    n_targets: i64
+    mass_fp: i64
+    mass_tp: i64
+    mass_unreviewed: i64
+    n_fp: i64
+    n_tp: i64
+    n_unreviewed: i64
+}
+
+pub fn clusters(pid: i64) -> Vec<Cluster> needs { sql.Db } fails { sql.Error } {
+    // One GROUP BY pass in SQL — the Python version folds per-alert in a
+    // dict; the Blood map-accumulator would clone the whole per-rule set
+    // on every alert (O(alerts x cluster size)), so the fold lives in the
+    // database where it is one C-level scan. Same numbers, no clones.
+    let q = sql"""
+SELECT a.rule_id AS rule_id,
+       COALESCE(MAX(r.msg), '') AS msg,
+       MAX(r.pl) AS pl,
+       MAX(r.attack_class) AS attack_class,
+       COUNT(*) AS n,
+       SUM(CASE WHEN a.severity IN ('CRITICAL','critical') THEN 5 WHEN a.severity IN ('ERROR','error') THEN 4 WHEN a.severity IN ('WARNING','warning') THEN 3 WHEN a.severity IN ('NOTICE','notice') THEN 2 ELSE 0 END) AS mass,
+       COUNT(DISTINCT a.unique_id) AS reqs,
+       COUNT(DISTINCT a.unique_id || char(9) || COALESCE(a.target, '')) AS n_unique,
+       COUNT(DISTINCT COALESCE(a.uri, '')) AS n_uris,
+       COUNT(DISTINCT COALESCE(a.target, '')) AS n_targets,
+       SUM(CASE WHEN a.label = 'false-positive' THEN CASE WHEN a.severity IN ('CRITICAL','critical') THEN 5 WHEN a.severity IN ('ERROR','error') THEN 4 WHEN a.severity IN ('WARNING','warning') THEN 3 WHEN a.severity IN ('NOTICE','notice') THEN 2 ELSE 0 END ELSE 0 END) AS mass_fp,
+       SUM(CASE WHEN a.label = 'true-positive' THEN CASE WHEN a.severity IN ('CRITICAL','critical') THEN 5 WHEN a.severity IN ('ERROR','error') THEN 4 WHEN a.severity IN ('WARNING','warning') THEN 3 WHEN a.severity IN ('NOTICE','notice') THEN 2 ELSE 0 END ELSE 0 END) AS mass_tp,
+       SUM(CASE WHEN a.label IS NULL OR (a.label <> 'false-positive' AND a.label <> 'true-positive')
+                THEN CASE WHEN a.severity IN ('CRITICAL','critical') THEN 5 WHEN a.severity IN ('ERROR','error') THEN 4 WHEN a.severity IN ('WARNING','warning') THEN 3 WHEN a.severity IN ('NOTICE','notice') THEN 2 ELSE 0 END ELSE 0 END) AS mass_unreviewed,
+       SUM(CASE WHEN a.label = 'false-positive' THEN 1 ELSE 0 END) AS n_fp,
+       SUM(CASE WHEN a.label = 'true-positive' THEN 1 ELSE 0 END) AS n_tp,
+       SUM(CASE WHEN a.label IS NULL OR (a.label <> 'false-positive' AND a.label <> 'true-positive')
+                THEN 1 ELSE 0 END) AS n_unreviewed
+FROM alerts a
+LEFT JOIN rules r ON r.project_id = a.project_id AND r.rule_id = a.rule_id
+WHERE a.project_id = $pid AND a.rule_id >= 900000
+GROUP BY a.rule_id
+"""
+    let rows = q.query_as<ClusterRow>()?
+    let out: Vec<Cluster> = Vec.new<Cluster>()
+    for r in rows {
+        out.push(Cluster {
+            rule_id: r.rule_id,
+            msg: r.msg.clone(),
+            pl: r.pl.clone(),
+            attack_class: r.attack_class.clone(),
+            n: r.n.to_u64(),
+            mass: r.mass,
+            reqs: r.reqs.to_u64(),
+            n_unique: r.n_unique.to_u64(),
+            n_uris: r.n_uris.to_u64(),
+            n_targets: r.n_targets.to_u64(),
+            mass_fp: r.mass_fp,
+            mass_tp: r.mass_tp,
+            mass_unreviewed: r.mass_unreviewed,
+            n_fp: r.n_fp.to_u64(),
+            n_tp: r.n_tp.to_u64(),
+            n_unreviewed: r.n_unreviewed.to_u64(),
+        })
+    }
+    out.sort_by { a, b =>
+        if a.mass > b.mass {
+            std.Ordering.Less
+        } else {
+            if a.mass < b.mass {
+                std.Ordering.Greater
+            } else {
+                if a.n > b.n { std.Ordering.Less } else if a.n < b.n { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct OneRow {
+    one: i64
+}
+
+/// Project-wide: does this value appear as a parameter name — an
+/// ARGS:<value> or ARGS_NAMES:<value> target on some CRS alert? (The
+/// cluster page uses the cluster-scoped equivalent for its payload rows.)
+pub fn is_param_name(pid: i64, value: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if value.is_empty() {
+        return false
+    }
+    let a: str = "ARGS:${value}"
+    let b: str = "ARGS_NAMES:${value}"
+    let row = sql"SELECT 1 AS one FROM alerts WHERE project_id = $pid AND rule_id >= 900000 AND (target = $a OR target = $b) LIMIT 1".query_opt<OneRow>()?
+    row is .Some(_)
+}
+
+/// Headline counters for the Worklist page: what awaits judgment and
+/// what is already judged. A blind spot is a blocked request (score >=
+/// threshold) that still carries an unreviewed CRS alert — traffic the
+/// WAF stopped that nobody has judged yet (same definition the
+/// (endpoint, target) worklist uses).
+pub struct WorklistSummary {
+    pub unreviewed_alerts: u64
+    pub unreviewed_mass: i64
+    pub fp_alerts: u64
+    pub fp_mass: i64
+    pub tp_alerts: u64
+    pub blind_spot_requests: u64
+}
+
+pub fn worklist_summary(pid: i64, threshold: i64) -> WorklistSummary
+needs { sql.Db } fails { sql.Error } {
+    let scores: Map<str, i64> = Map.new<str, i64>()
+    let reqs = fpwb.db.requests_iter(pid)?
+    for r in reqs {
+        scores.insert(r.unique_id.clone(), (r.score_in ?? 0))
+    }
+    let unreviewed_alerts: u64 = 0
+    let unreviewed_mass: i64 = 0
+    let fp_alerts: u64 = 0
+    let fp_mass: i64 = 0
+    let tp_alerts: u64 = 0
+    let unrev_uids: Set<str> = Set.new<str>()
+    let alerts = fpwb.db.alerts_iter(pid, .None, true)?
+    for a in alerts {
+        let lab: Option<str> = a.label.clone()
+        if lab == .None {
+            unreviewed_alerts += 1
+            unreviewed_mass += a.points
+            let _ = unrev_uids.insert(a.unique_id.clone())
+        } else {
+            if lab == .Some(FP) {
+                fp_alerts += 1
+                fp_mass += a.points
+            } else {
+                if lab == .Some(TP) {
+                    tp_alerts += 1
+                }
+            }
+        }
+    }
+    let blind: u64 = 0
+    for uid in unrev_uids.items_view() {
+        if ((scores.lookup(uid) ?? 0) >= threshold) {
+            blind += 1
+        }
+    }
+    WorklistSummary {
+        unreviewed_alerts: unreviewed_alerts,
+        unreviewed_mass: unreviewed_mass,
+        fp_alerts: fp_alerts,
+        fp_mass: fp_mass,
+        tp_alerts: tp_alerts,
+        blind_spot_requests: blind,
+    }
+}
+
+/// Derived-verdict counts over all requests (for the nav summary).
+pub struct LabelSummary {
+    pub fp: u64
+    pub partial: u64
+    pub tp: u64
+    pub unreviewed: u64
+    pub no_alerts: u64
+}
+
+pub fn label_summary(pid: i64) -> LabelSummary needs { sql.Db } fails { sql.Error } {
+    let derived = request_stats(pid)?
+    let s: LabelSummary = LabelSummary {
+        fp: 0,
+        partial: 0,
+        tp: 0,
+        unreviewed: 0,
+        no_alerts: 0,
+    }
+    for pair in derived.entries() {
+        let st: ReqStats = pair.1
+        if st.verdict == FP {
+            s.fp += 1
+        } else {
+            if st.verdict == "partial" {
+                s.partial += 1
+            } else {
+                if st.verdict == TP {
+                    s.tp += 1
+                } else {
+                    s.unreviewed += 1
+                }
+            }
+        }
+    }
+    let total: i64 = sql"SELECT COUNT(*) FROM requests WHERE project_id = $pid".scalar<i64>()?
+    s.no_alerts += ((total - derived.len().to_i64()).to_u64())
+    s
+}
