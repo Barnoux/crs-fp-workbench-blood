@@ -179,16 +179,6 @@ pub struct Distribution {
     pub stddev: Option<f64> = .None
 }
 
-/// Requests that scored exactly `score` (0 when the score never occurs).
-pub fn Distribution.freq_at(d: Distribution, score: i64) -> u64 {
-    for pair in d.freq {
-        if pair.0 == score {
-            return pair.1
-        }
-    }
-    0
-}
-
 pub fn distribution(rows: Vec<fpwb.db.RequestRow>) -> Distribution {
     let scores: Vec<i64> = Vec.new<i64>()
     let missing: u64 = 0

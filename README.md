@@ -23,7 +23,29 @@ the legacy-label accommodation). Where this README describes a behavior,
 the decision record explains the reasoning and carries the code
 reference.
 
+## This fork: the Blood rewrite
+
+This repository is a from-scratch rewrite of the Python/FastAPI
+application in the [original workbench](https://github.com/bbarn/crs-fp-workbench)
+in the [Blood language](https://github.com/anomalyco/blood). The Python
+application is the parity oracle: every route (all 34), every analysis
+number, and every deliberate behavioral rule in
+[`docs/decisions.md`](docs/decisions.md) carries over, pinned by an
+oracle-derived test suite (119 tests) that runs green. Where the two
+languages' toolchains differ the divergence is honest and recorded in
+the decision log — e.g. the sandbox's never-guess parser replaces
+msc_pyparser, and the export's hard gate is a structural SecRule shape
+gate (decision 40a).
+
+Run it with the Blood toolchain:
+
+```
+blood check        # type- and convention-check the whole workspace
+blood test         # the 119-test suite (demo data, loopback HTTP)
+```
+
 ## Log formats
+
 
 Two WAF setups are supported. Format detection is **per upload batch**: keep
 Apache and Caddy logs in separate uploads rather than mixing them in one batch.
