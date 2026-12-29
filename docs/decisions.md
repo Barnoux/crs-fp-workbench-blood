@@ -203,6 +203,15 @@ revisit, the file reference takes you to the argument.
     engineer sees what the line does on attack traffic (`_export_block`).
 40. **Dead phase-1 ctl lines are never written**; the export carries
     the NOTE naming the companion owed (`_export_block`).
+40a. **The export's hard gate is a structural SecRule shape gate.** The
+    Python oracle refuses to serve the conf unless msc_pyparser parses
+    it; this port has no msc_pyparser, and its never-guess sandbox
+    parser deliberately refuses ARGS payload rules (the v1 endpoint
+    contract, decision 43) — so the export validates the shapes it
+    emits instead: every non-comment line a SecRule directive with
+    balanced quotes, operator and actions arguments, and the
+    id/phase/ctl:ruleRemove actions (`export_shape_gates`). The header
+    stamp records that gate; the advisory crs-linter pass is not run.
 
 ## 6. The condition sandbox — replay without execution
 

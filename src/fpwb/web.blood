@@ -580,6 +580,13 @@ pub fn routes() -> Vec<http.Endpoint> {
         http.get_route("/p/{pid}/explore"),
         http.get_route("/p/{pid}/hunt"),
         http.get_route("/p/{pid}/search"),
+        http.get_route("/p/{pid}/judgments"),
+        http.get_route("/p/{pid}/judgments/export"),
+        http.get_route("/p/{pid}/verdicts"),
+        http.post_route("/p/{pid}/judgments/{vid}/delete"),
+        http.post_route("/p/{pid}/verdicts/{vid}/delete"),
+        http.post_route("/p/{pid}/judgments/{vid}/fill"),
+        http.post_route("/p/{pid}/judgments/{vid}/undo"),
     ]
 }
 
@@ -731,6 +738,44 @@ fn dispatch(req: http.Request) -> http.Response
             }
             try { handle_search(req, pid)? } catch { _ => internal_error() }
         }
+        26u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? {
+                return error_page(404u16, "Unknown project.", .None, "", "/", "Go back", "error")
+            }
+            try { handle_judgments(req, pid)? } catch { _ => internal_error() }
+        }
+        27u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? {
+                return error_page(404u16, "Unknown project.", .None, "", "/", "Go back", "error")
+            }
+            try { handle_judgments_export(req, pid)? } catch { _ => internal_error() }
+        }
+        28u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? {
+                return error_page(404u16, "Unknown project.", .None, "", "/", "Go back", "error")
+            }
+            handle_verdicts_redirect(req, pid)
+        }
+        29u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? 0
+            let vid: i64 = id_param(req, 1u64) ?? 0
+            try { handle_verdict_delete(req, pid, vid)? } catch { _ => internal_error() }
+        }
+        30u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? 0
+            let vid: i64 = id_param(req, 1u64) ?? 0
+            try { handle_verdict_delete(req, pid, vid)? } catch { _ => internal_error() }
+        }
+        31u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? 0
+            let vid: i64 = id_param(req, 1u64) ?? 0
+            try { handle_verdict_fill(req, pid, vid)? } catch { _ => internal_error() }
+        }
+        32u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? 0
+            let vid: i64 = id_param(req, 1u64) ?? 0
+            try { handle_verdict_undo(req, pid, vid)? } catch { _ => internal_error() }
+        }
         _ => http.Response.status(404u16),
     }
 }
@@ -855,7 +900,15 @@ fn push_term(mut c: html.Buffer, key: str) {
                 if key == "threshold" {
                     "the anomaly score at which the WAF blocks a request"
                 } else {
-                    ""
+                    if key == "residual detection" {
+                        "the other rules that still fire on the same traffic after an exclusion — the safety net that stays armed"
+                    } else {
+                        if key == "sub-split" {
+                            "one endpoint × one parameter — the narrowest place a judgment applies"
+                        } else {
+                            ""
+                        }
+                    }
                 }
             }
         }
@@ -5878,4 +5931,617 @@ fn handle_explore(req: http.Request, pid: i64) -> http.Response
     c.raw_trusted("</div>")
     html_ok("Explore — ${p.name}", .Some(pid), p.name.clone(), "explore",
         .Some(ls), c.to_str())
+}
+
+// ---------------------------------------------------------------- judgments
+// The Judgments page (Python /p/{pid}/judgments): what the analyst has
+// judged, in two lenses over the same ledger — the verdict patterns with
+// live coverage, and the exclusion candidates they imply.
+
+/// Python _paginate, the shared clamp: (start, end, page, pages).
+fn page_clamp(total: i64, limit: i64, page_in: i64) -> (i64, i64, i64, i64) {
+    let lim: i64 = if limit < 1 { 1 } else { limit }
+    let pages: i64 = if total <= 0 { 1 } else { (total + lim - 1) / lim }
+    let page: i64 = if page_in < 1 {
+        1
+    } else {
+        if page_in > pages { pages } else { page_in }
+    }
+    let start: i64 = (page - 1) * lim
+    let end: i64 = if start + lim < total { start + lim } else { total }
+    (start, end, page, pages)
+}
+
+/// The Judgments h1 + lens switcher (patterns / exclusion candidates).
+fn push_judgments_header(mut c: html.Buffer, pid: i64, lens: str,
+    cand_green: u64, cand_threshold: i64) {
+    c.raw_trusted("<h1>Judgments <span class=\"small\">")
+    if lens == "candidates" {
+        c.raw_trusted("your judgments as the exclusions they imply")
+    } else {
+        c.raw_trusted("what you have judged — judgment patterns and their live coverage")
+    }
+    c.raw_trusted("</span></h1><div class=\"filterbar card\"><span class=\"small\"><b>Lens</b> — the same ledger, two questions:</span> <a class=\"btn")
+    if lens != "patterns" {
+        c.raw_trusted(" btn-ghost")
+    }
+    c.raw_trusted("\" href=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("/judgments?lens=patterns\">Patterns</a> <a class=\"btn")
+    if lens != "candidates" {
+        c.raw_trusted(" btn-ghost")
+    }
+    c.raw_trusted("\" href=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("/judgments?lens=candidates\" title=\"Each live false-positive pattern as the ModSecurity exclusion it implies — costed live from your own labels\">Exclusion candidates</a>")
+    if lens == "candidates" {
+        c.raw_trusted(" <a class=\"btn")
+        if cand_green > 0u64 {
+            c.raw_trusted(" btn-ghost")
+        }
+        c.raw_trusted("\" href=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/sandbox\" title=\"Paste a hand-written runtime-exclusion SecRule — or a whole package file — and replay it against the ingested evidence before deploying it\">Test a rule…</a>")
+        if cand_green > 0u64 {
+            c.raw_trusted(" <a class=\"btn\" style=\"margin-left:auto\" href=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/judgments/export?threshold=${cand_threshold}\" title=\"The green candidates as a runtime-exclusion conf file — justifications as audit comments; red and amber are held back and counted in the header\">Export conf…</a>")
+        }
+    }
+    c.raw_trusted("</div>")
+}
+
+/// The candidates lens: each live FP pattern as the exclusion it
+/// implies, costed live (Python lens='candidates').
+fn push_candidates_lens(mut c: html.Buffer, pid: i64,
+    cand: fpwb.analysis.ExclusionCandidates, rows: Vec<fpwb.analysis.Candidate>,
+    total: i64, page: i64, pages: i64) {
+    c.raw_trusted("<p class=\"small measure\">Each live false-positive pattern implies the exclusion you would write for it — costed live from your own labels, the way CRS decides, at threshold ")
+    c.text("${cand.threshold}")
+    c.raw_trusted(". <b>Red first, then amber, then green by mass</b> — cost owed first, like the worklist. Nothing is persisted, and nothing here writes to your WAF — the conf is yours to write.</p><details class=\"help\"><summary>How the cost is decided…</summary><div class=\"small measure\"><p style=\"margin:8px 0 4px\"><b>Red — never written:</b> a blocked attack request would slip below the threshold once the scope's points come off. TP alerts silenced on requests that <i>stay</i> blocked keep the candidate green — the export notes them.</p><p style=\"margin:4px 0\"><b>Amber:</b> unreviewed alerts also match the scope — judge them first or keep the narrow lines. The other rules still firing on the same requests are the ")
+    push_term(mut c, "residual detection")
+    c.raw_trusted(".</p><p style=\"margin:4px 0\"><b>The #rank badge</b> is the greedy write order: writing the green candidates in that sequence buys the most at every step (marginal unblocked requests first, then FP mass).</p></div></details><div class=\"grid stats\"><div class=\"stat\"><div class=\"num\">")
+    c.text(fpwb.analysis.comma_i64(cand.patterns.to_i64()))
+    c.raw_trusted("</div><div class=\"lbl\">FP patterns</div><div class=\"sub\">live false-positive verdicts</div></div><div class=\"stat\"><div class=\"num\">")
+    c.text(fpwb.analysis.comma_i64(cand.candidates.to_i64()))
+    c.raw_trusted("</div><div class=\"lbl\">Candidates</div><div class=\"sub\"><span class=\"cnt-red\">")
+    c.text(fpwb.analysis.comma_i64(cand.red.to_i64()))
+    c.raw_trusted(" red</span> · <span class=\"cnt-amber\">")
+    c.text(fpwb.analysis.comma_i64(cand.amber.to_i64()))
+    c.raw_trusted(" amber</span> · <span class=\"cnt-green\">")
+    c.text(fpwb.analysis.comma_i64(cand.green.to_i64()))
+    c.raw_trusted(" green</span></div></div></div>")
+    if cand.rows.len() > 0u64 {
+        c.raw_trusted("<div class=\"card\"><div class=\"table-scroll\"><table><caption class=\"vh\">Exclusion candidates — each live false-positive pattern costed live from your labels, red before amber before green</caption><thead><tr><th scope=\"col\">Candidate</th><th scope=\"col\">Cost</th><th scope=\"col\">Why</th></tr></thead><tbody>")
+        for cd in rows {
+            c.raw_trusted("<tr class=\"verdict-")
+            c.text(cd.verdict.clone())
+            c.raw_trusted("\"><td>")
+            if cd.kind == "combo" {
+                c.raw_trusted("<span class=\"mono\">")
+                c.text(cd.uri.clone())
+                c.raw_trusted("</span> <span class=\"mono small\">×</span> <span class=\"mono\">")
+                if cd.target == "" {
+                    c.raw_trusted("(no variable)")
+                } else {
+                    c.text(cd.target.clone())
+                }
+                c.raw_trusted("</span>")
+            } else {
+                c.raw_trusted("<span class=\"mono\">")
+                c.text(trunc(cd.value.clone(), 60u64))
+                if cd.value.len() > 60u64 {
+                    c.raw_trusted("…")
+                }
+                c.raw_trusted("</span>")
+            }
+            c.raw_trusted("<br>")
+            let rln: u64 = if cd.rules.len() < 3u64 { cd.rules.len() } else { 3u64 }
+            loop (i: u64 = 0) {
+                if i >= rln {
+                    break
+                }
+                let r: i64 = cd.rules.get_cloned(i) ?? 0
+                c.raw_trusted("<span class=\"badge pl\">${r}</span> ")
+                continue(i + 1u64)
+            }
+            if cd.rules.len() > 3u64 {
+                let extra_r: u64 = cd.rules.len() - 3u64
+                c.raw_trusted("<span class=\"small\">+")
+                c.text("${extra_r}")
+                c.raw_trusted(" more</span>")
+            }
+            c.raw_trusted("</td><td>")
+            if cd.verdict == "red" {
+                c.raw_trusted("<span class=\"badge v-red\" title=\"Writing this exclusion would let a blocked attack request through — its score drops below the threshold with the scope's points gone\">don't write</span>")
+            } else {
+                if cd.verdict == "amber" {
+                    c.raw_trusted("<span class=\"badge v-yellow\" title=\"Unreviewed alerts also match the scope — judge them first or keep the narrower lines\">narrow it</span>")
+                } else {
+                    c.raw_trusted("<span class=\"badge v-green\" title=\"No observed attack would slip below the threshold with this exclusion — safe to write\">safe to write</span>")
+                }
+            }
+            if cd.greedy_rank > 0 {
+                c.raw_trusted(" <span class=\"badge cls\" title=\"Greedy pick order: writing the green candidates in this sequence buys the most at every step — #1 is the next pick (marginal unblocked requests first, then FP mass), and every later rank is re-costed in the margin of the earlier picks\">#${cd.greedy_rank}</span>")
+            }
+            c.raw_trusted("</td><td class=\"small\"><span class=\"why-bound\">")
+            c.text(cd.reason.clone())
+            c.raw_trusted("</span></td></tr>")
+        }
+        c.raw_trusted("</tbody></table></div>")
+        if pages > 1 {
+            let prev_p: i64 = page - 1
+            let next_p: i64 = page + 1
+            c.raw_trusted("<p class=\"small\" style=\"margin:8px 0 0\">\n    Page ")
+            c.text("${page}")
+            c.raw_trusted(" of ${pages} — ")
+            c.text(fpwb.analysis.comma_i64(total))
+            c.raw_trusted(" candidates.")
+            if page > 1 {
+                c.raw_trusted(" <a href=\"/p/${pid}/judgments?lens=candidates&amp;threshold=${cand.threshold}&amp;page=${prev_p}\">← previous</a>")
+            }
+            if page > 1 && page < pages {
+                c.raw_trusted(" · ")
+            }
+            if page < pages {
+                c.raw_trusted("<a href=\"/p/${pid}/judgments?lens=candidates&amp;threshold=${cand.threshold}&amp;page=${next_p}\">next →</a>")
+            }
+            c.raw_trusted("<form method=\"get\" action=\"/p/${pid}/judgments\" class=\"inline\" style=\"margin-left:8px\"><input type=\"hidden\" name=\"lens\" value=\"candidates\"><input type=\"hidden\" name=\"threshold\" value=\"${cand.threshold}\"><label>jump to page <input type=\"number\" name=\"page\" value=\"${page}\" min=\"1\" max=\"${pages}\" style=\"width:74px\"></label> <button type=\"submit\" class=\"btn-sm\">Go</button></form></p>")
+        }
+        c.raw_trusted("</div>")
+    } else {
+        c.raw_trusted("<div class=\"card\"><p>No candidates yet — a candidate appears when you record a false-positive judgment on a <b>payload value</b>, a <b>parameter</b>, or a <b>")
+        push_term(mut c, "sub-split")
+        c.raw_trusted("</b>: the exclusion that judgment implies, costed against your own labels. Start on the <a href=\"/p/${pid}?lens=rules\">worklist</a> — open a cluster, hunt the payloads, and label what is benign.</p></div>")
+    }
+}
+
+/// The patterns lens: the live verdict patterns and their live
+/// cross-rule coverage, plus the Deleted-verdicts ledger (Python
+/// lens='patterns').
+fn push_patterns_lens(mut c: html.Buffer, pid: i64,
+    rows: Vec<fpwb.analysis.VerdictCoverage>, total: i64, page: i64, pages: i64,
+    deleted: Vec<fpwb.analysis.DeletedCoverage>) {
+    c.raw_trusted("<p class=\"small\">A verdict on a payload, parameter, or sub-split is a judgment about the <b>pattern</b>, not just the requests you were looking at: \"this exact content is benign\" relates to every alert it triggers, under any rule. Coverage below is live — it shows what the pattern currently touches across the whole project. The exclusion each false-positive pattern implies lives in the <a href=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("/judgments?lens=candidates\">candidates lens</a>.</p>")
+    if rows.len() > 0u64 {
+        c.raw_trusted("<div class=\"table-scroll\"><table><thead><tr><th>Kind</th><th>Pattern</th><th>Verdict</th><th>Justification</th><th class=\"num\">Requests</th><th class=\"num\">Alerts</th><th>Rules covered</th><th></th></tr></thead><tbody>")
+        for v in rows {
+            let vd: fpwb.db.Verdict = v.verdict.clone()
+            let cv: fpwb.analysis.PatternMatches = v.coverage.clone()
+            c.raw_trusted("<tr><td>")
+            c.text(vd.kind.clone())
+            c.raw_trusted("</td><td class=\"mono\" title=\"")
+            if vd.kind == "combo" {
+                c.text(vd.uri.clone() ?? "")
+                c.raw_trusted(" · ")
+                c.text(vd.target.clone() ?? "")
+            } else {
+                c.text(vd.value.clone() ?? "")
+            }
+            c.raw_trusted("\">")
+            if vd.kind == "combo" {
+                c.text(vd.uri.clone() ?? "")
+                c.raw_trusted(" · ")
+                c.text(vd.target.clone() ?? "")
+            } else {
+                c.text(trunc(vd.value.clone() ?? "", 80u64))
+            }
+            c.raw_trusted("</td><td>")
+            if vd.label == "false-positive" {
+                c.raw_trusted("<span class=\"badge l-fp\">FP</span>")
+            } else {
+                if vd.label == "true-positive" {
+                    c.raw_trusted("<span class=\"badge l-tp\">TP</span>")
+                } else {
+                    c.raw_trusted("<span class=\"badge l-unrev\">")
+                    c.text(verdict_text(vd.label.clone()))
+                    c.raw_trusted("</span>")
+                }
+            }
+            c.raw_trusted("</td><td class=\"small\">")
+            c.text(vd.note.clone() ?? "")
+            c.raw_trusted("</td><td class=\"num\">")
+            c.text(fpwb.analysis.comma_i64(cv.requests.to_i64()))
+            c.raw_trusted("</td><td class=\"num\">")
+            c.text(fpwb.analysis.comma_i64(cv.alerts.to_i64()))
+            if cv.open > 0u64 {
+                c.raw_trusted(" <span class=\"badge l-unrev\" title=\"Open matches this pattern's verdict could still confirm — the fill action labels them (explicit judgments are preserved)\">")
+                c.text(fpwb.analysis.comma_i64(cv.open.to_i64()))
+                c.raw_trusted(" open</span>")
+            }
+            c.raw_trusted("</td><td class=\"small\">")
+            loop (i: u64 = 0) {
+                if i >= cv.rules.len() {
+                    break
+                }
+                if cv.rules.get_cloned(i) is .Some(rr) {
+                    c.text("${rr.0}")
+                    if i + 1u64 < cv.rules.len() {
+                        c.raw_trusted(", ")
+                    }
+                }
+                continue(i + 1u64)
+            }
+            c.raw_trusted("</td><td>")
+            if cv.open > 0u64 {
+                c.raw_trusted("<form class=\"inline\" method=\"post\" action=\"/p/")
+                c.text("${pid}")
+                c.raw_trusted("/judgments/${vd.id}/fill\"><button type=\"submit\" class=\"btn-sm\" title=\"Confirm every open match of this pattern with its verdict — unreviewed matches only, explicit judgments are never touched, idempotent\">fill ")
+                c.text(fpwb.analysis.comma_i64(cv.open.to_i64()))
+                c.raw_trusted(" open</button></form>")
+            }
+            c.raw_trusted("<form class=\"inline\" method=\"post\" action=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/judgments/${vd.id}/delete\" onsubmit=\"return confirm('Withdraw the verdict pattern? The labels it applied stay operative; the recorded reason moves to the Deleted-verdicts ledger.')\"><button class=\"btn-danger btn-sm\" type=\"submit\">withdraw</button></form></td></tr>")
+        }
+        c.raw_trusted("</tbody></table></div>")
+        if pages > 1 {
+            let prev_p: i64 = page - 1
+            let next_p: i64 = page + 1
+            c.raw_trusted("<p class=\"small\" style=\"margin:8px 0 0\">\n    Page ${page} of ${pages} — ")
+            c.text(fpwb.analysis.comma_i64(total))
+            c.raw_trusted(" patterns.")
+            if page > 1 {
+                c.raw_trusted(" <a href=\"/p/${pid}/judgments?lens=patterns&amp;page=${prev_p}\">← previous</a>")
+            }
+            if page > 1 && page < pages {
+                c.raw_trusted(" · ")
+            }
+            if page < pages {
+                c.raw_trusted("<a href=\"/p/${pid}/judgments?lens=patterns&amp;page=${next_p}\">next →</a>")
+            }
+            c.raw_trusted("<form method=\"get\" action=\"/p/${pid}/judgments\" class=\"inline\" style=\"margin-left:8px\"><input type=\"hidden\" name=\"lens\" value=\"patterns\"><label>jump to page <input type=\"number\" name=\"page\" value=\"${page}\" min=\"1\" max=\"${pages}\" style=\"width:74px\"></label> <button type=\"submit\" class=\"btn-sm\">Go</button></form></p>")
+        }
+    } else {
+        c.raw_trusted("<p>No judgment patterns recorded yet — judge by payload value or sub-split from a <a href=\"/p/${pid}?lens=rules\">worklist cluster</a> or a request page.</p>")
+    }
+    if deleted.len() > 0u64 {
+        c.raw_trusted("<h2>Deleted verdicts <span class=\"small\">withdrawn judgments — the reason and the labels they left behind stay on the record</span></h2><div class=\"table-scroll\"><table><thead><tr><th>Kind</th><th>Pattern</th><th>Verdict</th><th>Justification</th><th>Withdrawn</th><th class=\"num\">Labels still operative</th><th class=\"num\">Requests</th></tr></thead><tbody>")
+        for v in deleted {
+            let vd: fpwb.db.Verdict = v.verdict.clone()
+            c.raw_trusted("<tr><td>")
+            c.text(vd.kind.clone())
+            c.raw_trusted("</td><td class=\"mono\" title=\"")
+            if vd.kind == "combo" {
+                c.text(vd.uri.clone() ?? "")
+                c.raw_trusted(" · ")
+                c.text(vd.target.clone() ?? "")
+            } else {
+                c.text(vd.value.clone() ?? "")
+            }
+            c.raw_trusted("\">")
+            if vd.kind == "combo" {
+                c.text(vd.uri.clone() ?? "")
+                c.raw_trusted(" · ")
+                c.text(vd.target.clone() ?? "")
+            } else {
+                c.text(trunc(vd.value.clone() ?? "", 80u64))
+            }
+            c.raw_trusted("</td><td>")
+            if vd.label == "false-positive" {
+                c.raw_trusted("<span class=\"badge l-fp\">FP</span>")
+            } else {
+                if vd.label == "true-positive" {
+                    c.raw_trusted("<span class=\"badge l-tp\">TP</span>")
+                } else {
+                    c.raw_trusted("<span class=\"badge l-unrev\">")
+                    c.text(verdict_text(vd.label.clone()))
+                    c.raw_trusted("</span>")
+                }
+            }
+            c.raw_trusted("</td><td class=\"small\">")
+            c.text(vd.note.clone() ?? "")
+            c.raw_trusted("</td><td class=\"small\">")
+            c.text(vd.deleted_at.clone() ?? "")
+            c.raw_trusted("</td><td class=\"num\">")
+            c.text(fpwb.analysis.comma_i64(v.live_labels.to_i64()))
+            c.raw_trusted("</td><td class=\"num\">")
+            c.text(fpwb.analysis.comma_i64(v.live_requests.to_i64()))
+            c.raw_trusted("</td></tr>")
+        }
+        c.raw_trusted("</tbody></table></div><p class=\"small\">The labels above were applied while the pattern was live and nothing re-judged them since. If an exclusion was built on the withdrawn judgment, this is the record of why it looked safe at the time.</p>")
+    }
+}
+
+/// GET /p/{pid}/judgments — the verdict ledger in two lenses (Python
+/// judgments).
+fn handle_judgments(req: http.Request, pid: i64) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    let project: Option<fpwb.db.ProjectRow> = fpwb.db.get_project(pid)?
+    if project is .None {
+        return error_page(404u16, "Unknown project ${pid}.", .None, "",
+            "/", "Back to the project list", "error")
+    }
+    let p: fpwb.db.ProjectRow = project ?? fpwb.db.ProjectRow {
+        id: 0, name: "", created_at: "", format: .None }
+    let lens0: str = qp(req, "lens")
+    let lens: str = if lens0 == "" { "patterns" } else { lens0.clone() }
+    let lens: str = if lens == "patterns" || lens == "candidates" { lens } else { "patterns" }
+    let page_in: i64 = qp_int(req, "page", 1)
+    let threshold: i64 = qp_int(req, "threshold", 5)
+    let ls: fpwb.analysis.LabelSummary = fpwb.analysis.label_summary(pid)?
+    let c: html.Buffer = html.Buffer.with_capacity(8192)
+    if lens == "candidates" {
+        let cand: fpwb.analysis.ExclusionCandidates =
+            fpwb.analysis.exclusion_candidates(pid, threshold)?
+        push_judgments_header(mut c, pid, lens.clone(), cand.green,
+            cand.threshold)
+        let total: i64 = cand.rows.len().to_i64()
+        let (start, end, page, pages): (i64, i64, i64, i64) =
+            page_clamp(total, 100, page_in)
+        let rows: Vec<fpwb.analysis.Candidate> =
+            cand.rows.slice(start.to_u64(), end.to_u64())
+        push_candidates_lens(mut c, pid, cand, rows, total, page, pages)
+    } else {
+        push_judgments_header(mut c, pid, lens.clone(), 0u64, threshold)
+        let all: Vec<fpwb.analysis.VerdictCoverage> =
+            fpwb.analysis.verdicts_with_coverage(pid)?
+        let total: i64 = all.len().to_i64()
+        let (start, end, page, pages): (i64, i64, i64, i64) =
+            page_clamp(total, 100, page_in)
+        let rows: Vec<fpwb.analysis.VerdictCoverage> =
+            all.slice(start.to_u64(), end.to_u64())
+        let deleted: Vec<fpwb.analysis.DeletedCoverage> =
+            fpwb.analysis.deleted_verdicts_with_coverage(pid)?
+        push_patterns_lens(mut c, pid, rows, total, page, pages, deleted)
+    }
+    html_ok("Judgments — ${p.name}", .Some(pid), p.name.clone(), "judgments",
+        .Some(ls), c.to_str())
+}
+
+/// Byte index of the last double quote, -1 when there is none — the
+/// Python rfind('"') of the export's TODO split.
+fn last_quote_at(s: str) -> i64 {
+    let bs: Vec<u8> = std.text.into_bytes(s.clone()).into_vec()
+    loop (i: i64 = bs.len().to_i64() - 1) {
+        if i < 0 {
+            break
+        }
+        if bs[i.to_u64()] == 34u8 {
+            return i
+        }
+        continue(i - 1)
+    }
+    -1
+}
+
+/// One candidate as conf: audit comments first, then the directive —
+/// a trailing TODO remark moves to its own comment line (Python
+/// _export_block).
+fn export_block(cd: fpwb.analysis.Candidate) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let line1: str = "# ${cd.identity} — removes ${fpwb.analysis.comma_i64(cd.cost.n_fp.to_i64())} alerts (${fpwb.analysis.comma_i64(cd.cost.mass)} pts) on ${cd.n_rules} rule(s)"
+    let line1: str = if cd.cost.unblocks > 0u64 {
+        "${line1}, unblocks ${fpwb.analysis.comma_i64(cd.cost.unblocks.to_i64())} request(s) at threshold"
+    } else {
+        line1
+    }
+    out.push("")
+    out.push(line1)
+    if cd.note != "" {
+        out.push("# justification: ${cd.note}")
+    }
+    if cd.cost.dead_rules.len() > 0u64 {
+        let drs: Vec<str> = Vec.new<str>()
+        for dr in cd.cost.dead_rules {
+            drs.push("${dr}")
+        }
+        let joined: str = std.text.join(drs, ", ")
+        out.push("# NOTE: phase-1 rule(s) ${joined} run before this phase-2 exclusion — their alerts stay; cover them with a phase-1 companion condition")
+    }
+    if cd.cost.n_tp > 0u64 {
+        out.push("# NOTE: silences ${fpwb.analysis.comma_i64(cd.cost.n_tp.to_i64())} TP alert(s) on ${fpwb.analysis.comma_i64(cd.cost.n_tp_reqs.to_i64())} attack request(s) — all stay blocked (their score minus this exclusion stays at or above the ${cd.cost.threshold}-point threshold)")
+    }
+    let directive: str = cd.directive.clone()
+    let end: i64 = last_quote_at(directive.clone())
+    if end >= 0 {
+        let tail_at: u64 = (end + 1).to_u64()
+        let trailing: str = directive[tail_at..directive.len()].clone()
+        if trailing.starts_with("  # TODO: ") {
+            let rest: str = trailing[10..trailing.len()].clone()
+            out.push(directive[0..tail_at].clone())
+            out.push("# TODO: ${rest}")
+            return out
+        }
+    }
+    out.push(directive)
+    out
+}
+
+/// GET /p/{pid}/judgments/export — the green exclusion candidates as a
+/// runtime-exclusion conf, justifications as audit comments (Python
+/// judgments_export). Red and amber are held back and counted in the
+/// header; the conf is parse-gated before it is served.
+fn handle_judgments_export(req: http.Request, pid: i64) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    let project: Option<fpwb.db.ProjectRow> = fpwb.db.get_project(pid)?
+    if project is .None {
+        return http.Response.text(404u16, "Unknown project".clone())
+    }
+    let p: fpwb.db.ProjectRow = project ?? fpwb.db.ProjectRow {
+        id: 0, name: "", created_at: "", format: .None }
+    let threshold: i64 = qp_int(req, "threshold", 5)
+    let cands: fpwb.analysis.ExclusionCandidates =
+        fpwb.analysis.exclusion_candidates(pid, threshold)?
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("# Exclusion candidates — ${p.name} (CRS FP Workbench)")
+    let pword: str = if cands.patterns == 1u64 { "pattern" } else { "patterns" }
+    lines.push("# Generated from ${cands.patterns} live false-positive verdict ${pword}; every line below carries the analyst justification.")
+    lines.push("# Runtime exclusions: include this file BEFORE the CRS include")
+    lines.push("# (tutorial-8 placement convention). ids start at 10001 — adjust")
+    lines.push("# to your conf's local id range. Red candidates are never written.")
+    // red and amber candidates are never written — they are counted in
+    // the header instead, so the conf never silently drops a judgment
+    let held: Vec<fpwb.analysis.Candidate> = Vec.new<fpwb.analysis.Candidate>()
+    for cd in cands.rows {
+        if cd.verdict != "green" {
+            held.push(cd.clone())
+        }
+    }
+    if held.len() > 0u64 {
+        lines.push("# HELD BACK — ${held.len()} candidate(s) not written:")
+        for cd in held {
+            lines.push("#   ${cd.identity}: ${cd.reason}")
+        }
+    }
+    for cd in cands.rows {
+        if cd.verdict == "green" {
+            for ln in export_block(cd.clone()) {
+                lines.push(ln.clone())
+            }
+        }
+    }
+    let nl: str = "\n"
+    let conf: str = "${std.text.join(lines.clone(), nl)}${nl}"
+    // the hard gate: a conf line that is not a well-formed SecRule of
+    // the shape the builders emit is a workbench bug and the route
+    // refuses to serve the file. The port has no msc_pyparser, and its
+    // never-guess sandbox parser deliberately refuses ARGS payload
+    // rules (the v1 endpoint contract), so the export gets its own
+    // structural gate — the honest equivalent of the Python hard parse.
+    if export_shape_gates(conf.clone()) is .Some(why) {
+        return http.Response.text(500u16,
+            "Refused to export: the generated conf failed the SecRule shape gate — a workbench bug, please report it.\n${why}")
+    }
+    // a comment line is inert to the parser too, so the validation stamp
+    // may join the header after the fact (this port validates with the
+    // never-guess parser; the Python oracle's advisory crs-linter pass
+    // is not run — see docs/decisions.md)
+    let stamped: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i == 5u64 {
+            stamped.push("# Validated: SecRule shape gate OK: 0 problem(s) — the never-guess sandbox parser covers endpoint rules only; the advisory crs-linter pass is not run in this port")
+        }
+        if i < lines.len() {
+            stamped.push(lines.get_cloned(i) ?? "")
+        }
+        if i >= lines.len() {
+            break
+        }
+        continue(i + 1u64)
+    }
+    let body: str = "${std.text.join(stamped, nl)}${nl}"
+    http.Response.text(200u16, body)
+        .with_added_header("Content-Disposition",
+            "attachment; filename=crs-exclusions-${pid}.conf")
+}
+
+/// The export's hard gate: every non-comment line must be a SecRule
+/// directive of the shape the builders emit — balanced quotes,
+/// the operator and actions arguments, and the id/phase/ctl:ruleRemove
+/// actions. The TODO split has already moved trailing remarks to their
+/// own comment lines.
+fn export_shape_gates(conf: str) -> Option<str> {
+    for ln in conf.lines() {
+        let t: str = ln.trim()
+        if t == "" || t.starts_with("#") {
+            continue
+        }
+        if !t.starts_with("SecRule ") {
+            return .Some("not a SecRule directive: ${t}")
+        }
+        let nq: u64 = 0
+        for c: u32 in t.chars() {
+            if c == 34u32 {
+                nq += 1u64
+            }
+        }
+        if nq % 2u64 != 0u64 {
+            return .Some("unbalanced quotes: ${t}")
+        }
+        if nq < 4u64 {
+            return .Some("missing the operator or actions argument: ${t}")
+        }
+        if !t.contains("id:") || !t.contains("phase:")
+            || !t.contains("ctl:ruleRemove") {
+            return .Some("missing the id/phase/ctl:ruleRemove actions: ${t}")
+        }
+    }
+    .None
+}
+
+/// Old bookmark: the verdict patterns page is now Judgments (Python
+/// verdicts_redirect).
+fn handle_verdicts_redirect(req: http.Request, pid: i64) -> http.Response {
+    let q: str = std.bytes.to_str(req.query()) ?? ""
+    let target: str = if q == "" {
+        "/p/${pid}/judgments"
+    } else {
+        "/p/${pid}/judgments?${q}"
+    }
+    http.Response.status(302u16).with_added_header("Location", target)
+}
+
+/// Withdraw a verdict pattern. The labels it applied stay operative,
+/// and the recorded judgment moves to the Deleted-verdicts ledger
+/// (Python verdict_delete — served from both the judgments and the old
+/// verdicts paths).
+fn handle_verdict_delete(req: http.Request, pid: i64, vid: i64) -> http.Response
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    fpwb.db.delete_verdict(pid, vid)?
+    redirect(req.header("referer") ?? "/p/${pid}/judgments")
+}
+
+/// Fill a recorded pattern's open matches with its own verdict — the
+/// follow-up the narrow labeling flow points at (Python verdict_fill).
+/// Unreviewed matches plus alerts this pattern already owns are the
+/// only ones ever touched; explicit judgments are never overwritten,
+/// and the fill is idempotent.
+fn handle_verdict_fill(req: http.Request, pid: i64, vid: i64) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    if fpwb.db.get_project(pid)? is .None {
+        return error_page(404u16, "Unknown project ${pid}.", .None, "",
+            "/", "Back to the project list", "error")
+    }
+    let found: Option<fpwb.db.Verdict> = .None
+    let live: Vec<fpwb.db.Verdict> = fpwb.db.verdicts(pid)?
+    for v in live {
+        if v.id == vid {
+            found = .Some(v.clone())
+        }
+    }
+    if found is .None {
+        return action_error(req, "Unknown verdict pattern", 404u16, .Some(pid))
+    }
+    let verdict: fpwb.db.Verdict = found.clone() ?? fpwb.db.Verdict {
+        id: 0, project_id: 0, kind: "", value: .None, uri: .None,
+        target: .None, label: "", note: .None, created_at: "",
+        deleted_at: .None }
+    let pattern: str = verdict.value.clone() ?? ""
+    let matched: Vec<fpwb.db.Alert> =
+        fpwb.analysis.alerts_for_pattern(pid, verdict.kind.clone(),
+            pattern, .None)?
+    let selection: Vec<fpwb.db.Alert> = broad_action_alerts(matched,
+        .Some(verdict.label.clone()), found.clone())
+    if selection.len() > 0u64 {
+        let ids: Vec<i64> = Vec.new<i64>()
+        for a in selection {
+            ids.push(a.id)
+        }
+        let note_v: Option<str> = if (verdict.note.clone() ?? "") == "" {
+            .None
+        } else {
+            verdict.note.clone()
+        }
+        fpwb.db.bulk_set_alert_label(pid, ids, .Some(verdict.label.clone()),
+            note_v, .Some("verdict:${vid}"))?
+    }
+    redirect(req.header("referer") ?? "/p/${pid}/judgments")
+}
+
+/// Undo a just-applied pattern verdict (the toast's Undo button):
+/// clear the labels this verdict owns and withdraw the pattern
+/// (Python verdict_undo). Unlike plain withdrawal, undo removes the
+/// labels too — but only the ones owned by this verdict.
+fn handle_verdict_undo(req: http.Request, pid: i64, vid: i64) -> http.Response
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if fpwb.db.get_project(pid)? is .None {
+        return error_page(404u16, "Unknown project ${pid}.", .None, "",
+            "/", "Back to the project list", "error")
+    }
+    let _n: i64 = fpwb.db.clear_verdict_labels(pid, vid)?
+    fpwb.db.delete_verdict(pid, vid)?
+    redirect(req.header("referer") ?? "/p/${pid}/judgments")
 }

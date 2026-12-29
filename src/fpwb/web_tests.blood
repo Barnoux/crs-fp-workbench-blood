@@ -564,3 +564,118 @@ test "project-scoped payload verdicts record from the pivot flow" {
         assert body_text(xr).contains("Missing value")
     }
 }
+
+@timeout(ms: 180000)
+test "judgments ledger, fill and withdraw, and the conf export serve" {
+    provide { std.sys.Host, sql.sqlite.Memory, WebApp, http.Call.Loopback } {
+        fpwb.db.init_db()?
+        let r1: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local.test/projects/demo"))?
+        let loc: str = r1.header("location") ?? ""
+        // fresh ledger: both lenses render their empty states
+        let j0: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/judgments"))?
+        assert j0.status == 200u16
+        let t0: str = body_text(j0)
+        assert t0.contains("<h1>Judgments")
+        assert t0.contains("Lens")
+        assert t0.contains("No judgment patterns recorded yet")
+        let c0: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/judgments?lens=candidates"))?
+        let u0: str = body_text(c0)
+        assert u0.contains("Exclusion candidates")
+        assert u0.contains("FP patterns")
+        assert u0.contains("No candidates yet")
+        // record a NARROW payload verdict from 942190's cluster: this
+        // rule's alerts turn FP, the other six rules' stay open
+        let pq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/cluster/942190/label-value")
+            .with_bytes_body(std.bytes.of_str("value=union select from users&label=false-positive&note=owner's search term"))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let pr: http.ClientResponse = http.Call.execute(pq)?
+        assert pr.status == 303u16
+        let pl: str = pr.header("location") ?? ""
+        let at: u64 = pl.find("fpwb_undo=") ?? 0u64
+        assert at > 0u64
+        let tail_at: u64 = at + 10u64
+        let rest: str = pl[tail_at..pl.len()].clone()
+        let amp: u64 = rest.find("&") ?? rest.len()
+        let vid_s: str = rest[0..amp].clone()
+        let vid: i64 = parse_digits(vid_s.clone())
+        assert vid > 0
+        // patterns lens: the pattern row with live coverage and actions
+        let j1: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/judgments"))?
+        let t1: str = body_text(j1)
+        assert t1.contains("union select from users")
+        assert t1.contains("/judgments/${vid}/fill")
+        assert t1.contains(" open</span>")
+        assert t1.contains("/judgments/${vid}/delete")
+        assert t1.contains("search term")
+        // candidates lens: amber while unreviewed matches remain, no export
+        let c1: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/judgments?lens=candidates"))?
+        let u1: str = body_text(c1)
+        assert u1.contains("union select from users")
+        assert u1.contains("narrow it")
+        assert !u1.contains("Export conf…")
+        // fill: every open match confirmed; the affordance disappears
+        let fq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/judgments/${vid}/fill")
+            .with_bytes_body(std.bytes.of_str(""))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let fr: http.ClientResponse = http.Call.execute(fq)?
+        assert fr.status == 303u16
+        let j2: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/judgments"))?
+        assert !body_text(j2).contains("/judgments/${vid}/fill")
+        // candidates lens: green now, greedy-ranked, the export offered
+        let c2: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/judgments?lens=candidates"))?
+        let u2: str = body_text(c2)
+        assert u2.contains("safe to write")
+        assert u2.contains("#1")
+        assert u2.contains("Export conf…")
+        // export: the parse-gated conf with justifications as audit comments
+        let xr: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/judgments/export"))?
+        assert xr.status == 200u16
+        let xt: str = body_text(xr)
+        assert xt.contains("# Validated: SecRule shape gate OK")
+        assert xt.contains("0 problem(s)")
+        assert xt.contains("# justification: owner's search term")
+        assert xt.contains("SecRule")
+        // old bookmark: the verdicts page is now Judgments
+        let vr: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/verdicts"))?
+        assert vr.status == 302u16
+        assert (vr.header("location") ?? "").ends_with("/judgments")
+        // unknown verdict fill: the 404 guidance
+        let fq2: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/judgments/999999/fill")
+            .with_bytes_body(std.bytes.of_str(""))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let fr2: http.ClientResponse = http.Call.execute(fq2)?
+        assert fr2.status == 404u16
+        assert body_text(fr2).contains("Unknown verdict pattern")
+        // withdraw: labels stay operative, the reason moves to the ledger
+        let dq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/judgments/${vid}/delete")
+            .with_bytes_body(std.bytes.of_str(""))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let dr: http.ClientResponse = http.Call.execute(dq)?
+        assert dr.status == 303u16
+        let j3: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/judgments"))?
+        let t3: str = body_text(j3)
+        assert t3.contains("No judgment patterns recorded yet")
+        assert t3.contains("Deleted verdicts")
+        assert t3.contains("union select from users")
+        // undo: clears the labels this verdict owns and withdraws it
+        let pq2: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/label-value")
+            .with_bytes_body(std.bytes.of_str("value=union select from users&label=false-positive&note=second judgment"))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let pr2: http.ClientResponse = http.Call.execute(pq2)?
+        assert pr2.status == 303u16
+        let pl2: str = pr2.header("location") ?? ""
+        let at2: u64 = pl2.find("fpwb_undo=") ?? 0u64
+        assert at2 > 0u64
+        let tail2: u64 = at2 + 10u64
+        let rest2: str = pl2[tail2..pl2.len()].clone()
+        let amp2: u64 = rest2.find("&") ?? rest2.len()
+        let vid2: i64 = parse_digits(rest2[0..amp2].clone())
+        let oq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/judgments/${vid2}/undo")
+            .with_bytes_body(std.bytes.of_str(""))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let or2: http.ClientResponse = http.Call.execute(oq)?
+        assert or2.status == 303u16
+        let j4: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/judgments"))?
+        assert body_text(j4).contains("Deleted verdicts")
+    }
+}
