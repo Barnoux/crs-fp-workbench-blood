@@ -239,6 +239,19 @@ revisit, the file reference takes you to the argument.
 46. **The aggregate is "the paste as written":** FP unblocks AND red
     rules' attack slips count — the WAF does not know the analyst's
     labels; each card keeps its own verdict (`evaluate`).
+46a. **The aggregate's two slots are counted honestly — a deliberate
+    divergence from the Python oracle.** The oracle counts the
+    requests that BECOME UNBLOCKED into `blocked_after` (`s - pts <
+    threshold`) and prints it as "→ N blocked", with `before - after`
+    (the STILL BLOCKED) printed as "M unblocked" — the slots are
+    swapped, so a paste that silences points without unblocking
+    anything reads as "0 blocked (all unblocked)". Found while using
+    the demo as an analyst: the per-rule card (the candidates grammar)
+    said "unblocks 1,091" while the aggregate displayed the same 1,091
+    in its "blocked" slot. This port counts the still-blocked into
+    `blocked_after` and the became-unblocked into `unblocked`
+    (`evaluate`), pinned by the demo numbers (4,986 blocked → 3,895
+    blocked, 1,091 unblocked).
 47. **A condition that matches nothing is a warning, not a pass** — a
     typo or a package for a different setup (`_card_warning`).
 48. **Unknown rule ids/tags in ctl actions are not errors** — they

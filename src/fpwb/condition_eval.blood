@@ -361,13 +361,25 @@ needs { sql.Db } fails { sql.Error } {
             pts_by_uid.insert(uid.clone(), ((pts_by_uid.lookup(uid) ?? 0) + a.points))
         }
     }
+    // Semantics fix, diverging from the Python oracle here: the oracle
+    // counts the requests that BECOME UNBLOCKED into `blocked_after`
+    // (s - pts < threshold) and prints it as "N blocked", with
+    // before - after (the STILL BLOCKED) printed as "M unblocked" —
+    // the two aggregate slots are swapped, and a paste that silences
+    // points without unblocking anything reads as "0 blocked (all
+    // unblocked)". This port counts the still-blocked into
+    // blocked_after and the became-unblocked into unblocked, so the
+    // sentence tells the truth (docs/decisions.md 46a).
     let blocked_before: u64 = 0
     let blocked_after: u64 = 0
+    let became_unblocked: u64 = 0
     for pair in scores.entries() {
         let s: i64 = pair.1
         if s >= threshold {
             blocked_before += 1u64
             if s - (pts_by_uid.lookup(pair.0) ?? 0) < threshold {
+                became_unblocked += 1u64
+            } else {
                 blocked_after += 1u64
             }
         }
@@ -427,7 +439,7 @@ needs { sql.Db } fails { sql.Error } {
         n_rules: blocks.len(),
         blocked_before: blocked_before,
         blocked_after: blocked_after,
-        unblocked: blocked_before - blocked_after,
+        unblocked: became_unblocked,
         threshold: threshold,
         audit: Audit {
             fp_total: fp_total,

@@ -729,6 +729,20 @@ test "condition sandbox replays a pasted rule against the evidence" {
         assert bt.contains("ARGS")
         assert bt.contains("line 1")
         assert !bt.contains("The paste as written")
+        // the aggregate counts the still-blocked as blocked and the
+        // became-unblocked as unblocked (decision 46a — the Python
+        // oracle swaps the two slots): removing 942450 on the css
+        // endpoint unblocks exactly 1,091 of the 4,986 blocked
+        let agg: str = "SecRule REQUEST_URI \"@beginsWith /drupal/sites/default/files/css\" \"phase:1,nolog,pass,id:10000,ctl:ruleRemoveById=942450\""
+        let aq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/sandbox")
+            .with_bytes_body(std.bytes.of_str("conf=${url_enc(agg)}&threshold=5"))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let ar: http.ClientResponse = http.Call.execute(aq)?
+        assert ar.status == 200u16
+        let at: str = body_text(ar)
+        assert at.contains("4,986 blocked")
+        assert at.contains("3,895")
+        assert at.contains("1,091 unblocked")
         // an empty paste: the form alone, no report section
         let eq2: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/sandbox")
             .with_bytes_body(std.bytes.of_str("conf=&threshold=5"))
