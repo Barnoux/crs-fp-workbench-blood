@@ -1,8 +1,8 @@
 // GENERATED FILE — do not edit by hand.
 //
-// Mechanical CRS rule facts, extracted from the CRS rules source by
-// tools/generate_kb.py into app/kb_generated.py, then converted to
-// Blood by tools/kb_generated_to_blood.py. Regenerate with:
+// Mechanical CRS rule facts, extracted from the CRS rules source.
+// The generation pipeline (generate_kb.py + kb_generated_to_blood.py)
+// lives in the original Python workbench this fork replaces:
 //
 //     python tools/generate_kb.py /path/to/coreruleset/rules
 //     python tools/kb_generated_to_blood.py
