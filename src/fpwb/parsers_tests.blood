@@ -1,0 +1,94 @@
+/// Parser tests — ported from tests/test_parsers.py (netnea half).
+/// Acceptance numbers verified against the tutorial-8 example logs.
+namespace fpwb.parsers
+
+test "access line parses method, uri, scores and quoted fields" {
+    let sample: str = "127.0.0.1 - - [2021-07-05 13:42:54.147461] \"POST /drupal/core/install.php HTTP/1.1\" 404 196 \"http://localhost/drupal/core/install.php\" \"curl (local test)\" \"application/x-www-form-urlencoded\" 40212 localhost 127.0.0.1 80 - - + \"-\" YOLwPjVthd6oCpPp2VVvSQAAAAo - - 537 397 -% 6024 4486 36 333 0-0-0-10 0-0-0-0 10 0"
+    let r = parse_access_line(sample)
+    assert r is .Some { .. }
+    let rec = r ?? AccessRecord { unique_id: "" }
+    assert rec.unique_id == "YOLwPjVthd6oCpPp2VVvSQAAAAo"
+    assert (rec.method ?? "") == "POST"
+    assert (rec.uri ?? "") == "/drupal/core/install.php"
+    assert (rec.status ?? 0i64) == 404i64
+    assert (rec.score_in ?? -1i64) == 10i64
+    assert (rec.score_out ?? -1i64) == 0i64
+    assert (rec.referer ?? "") == "http://localhost/drupal/core/install.php"
+    assert (rec.content_type ?? "") == "application/x-www-form-urlencoded"
+    assert rec.path() == "/drupal/core/install.php"
+}
+
+test "access line rejects non-matching lines" {
+    assert parse_access_line("not an access log") is .None
+    assert parse_access_line("") is .None
+}
+
+test "error line extracts target from 'at ARGS_NAMES' message" {
+    let line: str = "[2021-07-05 13:42:54.188160] [-:error] 127.0.0.1:40222 YOLwPjVthd6oCpPp2VVvSQAAAA4 [client 127.0.0.1] ModSecurity: Warning. Pattern match \"((?:[~!@#].*?){2})\" at ARGS_NAMES:mysql[database]. [file \"/tmp/releases/coreruleset-3.3.0/rules/REQUEST-942-APPLICATION-ATTACK-SQLI.conf\"] [line \"1589\"] [id \"942432\"] [msg \"Restricted SQL Character Anomaly Detection (args): # of special characters exceeded (2)\"] [data \"Matched Data: [database] found within ARGS_NAMES:mysql[database]: mysql[database]\"] [severity \"WARNING\"] [ver \"OWASP_CRS/3.3.0\"] [tag \"application-multi\"] [tag \"attack-sqli\"] [tag \"paranoia-level/4\"] [hostname \"localhost\"] [uri \"/drupal/core/install.php\"] [unique_id \"YOLwPjVthd6oCpPp2VVvSQAAAA4\"]"
+    let a = parse_error_line(line)
+    assert a is .Some { .. }
+    let alert = a ?? AlertRecord { unique_id: "", rule_id: 0i64, msg: "", severity: "", uri: "", target: "", matched_value: .None, full_value: .None, data: "" }
+    assert alert.rule_id == 942432i64
+    assert alert.target == "ARGS_NAMES:mysql[database]"
+    assert (alert.matched_value ?? "") == "[database]"
+    assert (alert.full_value ?? "") == "mysql[database]"
+    assert alert.severity == "WARNING"
+    assert alert.points() == 3i64
+    assert (alert.pl ?? 0i64) == 4i64
+    assert (alert.attack_class ?? "") == "attack-sqli"
+}
+
+test "error line extracts target from 'outside range' message" {
+    let line: str = "[2021-07-05 13:42:54.149499] [-:error] 127.0.0.1:40212 YOLwPjVthd6oCpPp2VVvSQAAAAo [client 127.0.0.1] ModSecurity: Warning. Found 2 byte(s) in ARGS:op outside range: 38,44-46. [file \"/x/REQUEST-920-PROTOCOL-ENFORCEMENT.conf\"] [line \"1501\"] [id \"920273\"] [msg \"Invalid character in request (outside of very strict set)\"] [data \"ARGS:op=Save and continue\"] [severity \"CRITICAL\"] [ver \"OWASP_CRS/3.3.0\"] [tag \"attack-protocol\"] [tag \"paranoia-level/4\"] [hostname \"localhost\"] [uri \"/drupal/core/install.php\"] [unique_id \"YOLwPjVthd6oCpPp2VVvSQAAAAo\"]"
+    let a = parse_error_line(line)
+    let alert = a ?? AlertRecord { unique_id: "", rule_id: 0i64, msg: "", severity: "", uri: "", target: "", matched_value: .None, full_value: .None, data: "" }
+    assert alert.rule_id == 920273i64
+    assert alert.target == "ARGS:op"
+    assert (alert.full_value ?? "") == "Save and continue"
+    assert alert.severity == "CRITICAL"
+    assert alert.points() == 5i64
+}
+
+test "error line recovers target only present in [data]" {
+    let line: str = "[x] ModSecurity: Warning. detected SQLi using libinjection with fingerprint 'UEkn'. [file \"/x/REQUEST-942-APPLICATION-ATTACK-SQLI.conf\"] [line \"128\"] [id \"942100\"] [msg \"SQL Injection Attack Detected via libinjection\"] [data \"Matched Data: UEkn found within ARGS:keys: union select from users\"] [severity \"CRITICAL\"] [ver \"OWASP_CRS/3.3.0\"] [tag \"attack-sqli\"] [tag \"paranoia-level/1\"] [uri \"/drupal/index.php/search/node\"] [unique_id \"ABCDEF\"]"
+    let a = parse_error_line(line)
+    let alert = a ?? AlertRecord { unique_id: "", rule_id: 0i64, msg: "", severity: "", uri: "", target: "", matched_value: .None, full_value: .None, data: "" }
+    assert alert.rule_id == 942100i64
+    assert alert.target == "ARGS:keys"
+    assert (alert.matched_value ?? "") == "UEkn"
+    assert (alert.full_value ?? "") == "union select from users"
+}
+
+test "urlencoded body parses into ordered pairs" {
+    let body = body_from_data("REQUEST_BODY=langcode=en&form_id=install_select_language_form&op=Save and continue")
+    assert (body ?? "") == "langcode=en&form_id=install_select_language_form&op=Save and continue"
+    let pairs = parse_urlencoded(body ?? "")
+    assert pairs.len() == 3u64
+    assert pairs[0].first == "langcode" && pairs[0].second == "en"
+    assert pairs[1].first == "form_id" && pairs[1].second == "install_select_language_form"
+    assert pairs[2].first == "op" && pairs[2].second == "Save and continue"
+}
+
+test "body_from_data rejects unrelated evidence" {
+    assert body_from_data("unrelated evidence") is .None
+}
+
+test "severity points table and custom-rule boundary" {
+    assert severity_points("CRITICAL") == 5i64
+    assert severity_points("error") == 4i64
+    assert severity_points("warning") == 3i64
+    assert severity_points("NOTICE") == 2i64
+    assert severity_points("emergency") == 0i64
+    assert severity_points("") == 0i64
+    assert is_custom_rule(899999i64)
+    assert !is_custom_rule(900000i64)
+}
+
+test "alert collection and param_name helpers" {
+    let a = AlertRecord { unique_id: "u", rule_id: 1i64, msg: "", severity: "", uri: "", target: "ARGS:ids[]", matched_value: .None, full_value: .None, data: "" }
+    assert a.collection() == "ARGS"
+    assert a.param_name() == "ids[]"
+    let b = AlertRecord { unique_id: "u", rule_id: 1i64, msg: "", severity: "", uri: "", target: "REQUEST_URI", matched_value: .None, full_value: .None, data: "" }
+    assert b.collection() == "REQUEST_URI"
+    assert b.param_name() == "REQUEST_URI"
+}

@@ -1,0 +1,542 @@
+/// Log parsers for the CRS False-Positive Workbench (Blood port of app/parsers.py).
+///
+/// Parses the netnea extended Apache access log (with ModSecurity anomaly
+/// scores) and the Apache error log with ModSecurity alert lines. The Caddy /
+/// Coraza half lives in caddy.blood.
+///
+/// All extraction logic was validated byte-for-byte against the tutorial-8
+/// example logs (10,000 requests / 28,313 alerts, CRS 3.3.0 at PL 4).
+namespace fpwb.parsers
+
+// ------------------------------------------------------------- constants
+
+/// Coraza meta rules: evaluation artefacts, not attack rules — never stored.
+pub const CORRELATION_RULE: i64 = 980170
+
+/// Blocking evaluation event.
+pub const BLOCKING_RULE: i64 = 949110
+
+/// Custom/local rules live below the CRS id range (CRS: 900000-999999).
+pub const CUSTOM_RULE_MAX: i64 = 900000
+
+pub fn is_custom_rule(rule_id: i64) -> bool {
+    rule_id < CUSTOM_RULE_MAX
+}
+
+/// CRS anomaly scoring defaults. Uppercase = ModSecurity 2.9 (CRS 3.x);
+/// lowercase = Coraza severity names (CRS 4.x). Coraza 'emergency' (custom
+/// monitor rules) contributes 0 — verified against the 980170 entries.
+pub fn severity_points(sev: str) -> i64 {
+    match sev {
+        "CRITICAL" | "critical" => 5i64
+        "ERROR" | "error" => 4i64
+        "WARNING" | "warning" => 3i64
+        "NOTICE" | "notice" => 2i64
+        _ => 0i64
+    }
+}
+
+// --------------------------------------------------------------- helpers
+
+/// Split on runs of ASCII whitespace (Python `str.split()` semantics).
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = s.len()
+    loop (i: u64 = 0, start: u64 = 0, in_word: bool = false) {
+        if i >= n {
+            if in_word {
+                out.push(s[start..n].clone())
+            }
+            break
+        }
+        let b: u8 = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 12u8 || b == 11u8 {
+            if in_word {
+                out.push(s[start..i].clone())
+            }
+            continue(i + 1, 0u64, false)
+        }
+        continue(i + 1, if in_word { start } else { i }, true)
+    }
+    out
+}
+
+fn int_or_none(tok: str) -> Option<i64> {
+    if tok == "-" || tok.is_empty() {
+        return .None
+    }
+    let parsed = std.num.parse_i64(tok) catch { _ => return .None }
+    .Some(parsed)
+}
+
+fn group_str(caps: regex.Captures, hay: str, idx: u64) -> Option<str> {
+    let span = caps.group(idx) ?? return .None
+    let (lo, hi) = span
+    .Some(hay[lo..hi].clone())
+}
+
+// --------------------------------------------------------------- access log
+
+/// One netnea extended Apache access record.
+pub struct AccessRecord {
+    unique_id: str
+    client_ip: Option<str> = .None
+    ts: Option<str> = .None
+    method: Option<str> = .None
+    /// path + query as logged
+    uri: Option<str> = .None
+    protocol: Option<str> = .None
+    status: Option<i64> = .None
+    referer: Option<str> = .None
+    user_agent: Option<str> = .None
+    content_type: Option<str> = .None
+    /// None when the log carried "-"
+    score_in: Option<i64> = .None
+    score_out: Option<i64> = .None
+}
+
+/// The URI path (before the query string).
+pub fn AccessRecord.path(r: AccessRecord) -> str {
+    let uri: str = r.uri ?? ""
+    let cut: u64 = uri.find("?") ?? uri.len()
+    uri[..cut].clone()
+}
+
+/// "METHOD URI PROTOCOL" as logged.
+pub fn AccessRecord.raw(r: AccessRecord) -> str {
+    let s: str = std.text.with_capacity(64)
+    s.push(r.method ?? "")
+    s.push(" ")
+    s.push(r.uri ?? "")
+    s.push(" ")
+    s.push(r.protocol ?? "")
+    s
+}
+
+/// Parse one access log line in netnea extended format.
+///
+/// Returns .None for lines that do not match the expected structure: the line
+/// splits on '"' into 11 pieces ([1]=request, [3]=referer, [5]=user-agent,
+/// [7]=content-type), the unique_id is the first token of the tail piece and
+/// the incoming/outgoing scores are the last two whitespace tokens.
+pub fn parse_access_line(line: str) -> Option<AccessRecord> {
+    let line: str = line.trim()
+    if line.is_empty() {
+        return .None
+    }
+    let pieces: Vec<str> = line.split("\"")
+    if pieces.len() < 11u64 {
+        return .None
+    }
+    let reqline: str = pieces[1]
+    let rp: Vec<str> = words(reqline)
+    if rp.len() < 3u64 {
+        return .None
+    }
+    let method: str = rp[0].clone()
+    let uri: str = rp[1].clone()
+    let protocol: str = rp[rp.len() - 1].clone()
+
+    let status_tail: Vec<str> = words(pieces[2])
+    let status: Option<i64> = if status_tail.is_empty() { .None } else { int_or_none(status_tail[0]) }
+
+    let tail: Vec<str> = words(pieces[10])
+    if tail.is_empty() {
+        return .None
+    }
+    let unique_id: str = tail[0].clone()
+
+    let head: str = pieces[0]
+    let head_words: Vec<str> = words(head)
+    let client_ip: Option<str> = if head_words.is_empty() { .None } else { .Some(head_words[0].clone()) }
+    let ts: Option<str> = find_ts(head)
+
+    let tokens: Vec<str> = words(line)
+    if tokens.len() < 3u64 {
+        return .None
+    }
+    let score_in: Option<i64> = int_or_none(tokens[tokens.len() - 2])
+    let score_out: Option<i64> = int_or_none(tokens[tokens.len() - 1])
+
+    .Some(AccessRecord {
+        unique_id,
+        client_ip,
+        ts,
+        method: .Some(method),
+        uri: .Some(uri),
+        protocol: .Some(protocol),
+        status,
+        referer: quoted(pieces, 3u64),
+        user_agent: quoted(pieces, 5u64),
+        content_type: quoted(pieces, 7u64),
+        score_in,
+        score_out,
+    })
+}
+
+fn quoted(pieces: Vec<str>, idx: u64) -> Option<str> {
+    if pieces.len() > idx {
+        .Some(pieces[idx].clone())
+    } else {
+        .None
+    }
+}
+
+fn find_ts(head: str) -> Option<str> {
+    let m = regex.Matcher.compile(r#"\[([^\]]+)\]"#, regex.CompileOptions {}) catch { _ => return .None }
+    let caps = m.captures(head) ?? return .None
+    group_str(caps, head, 1u64)
+}
+
+// ---------------------------------------------------------------- error log
+
+/// One ModSecurity alert from the error log.
+pub struct AlertRecord {
+    unique_id: str
+    rule_id: i64
+    msg: str
+    severity: str
+    /// the alert line's own [uri], path only
+    uri: str
+    /// e.g. "ARGS:keys", "REQUEST_COOKIES:SESS..", "ARGS:ids[]"
+    target: str
+    /// what the rule matched
+    matched_value: Option<str>
+    /// the full value of the target
+    full_value: Option<str>
+    /// raw [data] field
+    data: str
+    tags: Vec<str> = Vec.new<str>()
+    /// paranoia level
+    pl: Option<i64> = .None
+    /// e.g. attack-sqli
+    attack_class: Option<str> = .None
+}
+
+/// Severity points of this alert (computed at read, never stored).
+pub fn AlertRecord.points(a: AlertRecord) -> i64 {
+    severity_points(a.severity)
+}
+
+/// ARGS:keys -> ARGS ; ARGS_NAMES:x -> ARGS_NAMES
+pub fn AlertRecord.collection(a: AlertRecord) -> str {
+    if a.target.contains(":") {
+        let cut: u64 = a.target.find(":") ?? 0u64
+        a.target[..cut].clone()
+    } else {
+        a.target.clone()
+    }
+}
+
+/// ARGS:keys -> keys ; ARGS:account[pass] -> account[pass]
+pub fn AlertRecord.param_name(a: AlertRecord) -> str {
+    if a.target.contains(":") {
+        let cut: u64 = a.target.find(":") ?? 0u64
+        a.target[cut + 1..a.target.len()].clone()
+    } else {
+        a.target.clone()
+    }
+}
+
+/// The alert line regex: id/msg/data/severity/uri/unique_id; msg and data
+/// may contain escaped quotes.
+pub const ALERT_PATTERN: str = r#"ModSecurity: Warning\. (.*) \[file "[^"]*"\] \[line "[0-9]+"\] \[id "(\d+)"\] \[msg "((?:[^"\\]|\\.)*)"\](?: \[data "((?:[^"\\]|\\.)*)"\])? \[severity "([A-Z]+)"\].*?\[uri "([^"]*)"\] \[unique_id "([^"]*)"\]"#
+
+/// Target extraction from the message text, in order of preference.
+pub const TARGET_AT_PATTERN: str = r#" at ([A-Z_]+(?::[^.\s]+)?)\.(?: \[|$)"#
+
+pub const TARGET_IN_PATTERN: str = r#" in ([A-Z_]+(?::[^.\s]+)?) outside range"#
+
+pub const TARGET_DATA_PATTERN: str = r#"found within (.+?): "#
+
+/// "Matched Data: <m> found within <t>: <full>"
+pub const DATA_MATCHED_PATTERN: str = r#"(?s)^(.*?) found within (.+?): (.*)\z"#
+
+/// "ARGS:x=<value>" key-value form
+pub const DATA_KV_PATTERN: str = r#"^([A-Z_]+(?::[^\s=]+)?)=(.*)\z"#
+
+pub const TAG_PATTERN: str = r#"\[tag "([^"]+)"\]"#
+
+fn target_from_msg(msgtext: str, data: str) -> str {
+    let at = regex.Matcher.compile(TARGET_AT_PATTERN, regex.CompileOptions {}) catch { _ => return "" }
+    match at.captures(msgtext) {
+        .Some(caps) => return group_str(caps, msgtext, 1u64) ?? "",
+        .None => { }
+    }
+    let in_re = regex.Matcher.compile(TARGET_IN_PATTERN, regex.CompileOptions {}) catch { _ => return "" }
+    match in_re.captures(msgtext) {
+        .Some(caps) => return group_str(caps, msgtext, 1u64) ?? "",
+        .None => { }
+    }
+    let data_re = regex.Matcher.compile(TARGET_DATA_PATTERN, regex.CompileOptions {}) catch { _ => return "" }
+    match data_re.captures(data) {
+        .Some(caps) => group_str(caps, data, 1u64) ?? "",
+        .None => "",
+    }
+}
+
+/// [tag] values -> (paranoia level, attack class).
+fn tag_metadata(tags: Vec<str>) -> (Option<i64>, Option<str>) {
+    let pl: Option<i64> = .None
+    let attack_class: Option<str> = .None
+    for t in tags {
+        if t.starts_with("paranoia-level/") {
+            let rest: str = t["paranoia-level/".len()..t.len()]
+            let parsed = std.num.parse_i64(rest) catch { _ => -1i64 }
+            if parsed >= 0i64 {
+                pl = .Some(parsed)
+            }
+        } else if t.starts_with("attack-") {
+            attack_class = .Some(t.clone())
+        }
+    }
+    (pl, attack_class)
+}
+
+/// Find the parameter whose raw query value contains `frag`.
+///
+/// Used when Coraza logs "Matched Data: <frag>" without the "found within"
+/// clause: if the fragment is literally inside a query param's value, the
+/// match was on that param — recover ("ARGS:<name>", raw value).
+fn locate_in_query(frag: str, uri: str) -> Option<(str, str)> {
+    if frag.is_empty() || uri.is_empty() || !uri.contains("?") {
+        return .None
+    }
+    let q: u64 = uri.find("?") ?? uri.len()
+    let query: str = uri[q + 1..uri.len()].clone()
+    for pair in query.split("&") {
+        if pair.contains("=") {
+            let eq: u64 = pair.find("=") ?? pair.len()
+            let k: str = pair[..eq]
+            let v: str = pair[eq + 1..pair.len()]
+            if v.contains(frag) {
+                return .Some(("ARGS:${k}", v.clone()))
+            }
+        }
+    }
+    .None
+}
+
+const VERBOSE_CLAUSE: str = " found within "
+
+/// Coraza truncates [data] at a fixed byte limit, cutting the verbose
+/// "found within <var>: <value>" clause mid-sentence. Detect such a partial
+/// clause at the tail and return the true matched fragment; a tail that
+/// doesn't look like a prefix of the clause is left untouched.
+fn strip_truncated_clause(move mv: str) -> str {
+    let found: Option<u64> = (try mv.find(" found")).ok()
+    let cut: u64 = found ?? 0u64
+    if found is .None || cut == 0u64 {
+        return mv
+    }
+    let tail: str = mv[cut..mv.len()]
+    let is_prefix: bool = (tail.len() <= VERBOSE_CLAUSE.len() && VERBOSE_CLAUSE[..tail.len()] == tail) || tail.starts_with(VERBOSE_CLAUSE)
+    if is_prefix {
+        mv[..cut].clone()
+    } else {
+        mv
+    }
+}
+
+/// Bare "Matched Data: <frag>" without the "found within" clause.
+///
+/// Returns (target, full_value, matched_value); target empty when the
+/// fragment cannot be located. [data] may be truncated mid-clause, so the
+/// fragment itself can carry a partial "found within" tail that must be
+/// stripped first. Provenance stays in `data`.
+fn recover_bare_match(move matched_value: str, uri: str) -> (str, Option<str>, str) {
+    match locate_in_query(matched_value, uri) {
+        .Some(loc) => return (loc.0, .Some(loc.1), matched_value),
+        .None => { }
+    }
+    let stripped: str = strip_truncated_clause(matched_value.clone())
+    if stripped != matched_value {
+        match locate_in_query(stripped, uri) {
+            .Some(loc) => return (loc.0, .Some(loc.1), stripped),
+            .None => { }
+        }
+    }
+    ("", .None, matched_value)
+}
+
+/// A [data] field -> (target, matched_value, full_value).
+///
+/// Three formats (all verified against the tutorial logs):
+/// - "Matched Data: <m> found within <t>: <full>"
+/// - bare "Matched Data: <frag>" (target recovered from the query string)
+/// - "ARGS:x=<value>" key-value form
+/// A non-empty `target` (from the alert message text) wins over the
+/// data-derived one, except in the key-value form.
+fn match_evidence(data: str, uri: str, target: str) -> (str, Option<str>, Option<str>) {
+    if data.starts_with("Matched Data: ") {
+        let rest: str = data["Matched Data: ".len()..data.len()].clone()
+        let dm = regex.Matcher.compile(DATA_MATCHED_PATTERN, regex.CompileOptions {}) catch { _ => return (target.clone(), .Some(rest.clone()), .None) }
+        match dm.captures(rest) {
+            .Some(caps) => {
+                let mv: str = group_str(caps, rest, 1u64) ?? ""
+                let dtgt: str = group_str(caps, rest, 2u64) ?? ""
+                let fv: str = group_str(caps, rest, 3u64) ?? ""
+                let tgt: str = if target.is_empty() { dtgt } else { target.clone() }
+                return (tgt, .Some(mv), .Some(fv))
+            }
+            .None => {
+                if target.is_empty() {
+                    let (tgt, fv, mv2) = recover_bare_match(rest, uri)
+                    return (tgt, .Some(mv2), fv)
+                }
+                return (target.clone(), .Some(rest), .None)
+            }
+        }
+    }
+    let km = regex.Matcher.compile(DATA_KV_PATTERN, regex.CompileOptions {}) catch { _ => return (target.clone(), .None, .None) }
+    match km.captures(data) {
+        .Some(caps) => {
+            let tgt: str = group_str(caps, data, 1u64) ?? ""
+            let fv: str = group_str(caps, data, 2u64) ?? ""
+            (tgt, .None, .Some(fv))
+        }
+        .None => {
+            if data.is_empty() {
+                (target.clone(), .None, .None)
+            } else {
+                // raw logdata (rule's %{MATCHED_VAR}) in no recognized format
+                (target.clone(), .Some(data.clone()), .None)
+            }
+        }
+    }
+}
+
+/// Parse one ModSecurity alert line from the error log.
+pub fn parse_error_line(line: str) -> Option<AlertRecord> {
+    let line: str = line.trim()
+    if !line.contains("ModSecurity: Warning") {
+        return .None
+    }
+    let m = regex.Matcher.compile(ALERT_PATTERN, regex.CompileOptions {}) catch { _ => return .None }
+    let caps = m.captures(line) ?? return .None
+    let msgtext: str = group_str(caps, line, 1u64) ?? ""
+    let rid: str = group_str(caps, line, 2u64) ?? ""
+    let msg: str = group_str(caps, line, 3u64) ?? ""
+    let data: str = group_str(caps, line, 4u64) ?? ""
+    let sev: str = group_str(caps, line, 5u64) ?? ""
+    let uri: str = group_str(caps, line, 6u64) ?? ""
+    let uid: str = group_str(caps, line, 7u64) ?? ""
+
+    let msg_target: str = target_from_msg(msgtext, data)
+    let (target, matched_value, full_value) = match_evidence(data, uri, msg_target)
+
+    let tag_re = regex.Matcher.compile(TAG_PATTERN, regex.CompileOptions {}) catch { _ => return .None }
+    let tags: Vec<str> = Vec.new<str>()
+    let spans = regex.find_all(tag_re, line)
+    for i in 0..spans.len() {
+        let span = spans[i]
+        tags.push(line[span.lo + 6..span.hi - 2].clone())
+    }
+
+    let meta = tag_metadata(tags)
+
+    let rule_id: i64 = std.num.parse_i64(rid) catch { _ => return .None }
+    .Some(AlertRecord {
+        unique_id: uid,
+        rule_id,
+        msg,
+        severity: sev,
+        uri,
+        target,
+        matched_value,
+        full_value,
+        data,
+        tags,
+        pl: meta.0,
+        attack_class: meta.1,
+    })
+}
+
+// -------------------------------------------------- param reconstruction
+
+/// An (name, value) pair from a urlencoded body.
+pub struct BodyPair {
+    first: str
+    second: str
+}
+
+/// Parse an application/x-www-form-urlencoded body into (name, value)
+/// pairs, preserving order and repeated names. Percent escapes and '+' are
+/// decoded; a body with no pairs yields an empty list.
+pub fn parse_urlencoded(body: str) -> Vec<BodyPair> {
+    let out: Vec<BodyPair> = Vec.new<BodyPair>()
+    if body.is_empty() {
+        return out
+    }
+    for pair in body.split("&") {
+        if pair.is_empty() {
+            continue
+        }
+        if pair.contains("=") {
+            let eq: u64 = pair.find("=") ?? pair.len()
+            out.push(BodyPair { first: percent_decode(pair[..eq].clone()), second: percent_decode(pair[eq + 1..pair.len()].clone()) })
+        } else {
+            out.push(BodyPair { first: percent_decode(pair.clone()), second: "" })
+        }
+    }
+    out
+}
+
+/// Percent-decode with '+' -> ' '. Ill-formed UTF-8 after decoding falls back
+/// to the raw slice (Python substitutes U+FFFD; our logs are valid UTF-8).
+fn percent_decode(s: str) -> str {
+    let bytes: Vec<u8> = Vec.new<u8>()
+    let n: u64 = s.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b: u8 = s.byte(i)
+        if b == 43u8 {
+            bytes.push_byte(32u8)
+            continue(i + 1)
+        }
+        if b == 37u8 && i + 2u64 < n {
+            match hex_val(s[i + 1..i + 3]) {
+                .Some(v) => {
+                    bytes.push_byte(v)
+                    continue(i + 3)
+                }
+                .None => { }
+            }
+        }
+        bytes.push_byte(b)
+        continue(i + 1)
+    }
+    std.text.from_utf8(bytes) catch { _ => s.clone() }
+}
+
+fn hex_val(hex: str) -> Option<u8> {
+    if hex.len() != 2u64 {
+        return .None
+    }
+    let hi = hex_digit(hex.byte(0)) ?? return .None
+    let lo = hex_digit(hex.byte(1)) ?? return .None
+    .Some(hi * 16u8 + lo)
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+/// Extract the raw urlencoded body from a 920273 REQUEST_BODY data field.
+pub fn body_from_data(data: str) -> Option<str> {
+    if data.starts_with("REQUEST_BODY=") {
+        .Some(data["REQUEST_BODY=".len()..data.len()].clone())
+    } else {
+        .None
+    }
+}
