@@ -2841,3 +2841,388 @@ needs { sql.Db } fails { sql.Error } {
         verdicts: verdicts,
     })
 }
+
+// ------------------------------------------------ request reconstruction
+
+/// One score-breakdown group: byte-identical alerts collapsed with a
+/// count (one alert per parameter instance, e.g. ids[] x9). Every alert
+/// still counts toward the anomaly score: points are multiplied by the
+/// instance count so the breakdown keeps summing to the request score.
+pub struct BreakdownGroup {
+    pub rule_id: i64
+    pub msg: str
+    pub severity: Option<str> = .None
+    pub points: i64
+    pub target: Option<str> = .None
+    pub matched_value: Option<str> = .None
+    pub full_value: Option<str> = .None
+    pub uri: str
+    pub id: i64
+    pub count: u64
+    pub label: Option<str> = .None
+    pub label_note: Option<str> = .None
+    /// raw-line evidence: the untruncated [data] field, the tags, and
+    /// the uid — everything the raw-lines card renders
+    pub data: Option<str> = .None
+    pub tags_list: Vec<str>
+    pub unique_id: str
+    pub total_points: i64
+}
+
+/// The group key: byte-identical means all of these match.
+priv struct GroupKey {
+    rule_id: i64
+    target: str
+    matched_value: str
+    full_value: str
+    msg: str
+    severity: str
+    points: i64
+}
+
+priv fn group_key(a: fpwb.db.Alert) -> GroupKey {
+    GroupKey {
+        rule_id: a.rule_id,
+        target: (a.target ?? "").clone(),
+        matched_value: (a.matched_value ?? "").clone(),
+        full_value: (a.full_value ?? "").clone(),
+        msg: a.msg.clone(),
+        severity: (a.severity ?? "").clone(),
+        points: a.points,
+    }
+}
+
+priv fn keys_equal(k: GroupKey, other: GroupKey) -> bool {
+    k.rule_id == other.rule_id && k.target == other.target
+        && k.matched_value == other.matched_value && k.full_value == other.full_value
+        && k.msg == other.msg && k.severity == other.severity && k.points == other.points
+}
+
+/// Collapse byte-identical alerts into counted rows, first-seen order.
+/// The first labeled alert of each group supplies label and note.
+priv fn breakdown_groups(alerts: Vec<fpwb.db.Alert>) -> Vec<BreakdownGroup> {
+    // counts, first index and first label per key
+    let counts: Vec<GroupKey> = Vec.new<GroupKey>()
+    let count_n: Vec<i64> = Vec.new<i64>()
+    let first_label: Vec<Option<str>> = Vec.new<Option<str>>()
+    let first_note: Vec<Option<str>> = Vec.new<Option<str>>()
+    let idx_of: Map<i64, u64> = Map.new<i64, u64>()
+    for ai in 0..alerts.len() {
+        let a: fpwb.db.Alert = alerts[ai]
+        let k: GroupKey = group_key(a)
+        // find the key's slot (groups are few: linear scan)
+        let slot: u64 = counts.len()
+        loop (si: u64 = 0) {
+            if si >= counts.len() {
+                break
+            }
+            if keys_equal(counts[si], k.clone()) {
+                slot = si
+                break
+            }
+            continue(si + 1u64)
+        }
+        if slot == counts.len() {
+            counts.push(k)
+            count_n.push(1i64)
+            first_label.push(.None)
+            first_note.push(.None)
+            idx_of.insert(slot.to_i64(), ai)
+        } else {
+            count_n[slot] = count_n[slot] + 1i64
+        }
+        if a.label != .None && first_label[slot] == .None {
+            first_label[slot] = a.label.clone()
+            first_note[slot] = a.label_note.clone()
+        }
+    }
+    // emit groups in first-seen order: the anchor alert is at idx_of
+    let out: Vec<BreakdownGroup> = Vec.new<BreakdownGroup>()
+    for gi in 0..counts.len() {
+        let anchor_idx: u64 = idx_of.lookup(gi.to_i64()) ?? 0u64
+        let a: fpwb.db.Alert = alerts[anchor_idx]
+        let count: i64 = count_n[gi]
+        out.push(BreakdownGroup {
+            rule_id: a.rule_id,
+            msg: a.msg.clone(),
+            severity: a.severity.clone(),
+            points: a.points,
+            target: a.target.clone(),
+            matched_value: a.matched_value.clone(),
+            full_value: a.full_value.clone(),
+            uri: a.uri.clone(),
+            id: a.id,
+            count: count.to_u64(),
+            label: first_label[gi].clone(),
+            label_note: first_note[gi].clone(),
+            data: a.data.clone(),
+            tags_list: a.tags_list.clone(),
+            unique_id: a.unique_id.clone(),
+            total_points: a.points * count,
+        })
+    }
+    out
+}
+
+/// One match group rendered back into ModSecurity alert syntax, fields
+/// in their original log order, from what the ingest retains: the
+/// untruncated [msg] and [data], severity, every [tag], [uri] and
+/// [unique_id]. The original log bytes are not stored ([file], [line],
+/// [ver], [hostname] and the engine's match message are dropped at
+/// parse) — the card says so.
+pub fn raw_alert_line(g: BreakdownGroup) -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    parts.push("ModSecurity: Warning. [id \"${g.rule_id}\"]")
+    if !g.msg.is_empty() {
+        parts.push("[msg \"${g.msg}\"]")
+    }
+    if g.data is .Some(d) {
+        if !d.is_empty() {
+            parts.push("[data \"${d}\"]")
+        }
+    }
+    if g.severity is .Some(s) {
+        parts.push("[severity \"${s}\"]")
+    }
+    for t in g.tags_list {
+        parts.push("[tag \"${t}\"]")
+    }
+    if !g.uri.is_empty() {
+        parts.push("[uri \"${g.uri}\"]")
+    }
+    parts.push("[unique_id \"${g.unique_id}\"]")
+    std.text.join(parts, " ")
+}
+
+/// Parameter name a target points at (Option.None when not a parameter
+/// target).
+pub fn param_of_target(tgt: str) -> Option<str> {
+    if tgt.starts_with("TX:paramcounter_ARGS_NAMES:") {
+        // 921180 HPP detections point at the offending parameter name
+        let at: u64 = (tgt.find("ARGS_NAMES:") ?? 0u64) + "ARGS_NAMES:".len()
+        return .Some(tgt[at..].clone())
+    }
+    if tgt.contains(":") && !tgt.starts_with("REQUEST_COOKIES")
+        && !tgt.starts_with("TX:") && !tgt.starts_with("REQUEST_BODY") {
+        let parts: Vec<str> = tgt.split(":")
+        if parts.len() > 1u64 {
+            return .Some(parts[1].clone())
+        }
+    }
+    .None
+}
+
+/// One reconstructed request parameter with its values and rules.
+pub struct ParamEvidence {
+    pub name: str
+    pub values: Vec<str>
+    pub rules: Vec<i64>
+    pub instances: u64
+}
+
+/// One raw-line card row.
+pub struct RawLine {
+    pub count: u64
+    pub line: str
+}
+
+/// Everything alert evidence says about one request.
+pub struct RequestEvidence {
+    /// the raw urlencoded body (from a 920273 REQUEST_BODY data field)
+    pub body: Option<str> = .None
+    pub params: Vec<ParamEvidence>
+    pub score_breakdown: Vec<BreakdownGroup>
+    pub raw_lines: Vec<RawLine>
+    pub n_alerts: u64
+}
+
+/// Reconstruct as much as possible about a request from alert evidence.
+pub fn request_evidence(pid: i64, uid: str) -> RequestEvidence
+needs { sql.Db } fails { sql.Error } {
+    let alerts = fpwb.db.crs_request_alerts(pid, uid.clone())?
+    // per-parameter accumulators (small: one request's alerts only)
+    let names: Vec<str> = Vec.new<str>()
+    let values: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    let rules: Vec<Set<i64>> = Vec.new<Set<i64>>()
+    let instances: Vec<i64> = Vec.new<i64>()
+    let body: Option<str> = .None
+    for ai in 0..alerts.len() {
+        let a: fpwb.db.Alert = alerts[ai]
+        let bd: Option<str> = fpwb.parsers.body_from_data((a.data ?? "").clone())
+        if bd != .None && body == .None {
+            body = bd
+        }
+    }
+    if body is .Some(b) {
+        for pair in fpwb.parsers.parse_urlencoded(b.clone()) {
+            let name: str = pair.first.clone()
+            let slot: u64 = param_slot_of(mut names, mut values, mut rules, mut instances, name.clone())
+            values[slot].push(pair.second.clone())
+            instances[slot] = instances[slot] + 1i64
+        }
+    }
+    // per-parameter values and rule attribution, from alert evidence
+    for ai in 0..alerts.len() {
+        let a: fpwb.db.Alert = alerts[ai]
+        let target: str = (a.target ?? "").clone()
+        let data: str = (a.data ?? "").clone()
+        // per-parameter evidence, e.g. "ARGS:op=Save and continue"
+        if (target.starts_with("ARGS:") || target.starts_with("ARGS_NAMES:"))
+            && a.full_value != .None && !data.is_empty() && !data.starts_with("Matched Data") {
+            let parts: Vec<str> = target.split(":")
+            let name: str = parts[1].clone()
+            let slot: u64 = param_slot_of(mut names, mut values, mut rules, mut instances, name)
+            let fv: str = (a.full_value ?? "").clone()
+            let present = false
+            for v in values[slot] {
+                if v == fv {
+                    present = true
+                }
+            }
+            if !present {
+                values[slot].push(fv)
+            }
+        }
+        // rule attribution per param: rule fired on this param
+        if param_of_target(target) is .Some(name) {
+            let slot: u64 = param_slot_of(mut names, mut values, mut rules, mut instances, name)
+            let _ = rules[slot].insert(a.rule_id)
+        }
+    }
+    // params sorted by name
+    let order: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    for ni in 0..names.len() {
+        order.push((names[ni].clone(), ni))
+    }
+    order.sort_by { a, b =>
+        if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    let params: Vec<ParamEvidence> = Vec.new<ParamEvidence>()
+    for o in order {
+        let slot: u64 = o.1
+        let rule_list: Vec<i64> = Vec.new<i64>()
+        for r in rules[slot].items_view() {
+            rule_list.push(r)
+        }
+        rule_list.sort()
+        let inst: i64 = instances[slot]
+        let inst_or_values: i64 = if inst == 0 {
+            values[slot].len().to_i64()
+        } else {
+            inst
+        }
+        params.push(ParamEvidence {
+            name: names[slot].clone(),
+            values: values[slot].clone(),
+            rules: rule_list,
+            instances: inst_or_values.to_u64(),
+        })
+    }
+    let groups = breakdown_groups(alerts.clone())
+    let raw_lines: Vec<RawLine> = Vec.new<RawLine>()
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        raw_lines.push(RawLine { count: g.count, line: raw_alert_line(g.clone()) })
+    }
+    RequestEvidence {
+        body: body,
+        params: params,
+        score_breakdown: groups,
+        raw_lines: raw_lines,
+        n_alerts: alerts.len(),
+    }
+}
+
+/// The slot of a parameter name in the parallel accumulator vectors,
+/// pushing a fresh slot when the name is new.
+priv fn param_slot_of(mut names: Vec<str>, mut values: Vec<Vec<str>>,
+                      mut rules: Vec<Set<i64>>, mut instances: Vec<i64>, name: str) -> u64 {
+    loop (i: u64 = 0) {
+        if i >= names.len() {
+            break
+        }
+        if names[i] == name {
+            return i
+        }
+        continue(i + 1u64)
+    }
+    names.push(name.clone())
+    values.push(Vec.new<str>())
+    rules.push(Set.new<i64>())
+    instances.push(0i64)
+    names.len() - 1u64
+}
+
+/// One signature sibling: another request sharing the same
+/// (rule, uri, target, value) signature, with its derived verdict.
+pub struct Sibling {
+    pub unique_id: str
+    pub score_in: Option<i64> = .None
+    pub label: str
+    pub stats: ReqStats
+}
+
+@derive(sql.Row)
+priv struct SibRow {
+    unique_id: str
+    score_in: Option<i64> = .None
+    full_value: Option<str> = .None
+    matched_value: Option<str> = .None
+}
+
+/// Other requests sharing the same (rule, uri, target, value) signature.
+///
+/// Anchor and candidate alerts match on rule *and* target. Grouping by
+/// request keeps genuine duplicate alerts from inflating the sibling
+/// count. `value` (Option.Some) filters siblings by their payload
+/// value; Option.None accepts every value.
+pub fn signature_siblings(pid: i64, uid: str, rule_id: i64, target: str,
+                          value: Option<str>) -> Vec<Sibling>
+needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+SELECT r.unique_id AS unique_id, r.score_in AS score_in,
+       a.full_value AS full_value, a.matched_value AS matched_value
+FROM requests r
+JOIN alerts a ON a.project_id = r.project_id AND a.unique_id = r.unique_id
+JOIN alerts anchor ON anchor.project_id = r.project_id AND anchor.unique_id = $uid
+WHERE r.project_id = $pid AND anchor.rule_id = $rule_id AND anchor.target = $target
+  AND a.rule_id = anchor.rule_id AND a.target = anchor.target AND a.uri = anchor.uri
+ORDER BY r.score_in DESC, r.unique_id
+""".query_as<SibRow>()?
+    // group by request (first row = highest score), value-filtered
+    let grouped: Map<str, Option<i64>> = Map.new<str, Option<i64>>()
+    for row in rows {
+        let candidate: str = row.unique_id.clone()
+        if candidate == uid || grouped.contains(candidate) {
+            continue
+        }
+        let candidate_value: Option<str> = match row.full_value {
+            .Some(v) => .Some(v.clone()),
+            .None => row.matched_value.clone(),
+        }
+        if value is .Some(want) {
+            if candidate_value != .Some(want.clone()) {
+                continue
+            }
+        }
+        grouped.insert(candidate, row.score_in.clone())
+    }
+    let derived = request_stats(pid)?
+    let out: Vec<Sibling> = Vec.new<Sibling>()
+    for pair in grouped.entries() {
+        let st: ReqStats = derived.lookup(pair.0.clone()) ?? ReqStats {
+            verdict: "no-alerts",
+            total: 0,
+            tp: 0,
+            fp: 0,
+            unreviewed: 0,
+        }
+        out.push(Sibling {
+            unique_id: pair.0.clone(),
+            score_in: pair.1.clone(),
+            label: st.verdict.clone(),
+            stats: st,
+        })
+    }
+    out
+}

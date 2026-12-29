@@ -321,3 +321,78 @@ test "correlate by value and by endpoint pattern" {
         assert rep2.n_requests > 0u64
     }
 }
+
+@timeout(ms: 120000)
+test "request evidence reconstructs the install.php wizard body" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        // an install.php POST wizard request has full body evidence
+        let alerts = fpwb.db.alerts_iter(pid, .Some(920273), true)?
+        let anchor: Option<str> = .None
+        for a in alerts {
+            if ((a.data ?? "").starts_with("REQUEST_BODY=langcode=en")) {
+                anchor = .Some(a.unique_id.clone())
+            }
+        }
+        let uid: str = anchor ?? return
+        let ev = request_evidence(pid, uid)?
+        let names: Vec<str> = Vec.new<str>()
+        for p in ev.params {
+            names.push(p.name.clone())
+        }
+        let has_langcode = false
+        let has_form_id = false
+        let has_op = false
+        for n in names {
+            if n == "langcode" {
+                has_langcode = true
+            }
+            if n == "form_id" {
+                has_form_id = true
+            }
+            if n == "op" {
+                has_op = true
+            }
+        }
+        assert has_langcode && has_form_id && has_op
+        for p in ev.params {
+            if p.name == "op" {
+                assert p.values.len() == 1u64
+                assert p.values[0] == "Save and continue"
+            }
+        }
+        assert ev.body is .Some(_)
+        assert ev.n_alerts > 0u64
+    }
+}
+
+@timeout(ms: 120000)
+test "signature siblings share the exact (rule, uri, target, value)" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        // the search/node SQLi probe: 152 requests share the exact
+        // signature — the anchor's siblings are the rest
+        let alerts = fpwb.db.alerts_iter(pid, .Some(942100), true)?
+        let anchor: Option<fpwb.db.Alert> = .None
+        for a in alerts {
+            if a.uri == "/drupal/index.php/search/node" && a.target == .Some("ARGS:keys")
+                && a.full_value == .Some("union select from users") {
+                anchor = .Some(a.clone())
+            }
+        }
+        let anc: fpwb.db.Alert = anchor ?? return
+        let sib = signature_siblings(pid, anc.unique_id.clone(), 942100,
+            "ARGS:keys", .Some("union select from users"))?
+        assert sib.len() == 151u64
+        for s in sib {
+            assert s.unique_id != anc.unique_id
+            // every sibling carries its derived verdict and stats
+            assert !s.label.is_empty()
+            assert s.stats.total >= 0u64
+        }
+        // a value filter no sibling matches leaves none
+        let none = signature_siblings(pid, anc.unique_id.clone(), 942100,
+            "ARGS:keys", .Some("a different value"))?
+        assert none.len() == 0u64
+    }
+}
