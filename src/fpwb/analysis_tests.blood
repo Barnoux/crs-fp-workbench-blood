@@ -431,3 +431,474 @@ test "hotspots rank blind spots first with reference numbers" {
         assert gaps.len() == 0u64
     }
 }
+
+// -------------------------------------------- exclusion candidates
+//
+// Ported from tests/test_exclusion_candidates.py. The Python tests act
+// through the web routes (label-value / label-combo / label-group);
+// here the same actions are taken at the db level: record the verdict,
+// then bulk-label the alerts the route's selection would pick. The
+// lens/export rendering tests stay with the web layer.
+
+/// An empty verification record (synthetic projects carry no ingest).
+fn blank_summary() -> fpwb.parsers.VerificationSummary {
+    fpwb.parsers.VerificationSummary {
+        requests: 0, alerts: 0, checked: 0, mismatches: 0,
+        mass_requests: 0, mass_alerts: 0, independent_checked: 0,
+        join_stats: Map.new<str, i64>(), app_host: .None,
+    }
+}
+
+/// A fresh project in its own in-memory DB (Python: project_cleanup).
+fn seed_blank(name: str) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    fpwb.db.init_db()?
+    fpwb.db.create_project(name, blank_summary(), Vec.new<str>(), "netnea")?
+}
+
+/// One blocked request (score 5) with one critical alert — the alert's
+/// 5 points are exactly the scope's, so the cost arithmetic is
+/// deterministic (Python: _synthetic_carrier / _phase_carrier).
+fn carrier(pid: i64, uid: str, rule_id: i64, target: str, matched: str,
+           full: str, uri: str, attack_class: str)
+needs { sql.Db } fails { sql.Error } {
+    let req: fpwb.parsers.AccessRecord = fpwb.parsers.AccessRecord {
+        unique_id: uid.clone(), client_ip: .Some("9.9.9.9"),
+        ts: .Some("2026-01-01 00:00:00"), method: .Some("POST"),
+        uri: .Some(uri.clone()), protocol: .Some("HTTP/2.0"),
+        status: .Some(200), score_in: .Some(5),
+    }
+    let alert: fpwb.parsers.AlertRecord = fpwb.parsers.AlertRecord {
+        unique_id: uid.clone(), rule_id: rule_id, msg: "m", severity: "critical",
+        uri: uri.clone(), target: target.clone(), matched_value: .Some(matched.clone()),
+        full_value: .Some(full.clone()), data: "d", pl: .Some(3),
+        attack_class: .Some(attack_class.clone()),
+    }
+    fpwb.db.insert_dataset(pid, [req], [alert])?
+}
+
+/// The web layer's broad label action (label-value / label-combo with
+/// apply_matches, project label-value as_param): record the FP
+/// verdict, then fill ONLY the unreviewed alerts matching the pattern
+/// (Python: _apply_pattern + _broad_action_alerts).
+fn apply_fp_pattern(pid: i64, kind: str, value: str, note: str)
+needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let vid: i64 = fpwb.db.add_verdict(pid, kind.clone(), value.clone(), FP, .Some(note.clone()))?
+    let matched: Vec<fpwb.db.Alert> = alerts_for_pattern(pid, kind, value, .None)?
+    let ids: Vec<i64> = Vec.new<i64>()
+    for a in matched {
+        if a.label is .None {
+            ids.push(a.id)
+        }
+    }
+    fpwb.db.bulk_set_alert_label(pid, ids, .Some(FP), .Some(note.clone()), .Some("verdict:${vid}"))?
+}
+
+/// The narrow label action (label-value WITHOUT apply_matches): every
+/// alert of this one rule carrying the value, reviewed or not.
+fn apply_fp_value_no_prop(pid: i64, rid: i64, value: str, note: str)
+needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let vid: i64 = fpwb.db.add_verdict(pid, "payload", value.clone(), FP, .Some(note.clone()))?
+    let matched: Vec<fpwb.db.Alert> = alerts_for_value(pid, rid, value)?
+    let ids: Vec<i64> = Vec.new<i64>()
+    for a in matched {
+        ids.push(a.id)
+    }
+    fpwb.db.bulk_set_alert_label(pid, ids, .Some(FP), .Some(note.clone()), .Some("verdict:${vid}"))?
+}
+
+@timeout(ms: 120000)
+test "green payload candidate is costed from the labels" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        apply_fp_pattern(pid, "payload", "union select from users", "owner's search term")?
+        let cands = exclusion_candidates(pid, 5)?
+        assert cands.patterns == 1u64
+        assert cands.candidates == 1u64
+        assert cands.red == 0u64 && cands.amber == 0u64 && cands.green == 1u64
+        let row = cands.rows[0]
+        assert row.kind == "payload" && row.verdict == "green"
+        // the whole scope is confirmed benign: 1,064 alerts, 7 rules
+        assert row.cost.n_fp == 1064u64
+        assert row.cost.n_tp == 0u64 && row.cost.n_unrev == 0u64
+        let want: Vec<i64> = [920273, 942100, 942190, 942200, 942260, 942270, 942480]
+        assert row.rules.len() == want.len()
+        loop (i: u64 = 0) {
+            if i >= want.len() {
+                break
+            }
+            assert row.rules[i] == want[i]
+            continue(i + 1u64)
+        }
+        // writing it would really unblock traffic at the default threshold
+        assert row.cost.unblocks > 0u64 && row.cost.unblocks <= 152u64
+        // the one-sentence why, in the fixed grammar
+        let reason: str = row.reason.clone()
+        assert reason.contains("removes 1,064 alerts")
+        assert reason.contains("0 TPs touched")
+        assert reason.contains("unblocks")
+        // the directive: content-conditioned, every covered rule disarmed
+        let d: str = row.directive.clone()
+        assert d.contains("SecRule ARGS")
+        assert d.contains("\"@streq union select from users\"")
+        assert d.contains("phase:2") && d.contains("pass,nolog")
+        loop (i: u64 = 0) {
+            if i >= row.rules.len() {
+                break
+            }
+            let r: i64 = row.rules[i]
+            assert d.contains("ctl:ruleRemoveById=${r},") || d.ends_with("ctl:ruleRemoveById=${r}\"")
+            continue(i + 1u64)
+        }
+        // stable conf id, resolved into the directive text
+        assert row.conf_id == 10001i64 && d.contains("id:10001")
+    }
+}
+
+@timeout(ms: 120000)
+test "red candidate would let a judged attack through" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        // this rule's alerts turn FP, the other rules' stay unreviewed
+        apply_fp_value_no_prop(pid, 942190, "union select from users", "x")?
+        // a carrier whose only points are the scope's: blocked at 5,
+        // the exclusion would leave it at 0
+        carrier(pid, "u-red-attack", 942100, "ARGS:keys", "union sel",
+                "union select from users", "/drupal/index.php/search/node", "attack-sqli")?
+        let n: i64 = fpwb.db.label_alert_group(pid, "u-red-attack", 942100, "ARGS:keys",
+                                               .Some("union sel"),
+                                               .Some("union select from users"),
+                                               .Some(TP), .Some("real probe"))?
+        assert n == 1i64
+        let cands = exclusion_candidates(pid, 5)?
+        assert cands.red == 1u64
+        let row = cands.rows[0]
+        assert row.verdict == "red"
+        assert row.cost.n_tp == 1u64
+        assert row.cost.tp_slips.len() == 1u64
+        assert row.cost.tp_slips[0] == "u-red-attack"
+        let reason: str = row.reason.clone()
+        assert reason.contains("would let 1 blocked attack request through")
+        assert reason.contains("drops below 5")
+        assert reason.contains("do not write")
+    }
+}
+
+@timeout(ms: 120000)
+test "TP silenced on a still-blocked request stays green with the note" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        apply_fp_pattern(pid, "payload", "union select from users", "owner's search term")?
+        // a carrier whose score stays >= 5 even with every scope
+        // point removed — the demo's high-score carriers
+        let alerts: Vec<fpwb.db.Alert> = alerts_for_pattern(pid, "payload", "union select from users", .None)?
+        let scores: Map<str, i64> = Map.new<str, i64>()
+        for r in fpwb.db.requests_iter(pid)? {
+            scores.insert(r.unique_id.clone(), (r.score_in ?? 0))
+        }
+        let pts: Map<str, i64> = Map.new<str, i64>()
+        for a in alerts {
+            let uid: str = a.unique_id.clone()
+            pts.insert(uid.clone(), ((pts.lookup(uid) ?? 0) + a.points))
+        }
+        let victim_uid: str = ""
+        let victim_rule: i64 = 0
+        let victim_target: str = ""
+        let victim_matched: Option<str> = .None
+        let victim_full: Option<str> = .None
+        let found: bool = false
+        for a in alerts {
+            let uid: str = a.unique_id.clone()
+            let s: i64 = scores.lookup(uid.clone()) ?? 0
+            let p: i64 = pts.lookup(uid.clone()) ?? 0
+            if !found && s >= 5 && s - p >= 5 {
+                found = true
+                victim_uid = uid
+                victim_rule = a.rule_id
+                victim_target = (a.target ?? "").clone()
+                victim_matched = a.matched_value.clone()
+                victim_full = a.full_value.clone()
+            }
+        }
+        assert found
+        // explicit re-judgment: this carrier's match group is a real attack
+        let n: i64 = fpwb.db.label_alert_group(pid, victim_uid, victim_rule, victim_target,
+                                               victim_matched, victim_full,
+                                               .Some(TP), .Some("real probe"))?
+        assert n >= 1i64
+        let cands = exclusion_candidates(pid, 5)?
+        assert cands.green == 1u64 && cands.red == 0u64
+        let row = cands.rows[0]
+        assert row.verdict == "green"
+        assert row.cost.n_tp >= 1u64
+        assert row.cost.tp_slips.len() == 0u64
+        let reason: str = row.reason.clone()
+        assert reason.contains("silences")
+        assert reason.contains("all stay above 5")
+        assert !reason.contains("0 TPs touched")
+    }
+}
+
+@timeout(ms: 120000)
+test "greedy rank is a badge per green candidate" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        apply_fp_pattern(pid, "payload", "union select from users", "v1")?
+        apply_fp_pattern(pid, "payload", "0x034", "v2")?
+        let cands = exclusion_candidates(pid, 5)?
+        let greens: Vec<Candidate> = Vec.new<Candidate>()
+        for r in cands.rows {
+            if r.verdict == "green" {
+                greens.push(r.clone())
+            }
+        }
+        assert greens.len() >= 2u64
+        // every green carries one badge, and the badges are 1..k
+        let ranks: Vec<i64> = Vec.new<i64>()
+        for r in greens {
+            ranks.push(r.greedy_rank)
+        }
+        ranks.sort()
+        loop (i: u64 = 0) {
+            if i >= ranks.len() {
+                break
+            }
+            assert ranks[i] == (i + 1u64).to_i64()
+            continue(i + 1u64)
+        }
+        // rank #1 is what writing next buys the most (the old 'next pick')
+        let one_key: str = ""
+        let best_key: str = ""
+        let best_unblocks: i64 = -1
+        let best_mass: i64 = -1
+        for r in greens {
+            if r.greedy_rank == 1 {
+                one_key = r.key.clone()
+            }
+            let ub: i64 = r.cost.unblocks.to_i64()
+            let m: i64 = r.cost.mass
+            if ub > best_unblocks || (ub == best_unblocks && m > best_mass) {
+                best_key = r.key.clone()
+                best_unblocks = ub
+                best_mass = m
+            }
+        }
+        assert one_key != "" && one_key == best_key
+    }
+}
+
+@timeout(ms: 120000)
+test "dependency flags name feeds and armed feeders" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        // both alerts are synthetic: a real ingest can never produce a
+        // 921170 alert (the rule never logs), so the wiring is proven here
+        carrier(pid, "u-dep", 921180, "ARGS:q", "zz", "zz-dep",
+                "/drupal/index.php/search/node", "attack-sqli")?
+        carrier(pid, "u-feed", 921170, "ARGS:r", "zz", "zz-feed",
+                "/drupal/index.php/search/node", "attack-sqli")?
+        apply_fp_pattern(pid, "payload", "zz-dep", "v1")?
+        apply_fp_pattern(pid, "payload", "zz-feed", "v2")?
+        let cands = exclusion_candidates(pid, 5)?
+        let dep_armed: bool = false
+        let dep_feeds_empty: bool = false
+        let feed_feeds: bool = false
+        let feed_armed_empty: bool = false
+        for r in cands.rows {
+            if r.key == "payload:zz-dep" {
+                dep_armed = r.feeders_armed.len() == 1u64 && r.feeders_armed[0] == 921170
+                dep_feeds_empty = r.feeds.len() == 0u64
+            }
+            if r.key == "payload:zz-feed" {
+                feed_feeds = r.feeds.len() == 1u64 && r.feeds[0] == 921180
+                feed_armed_empty = r.feeders_armed.len() == 0u64
+            }
+        }
+        assert dep_armed && dep_feeds_empty
+        assert feed_feeds && feed_armed_empty
+    }
+}
+
+@timeout(ms: 120000)
+test "amber candidate names the unreviewed exposure" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        apply_fp_value_no_prop(pid, 942100, "union select from users", "x")?
+        let cands = exclusion_candidates(pid, 5)?
+        assert cands.amber == 1u64
+        let row = cands.rows[0]
+        // exactly this rule's alerts for the value are confirmed; the
+        // rest of the pattern's 1,064-alert scope is the exposure
+        let labeled: u64 = alerts_for_value(pid, 942100, "union select from users")?.len()
+        assert row.cost.n_fp == labeled
+        assert row.cost.n_unrev == 1064u64 - labeled
+        let reason: str = row.reason.clone()
+        assert reason.contains("unreviewed alert")
+        assert reason.contains("judge them first")
+    }
+}
+
+@timeout(ms: 120000)
+test "param candidate directive covers name and values" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        // project-scoped as_param: every matching unreviewed alert
+        // (ARGS:keys + ARGS_NAMES:keys, all rules) is labeled
+        apply_fp_pattern(pid, "param", "keys", "the search parameter")?
+        let cands = exclusion_candidates(pid, 5)?
+        let row = cands.rows[0]
+        assert row.kind == "param" && row.verdict == "green"
+        let d: str = row.directive.clone()
+        assert d.starts_with("SecRule &ARGS:keys \"@ge 1\"")
+        assert d.contains("phase:2")
+        loop (i: u64 = 0) {
+            if i >= row.rules.len() {
+                break
+            }
+            let r: i64 = row.rules[i]
+            assert d.contains("ctl:ruleRemoveTargetById=${r};ARGS:keys,")
+            assert d.contains("ctl:ruleRemoveTargetById=${r};ARGS_NAMES:keys")
+            continue(i + 1u64)
+        }
+    }
+}
+
+@timeout(ms: 120000)
+test "combo candidate directive is endpoint-scoped" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        apply_fp_pattern(pid, "combo", "/drupal/index.php/search/node\tARGS:keys", "benign search combo")?
+        let cands = exclusion_candidates(pid, 5)?
+        let row = cands.rows[0]
+        assert row.kind == "combo" && row.verdict == "green"
+        let d: str = row.directive.clone()
+        assert d.contains("SecRule REQUEST_URI \"@beginsWith /drupal/index.php/search/node\"")
+        assert d.contains("phase:1")
+        loop (i: u64 = 0) {
+            if i >= row.rules.len() {
+                break
+            }
+            let r: i64 = row.rules[i]
+            assert d.contains("ctl:ruleRemoveTargetById=${r};ARGS:keys")
+            continue(i + 1u64)
+        }
+    }
+}
+
+@timeout(ms: 120000)
+test "payload and param verdicts stay separate rows" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        apply_fp_pattern(pid, "payload", "union select from users", "v1")?
+        apply_fp_pattern(pid, "param", "keys", "whole parameter is benign")?
+        let cands = exclusion_candidates(pid, 5)?
+        assert cands.rows.len() == 2u64
+        let kinds: Vec<str> = Vec.new<str>()
+        for r in cands.rows {
+            kinds.push(r.kind.clone())
+        }
+        kinds.sort()
+        assert kinds.len() == 2u64 && kinds[0] == "param" && kinds[1] == "payload"
+    }
+}
+
+@timeout(ms: 120000)
+test "cookie payload candidate targets the cookie collection" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        apply_fp_pattern(pid, "payload", "0x034", "session cookie hex collision")?
+        let cands = exclusion_candidates(pid, 5)?
+        let found: bool = false
+        for r in cands.rows {
+            if r.identity == "0x034" {
+                found = true
+                let d: str = r.directive.clone()
+                assert d.contains("SecRule REQUEST_COOKIES_NAMES")
+                assert d.contains("\"@streq SESS")
+                assert d.contains("phase:1")
+                assert d.contains("ruleRemoveTargetById=942450;REQUEST_COOKIES:SESS")
+                assert !d.contains("TODO")
+                assert !d.contains("\"@streq 0x034\"")
+            }
+        }
+        assert found
+    }
+}
+
+@timeout(ms: 120000)
+test "phase-1 rule is dead weight in a param candidate" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_blank("phase-reach-mixed")?
+        // both alerts sit on the same parameter; one rule is phase 2
+        carrier(pid, "u-live", 942100, "ARGS:greeting", "a", "hello", "/site/login", "attack-protocol")?
+        carrier(pid, "u-dead", 920180, "ARGS:greeting", "a", "hello", "/site/login", "attack-protocol")?
+        apply_fp_pattern(pid, "param", "greeting", "benign greeting")?
+        let cands = exclusion_candidates(pid, 5)?
+        let row = cands.rows[0]
+        assert row.kind == "param" && row.phase == 2
+        // the pattern's scope, split by reachability
+        assert row.rules.len() == 2u64 && row.rules[0] == 920180 && row.rules[1] == 942100
+        assert row.dead_rules.len() == 1u64 && row.dead_rules[0] == 920180
+        assert row.reach_rules.len() == 1u64 && row.reach_rules[0] == 942100
+        // the cost counts only the silencible alert: 5 pts, 1 request
+        // unblocked; the dead alert's points never come off
+        assert row.cost.mass == 5i64 && row.cost.n_fp == 1u64
+        assert row.cost.unblocks == 1u64 && row.cost.n_dead_alerts == 1u64
+        assert row.reason.clone().contains("out of reach from phase 2")
+        let d: str = row.directive.clone()
+        assert d.contains("phase:2")
+        assert d.contains("ruleRemoveTargetById=942100;ARGS:greeting")
+        assert d.contains("TODO: phase-1 rule(s) 920180")
+        // the dead rule appears nowhere else in the written line
+        assert !d.replace("phase-1 rule(s) 920180", "").contains("920180")
+    }
+}
+
+@timeout(ms: 120000)
+test "all-dead candidate writes no rule" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_blank("phase-reach-all-dead")?
+        carrier(pid, "u-only", 920180, "ARGS:token", "a", "t0ps3cret", "/site/login", "attack-protocol")?
+        apply_fp_pattern(pid, "param", "token", "CSRF token")?
+        let cands = exclusion_candidates(pid, 5)?
+        let row = cands.rows[0]
+        assert row.kind == "param" && row.n_rules == 0u64
+        assert row.dead_rules.len() == 1u64 && row.dead_rules[0] == 920180
+        assert row.cost.mass == 0i64 && row.cost.unblocks == 0u64
+        let d: str = row.directive.clone()
+        assert d.starts_with("# ")
+        assert d.contains("silences nothing")
+    }
+}
+
+@timeout(ms: 120000)
+test "phase-1 combo candidate reaches phase-1 rules" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_blank("phase-reach-combo")?
+        carrier(pid, "u-c", 920180, "ARGS:greeting", "a", "hello", "/site/login", "attack-protocol")?
+        apply_fp_pattern(pid, "combo", "/site/login\tARGS:greeting", "login form")?
+        let cands = exclusion_candidates(pid, 5)?
+        let row = cands.rows[0]
+        assert row.kind == "combo" && row.phase == 1
+        assert row.dead_rules.len() == 0u64 && row.n_rules == 1u64
+        let d: str = row.directive.clone()
+        assert d.contains("phase:1")
+        assert d.contains("ruleRemoveTargetById=920180;ARGS:greeting")
+        assert !d.contains("TODO")
+    }
+}
+
+@timeout(ms: 120000)
+test "phase-1 cookie candidate reaches phase-1 rules" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_blank("phase-reach-cookie")?
+        carrier(pid, "u-k", 920180, "REQUEST_COOKIES:sess", "a", "hex-hex", "/site/login", "attack-protocol")?
+        apply_fp_pattern(pid, "payload", "hex-hex", "session cookie")?
+        let cands = exclusion_candidates(pid, 5)?
+        let row = cands.rows[0]
+        assert row.kind == "payload" && row.phase == 1
+        assert row.dead_rules.len() == 0u64
+        let d: str = row.directive.clone()
+        assert d.contains("SecRule REQUEST_COOKIES_NAMES") && d.contains("phase:1")
+        assert d.contains("ruleRemoveTargetById=920180;REQUEST_COOKIES:sess")
+    }
+}

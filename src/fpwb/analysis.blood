@@ -3832,3 +3832,940 @@ needs { sql.Db } fails { sql.Error } {
     }
     rows
 }
+
+// ------------------------------------------------ exclusion candidates
+//
+// The prospective half of the cost model: each live false-positive
+// verdict pattern implies the ModSecurity exclusion that carries it
+// into the WAF conf — and the candidate is costed LIVE from the
+// analyst's own labels before a single line is written:
+//
+//   red    the pattern's scope touches a judged true positive — writing
+//          the exclusion would disarm an attack the analyst flagged.
+//   amber  unreviewed alerts also match the scope — judge them first or
+//          keep the narrower lines.
+//   green  every alert in scope is confirmed benign — safe to write.
+
+/// Escape a literal for a ModSecurity operator argument string.
+pub fn ms_escape(literal: str) -> str {
+    let out: str = literal.replace("\\", "\\\\")
+    out.replace("\"", "\\\"")
+}
+
+/// The phase the candidate's condition can run in. Endpoint conditions
+/// (REQUEST_URI) and cookie-name conditions exist in phase 1;
+/// parameter content and parameter presence exist only in phase 2,
+/// after the body has been parsed.
+priv fn condition_phase(kind: str, alerts: Vec<fpwb.db.Alert>) -> i64 {
+    if kind == "combo" {
+        return 1
+    }
+    if kind == "param" {
+        return 2
+    }
+    // payload: cookie-name-only scopes are phase 1
+    let fams: Set<str> = Set.new<str>()
+    let only_cookies = true
+    let has_target = false
+    for a in alerts {
+        let t: str = (a.target ?? "").clone()
+        if t.is_empty() {
+            continue
+        }
+        has_target = true
+        let parts: Vec<str> = t.split(":")
+        let fam: str = parts[0].clone()
+        let _ = fams.insert(fam)
+    }
+    for f in fams.items_view() {
+        if f != "REQUEST_COOKIES" {
+            only_cookies = false
+        }
+    }
+    if has_target && only_cookies {
+        return 1
+    }
+    2
+}
+
+/// Which of the pattern's rules the candidate can actually reach.
+///
+/// A ctl action only disarms rules that execute AFTER it. Placed before
+/// the CRS include (the export's placement convention), a phase-1
+/// exclusion reaches every rule; a phase-2 exclusion can never remove
+/// a phase-1 rule — those ctl lines are silent no-ops, so they are
+/// split out here instead of being written (the phase fact is the KB's
+/// generated layer, fpwb.kb.phase; a rule unknown to the KB is treated
+/// as reachable — dead-marking without evidence would be worse than
+/// the line itself).
+///
+/// Returns (condition phase, dead rule ids sorted, the alerts the
+/// written conf would actually silence).
+priv fn reachable_split(kind: str, alerts: Vec<fpwb.db.Alert>) -> (i64, Vec<i64>, Vec<fpwb.db.Alert>) {
+    let phase: i64 = condition_phase(kind, alerts.clone())
+    let dead: Vec<i64> = Vec.new<i64>()
+    if phase == 2 {
+        let dead_set: Set<i64> = Set.new<i64>()
+        for a in alerts.clone() {
+            if fpwb.kb.phase(a.rule_id) == .Some(1) {
+                let _ = dead_set.insert(a.rule_id)
+            }
+        }
+        for d in dead_set.items_view() {
+            dead.push(d)
+        }
+        dead.sort()
+    }
+    let reach: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
+    for a in alerts {
+        let is_dead = {
+            let hit = false
+            for d in dead {
+                if d == a.rule_id {
+                    hit = true
+                }
+            }
+            hit
+        }
+        if !is_dead {
+            reach.push(a.clone())
+        }
+    }
+    (phase, dead, reach)
+}
+
+/// The honest remark for rules a phase-2 condition cannot reach.
+priv fn dead_rules_comment(dead: Vec<i64>) -> str {
+    let ids: Vec<str> = Vec.new<str>()
+    for d in dead {
+        ids.push("${d}")
+    }
+    let joined: str = std.text.join(ids, ", ")
+    "  # TODO: phase-1 rule(s) ${joined} execute before this phase-2 exclusion — their ctl lines would be no-ops here; cover them with a phase-1 companion condition"
+}
+
+/// Content-conditioned runtime exclusion: when any parameter carries
+/// this exact content, the rules it fired on stop scoring. The
+/// variables come from the alerts the pattern actually touched
+/// (measured, not guessed).
+///
+/// A pattern that only ever fired on REQUEST_COOKIES gets the honest
+/// cookie exclusion instead of an ARGS condition that can never match:
+/// scope by the cookie NAME (REQUEST_COOKIES_NAMES, phase 1 — cookies
+/// exist before the body is parsed), removing the rule's target for
+/// that cookie.
+pub fn payload_directive(value: str, rules: Vec<i64>, alerts: Vec<fpwb.db.Alert>, phase: i64) -> str {
+    let fams: Set<str> = Set.new<str>()
+    let cookies: Set<str> = Set.new<str>()
+    for a in alerts {
+        let t: str = (a.target ?? "").clone()
+        if t.is_empty() {
+            continue
+        }
+        let parts: Vec<str> = t.split(":")
+        let _ = fams.insert(parts[0].clone())
+        if t.starts_with("REQUEST_COOKIES:") {
+            let _ = cookies.insert(t[16..].clone())
+        }
+    }
+    let only_cookies = {
+        let ok = true
+        for f in fams.items_view() {
+            if f != "REQUEST_COOKIES" {
+                ok = false
+            }
+        }
+        ok
+    }
+    if only_cookies && cookies.len() > 0u64 {
+        let names: Vec<str> = Vec.new<str>()
+        for c in cookies.items_view() {
+            names.push(c.clone())
+        }
+        names.sort()
+        let cond: str = if names.len() == 1u64 {
+            "@streq ${ms_escape(names[0].clone())}"
+        } else {
+            let alt: Vec<str> = Vec.new<str>()
+            for n in names {
+                alt.push(ms_escape(n))
+            }
+            "@rx ^(${std.text.join(alt, "|")})$"
+        }
+        let ctls: Vec<str> = Vec.new<str>()
+        for r in rules {
+            for n in names {
+                ctls.push("ctl:ruleRemoveTargetById=${r};REQUEST_COOKIES:${ms_escape(n.clone())}")
+            }
+        }
+        return "SecRule REQUEST_COOKIES_NAMES \"${cond}\" \"id:{conf_id},phase:${phase},pass,nolog,${std.text.join(ctls, ",")}\""
+    }
+    let vars: Vec<str> = Vec.new<str>()
+    let todo: Vec<str> = Vec.new<str>()
+    let fam_sorted: Vec<str> = Vec.new<str>()
+    for f in fams.items_view() {
+        fam_sorted.push(f.clone())
+    }
+    fam_sorted.sort()
+    for fam in fam_sorted {
+        if fam == "ARGS" {
+            vars.push("ARGS")
+        } else {
+            if fam == "ARGS_NAMES" {
+                vars.push("ARGS_NAME")
+            } else {
+                todo.push(fam.clone())
+            }
+        }
+    }
+    if vars.len() == 0u64 {
+        vars.push("ARGS")    // no parameter evidence: the honest default + TODO
+    }
+    let ctls: Vec<str> = Vec.new<str>()
+    for r in rules {
+        ctls.push("ctl:ruleRemoveById=${r}")
+    }
+    let out: str = "SecRule ${std.text.join(vars, "|")} \"@streq ${ms_escape(value)}\" \"id:{conf_id},phase:${phase},pass,nolog,${std.text.join(ctls, ",")}\""
+    if todo.len() > 0u64 {
+        return "${out}  # TODO: also fires on ${std.text.join(todo, ", ")} — extend the condition"
+    }
+    out
+}
+
+/// Parameter-scoped exclusion: when the parameter is submitted, the
+/// rules that fired on it skip it — the name echo and every value
+/// (phase 2: the target must be parsed out of the body first).
+pub fn param_directive(name: str, rules: Vec<i64>) -> str {
+    let ctls: Vec<str> = Vec.new<str>()
+    for r in rules {
+        ctls.push("ctl:ruleRemoveTargetById=${r};ARGS:${name},ctl:ruleRemoveTargetById=${r};ARGS_NAMES:${name}")
+    }
+    "SecRule &ARGS:${name} \"@ge 1\" \"id:{conf_id},phase:2,pass,nolog,${std.text.join(ctls, ",")}\""
+}
+
+/// Endpoint-scoped exclusion: on this URI (the stored sub-split
+/// pattern — {id} segments become the path prefix before them),
+/// remove the rule's target — or the whole rule when the sub-split
+/// had no variable.
+pub fn combo_directive(uri: str, target: str, rules: Vec<i64>) -> str {
+    let cond: str = if uri.contains("{id}") {
+        let parts: Vec<str> = uri.split("{id}")
+        "\"@beginsWith ${ms_escape(parts[0].clone())}\""
+    } else {
+        "\"@beginsWith ${ms_escape(uri)}\""
+    }
+    let ctls: Vec<str> = Vec.new<str>()
+    if !target.is_empty() {
+        for r in rules {
+            ctls.push("ctl:ruleRemoveTargetById=${r};${target}")
+        }
+    } else {
+        for r in rules {
+            ctls.push("ctl:ruleRemoveById=${r}")
+        }
+    }
+    "SecRule REQUEST_URI ${cond} \"id:{conf_id},phase:1,pass,nolog,${std.text.join(ctls, ",")}\""
+}
+
+/// The live cost of one exclusion scope, from the analyst's own labels.
+pub struct CandidateCost {
+    pub n_fp: u64
+    pub mass: i64
+    pub n_tp: u64
+    pub n_tp_reqs: u64
+    /// attack requests that would slip below the threshold
+    pub tp_slips: Vec<str>
+    pub n_unrev: u64
+    pub unblocks: u64
+    pub unblock_uids: Vec<str>
+    pub n_reqs: u64
+    pub resid_pct: i64
+    /// top 3 residual rules, most_common
+    pub residual: Vec<i64>
+    pub threshold: i64
+    pub phase: i64
+    pub dead_rules: Vec<i64>
+    pub n_dead_alerts: u64
+    /// the TP rule a red sentence names
+    pub tp_rule: Option<i64> = .None
+    /// where the unreviewed exposure lives
+    pub unrev_where: Option<str> = .None
+}
+
+/// The live cost of an exclusion scope, from the analyst's own labels.
+///
+/// `alerts` are the alerts the written conf can actually reach (a
+/// phase-2 exclusion cannot silence a phase-1 rule — see
+/// reachable_split); `all_alerts` is the whole pattern scope, kept for
+/// the amber gate: unreviewed alerts anywhere in the pattern are
+/// judgment owed, whether or not this line silences them.
+///
+/// FP benefit: alerts in scope already confirmed benign (and the
+/// requests they would unblock at the project's threshold).
+/// Collateral: TPs in scope — costed EXACTLY, the way CRS actually
+/// decides: the exclusion removes every scope alert's points from its
+/// request (ModSecurity does not know the analyst's labels), so an
+/// attack request only slips when its score crosses below the
+/// threshold with those points gone. Exposure: unreviewed alerts the
+/// scope would also disarm. Residual: the other rules still firing on
+/// the same requests — defense in depth.
+pub fn candidate_cost(alerts: Vec<fpwb.db.Alert>, covered_rules: Set<i64>,
+                      scores: Map<str, i64>, rules_per_uid: Map<str, Vec<i64>>,
+                      threshold: i64, tp_uids: Set<str>,
+                      all_alerts: Vec<fpwb.db.Alert>,
+                      dead_rules: Vec<i64>, n_dead_alerts: u64, phase: i64) -> CandidateCost {
+    let n_fp: u64 = 0
+    let mass: i64 = 0
+    let n_tp: u64 = 0
+    let tp_uid_set: Set<str> = Set.new<str>()
+    let n_unrev: u64 = 0
+    // FP points per uid; scope points per uid (exact TP side)
+    let fp_pts: Map<str, i64> = Map.new<str, i64>()
+    let scope_pts: Map<str, i64> = Map.new<str, i64>()
+    let fp_uids: Set<str> = Set.new<str>()
+    for ai in 0..alerts.len() {
+        let a: fpwb.db.Alert = alerts[ai]
+        let uid: str = a.unique_id.clone()
+        scope_pts.insert(uid.clone(), ((scope_pts.lookup(uid) ?? 0) + a.points))
+        let lab: Option<str> = a.label.clone()
+        if lab == .Some(FP) {
+            n_fp += 1
+            mass += a.points
+            fp_pts.insert(uid.clone(), ((fp_pts.lookup(uid) ?? 0) + a.points))
+            let _ = fp_uids.insert(uid.clone())
+        } else {
+            if lab == .Some(TP) {
+                n_tp += 1
+                let _ = tp_uid_set.insert(uid)
+            }
+        }
+    }
+    for ai in 0..all_alerts.len() {
+        let a: fpwb.db.Alert = all_alerts[ai]
+        let lab: Option<str> = a.label.clone()
+        if lab != .Some(FP) && lab != .Some(TP) {
+            n_unrev += 1
+        }
+    }
+    // requests this line would unblock
+    let unblock_uids: Vec<str> = Vec.new<str>()
+    for pair in fp_pts.entries() {
+        let uid: str = pair.0
+        let pts: i64 = pair.1
+        let s: i64 = scores.lookup(uid) ?? 0
+        if s >= threshold && s - pts < threshold {
+            unblock_uids.push(uid.clone())
+        }
+    }
+    unblock_uids.sort()
+    // attack requests that would slip (exact TP cost)
+    let tp_slips: Vec<str> = Vec.new<str>()
+    for pair in scope_pts.entries() {
+        let uid: str = pair.0
+        let pts: i64 = pair.1
+        let s: i64 = scores.lookup(uid) ?? 0
+        if tp_uids.contains(uid) && s >= threshold && s - pts < threshold {
+            tp_slips.push(uid.clone())
+        }
+    }
+    tp_slips.sort()
+    // residual rules on the FP requests
+    let residual: Map<i64, i64> = Map.new<i64, i64>()
+    let residual_first: Map<i64, u64> = Map.new<i64, u64>()
+    let n_resid: u64 = 0
+    let seq: u64 = 0
+    for uid in fp_uids.items_view() {
+        let rules: Vec<i64> = rules_per_uid.lookup(uid) ?? Vec.new<i64>()
+        let others: Vec<i64> = Vec.new<i64>()
+        for r in rules {
+            if !covered_rules.contains(r) {
+                others.push(r)
+            }
+        }
+        if others.len() > 0u64 {
+            n_resid += 1
+            for r in others {
+                if !residual.contains(r) {
+                    residual_first.insert(r, seq)
+                }
+                residual.insert(r, ((residual.lookup(r) ?? 0) + 1))
+                seq += 1u64
+            }
+        }
+    }
+    let resid_pct: i64 = if fp_uids.len() > 0u64 {
+        ((100 * n_resid) / fp_uids.len()).to_i64()
+    } else {
+        0
+    }
+    // top-3 residual most_common
+    let res_rows: Vec<(i64, i64, u64)> = Vec.new<(i64, i64, u64)>()
+    for pair in residual.entries() {
+        res_rows.push((pair.0, pair.1, (residual_first.lookup(pair.0) ?? 0u64)))
+    }
+    res_rows.sort_by { a, b =>
+        if a.1 > b.1 { std.Ordering.Less } else if a.1 < b.1 { std.Ordering.Greater } else {
+            if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
+        }
+    }
+    let residual_top: Vec<i64> = Vec.new<i64>()
+    let rlim: u64 = if res_rows.len() < 3u64 { res_rows.len() } else { 3u64 }
+    loop (i: u64 = 0) {
+        if i >= rlim {
+            break
+        }
+        residual_top.push(res_rows[i].0)
+        continue(i + 1u64)
+    }
+    // scope context: the concrete example a red/amber sentence names
+    let tp_rule: Option<i64> = .None
+    for ai in 0..alerts.len() {
+        let a: fpwb.db.Alert = alerts[ai]
+        if a.label == .Some(TP) {
+            tp_rule = .Some(a.rule_id)
+            break
+        }
+    }
+    let unrev_where: Option<str> = .None
+    for ai in 0..all_alerts.len() {
+        let a: fpwb.db.Alert = all_alerts[ai]
+        let lab: Option<str> = a.label.clone()
+        if lab != .Some(FP) && lab != .Some(TP) {
+            unrev_where = .Some("rule ${a.rule_id} on ${a.uri}")
+            break
+        }
+    }
+    CandidateCost {
+        n_fp: n_fp,
+        mass: mass,
+        n_tp: n_tp,
+        n_tp_reqs: tp_uid_set.len(),
+        tp_slips: tp_slips,
+        n_unrev: n_unrev,
+        unblocks: unblock_uids.len(),
+        unblock_uids: unblock_uids,
+        n_reqs: fp_uids.len(),
+        resid_pct: resid_pct,
+        residual: residual_top,
+        threshold: threshold,
+        phase: phase,
+        dead_rules: dead_rules.clone(),
+        n_dead_alerts: n_dead_alerts,
+        tp_rule: tp_rule,
+        unrev_where: unrev_where,
+    }
+}
+
+/// red / amber / green — the candidate's verdict from its live cost.
+pub fn cost_verdict(cost: CandidateCost) -> str {
+    if cost.tp_slips.len() > 0u64 {
+        return "red"
+    }
+    if cost.n_unrev > 0u64 {
+        return "amber"
+    }
+    "green"
+}
+
+/// The OWASP_CRS tag alternative for a candidate covering many rules
+/// (None when the KB cannot answer the tag).
+pub struct TagAlt {
+    pub tag: str
+    pub total: u64
+    pub observed: u64
+    pub extra: u64
+}
+
+/// One verdict pattern's exclusion candidate, fully costed.
+pub struct Candidate {
+    pub kind: str
+    pub verdict_id: i64
+    pub identity: str
+    pub key: str
+    pub value: str
+    pub uri: str
+    pub target: str
+    pub note: str
+    pub rules: Vec<i64>
+    pub reach_rules: Vec<i64>
+    pub n_rules: u64
+    pub dead_rules: Vec<i64>
+    pub phase: i64
+    pub tag_alt: Option<TagAlt> = .None
+    pub cost: CandidateCost
+    pub verdict: str
+    pub reason: str
+    pub directive: str
+    pub feeds: Vec<i64> = []
+    pub feeders_armed: Vec<i64> = []
+    pub greedy_rank: i64 = 0
+    pub conf_id: i64 = 0
+}
+
+/// Live false-positive verdicts -> costed exclusion candidates: the
+/// stat summary plus ranked candidate rows, one per live FP pattern.
+pub struct ExclusionCandidates {
+    pub patterns: u64
+    pub candidates: u64
+    pub red: u64
+    pub amber: u64
+    pub green: u64
+    pub threshold: i64
+    pub rows: Vec<Candidate>
+}
+
+/// The one-sentence why. Fixed slots, same order every time; the
+/// badge carries the verdict, the sentence carries the reason and
+/// the fix.
+pub fn cost_reason(cost: CandidateCost) -> str {
+    if cost.tp_slips.len() > 0u64 {
+        let rule: str = if cost.tp_rule is .Some(r) {
+            " (e.g. rule ${r})"
+        } else {
+            ""
+        }
+        return "would let ${pc(cost.tp_slips.len().to_i64(), "blocked attack request", .None)} through${rule} — their score drops below ${cost.threshold} with this exclusion — do not write it"
+    }
+    if cost.n_unrev > 0u64 {
+        let where_s: str = if cost.unrev_where is .Some(w) {
+            ", top: ${w.clone()}"
+        } else {
+            ""
+        }
+        return "${pc(cost.n_unrev.to_i64(), "unreviewed alert", .None)} also match the scope${where_s} — judge them first or keep the narrow lines"
+    }
+    let tp_note: str = if cost.n_tp > 0u64 {
+        "silences ${pc(cost.n_tp.to_i64(), "TP alert", .None)} on ${pc(cost.n_tp_reqs.to_i64(), "attack request", .None)} — all stay above ${cost.threshold}"
+    } else {
+        "0 TPs touched"
+    }
+    let parts: Vec<str> = Vec.new<str>()
+    parts.push("removes ${pc(cost.n_fp.to_i64(), "alert", .None)} · ${comma_i64(cost.mass)} pts · ${tp_note}")
+    if cost.unblocks > 0u64 {
+        parts.push("unblocks ${pc(cost.unblocks.to_i64(), "blocked request", .None)}")
+    }
+    if cost.resid_pct > 0 {
+        let top_note: str = if cost.residual.len() > 0u64 {
+            " — ${cost.residual[0]} still fires"
+        } else {
+            ""
+        }
+        parts.push("${cost.resid_pct}% of those requests keep other rules${top_note}")
+    } else {
+        if cost.n_reqs > 0u64 {
+            parts.push("no other rule fires on those requests")
+        }
+    }
+    if cost.dead_rules.len() > 0u64 {
+        let ids: Vec<str> = Vec.new<str>()
+        for r in cost.dead_rules {
+            ids.push("${r}")
+        }
+        parts.push("${pc(cost.n_dead_alerts.to_i64(), "alert", .None)} on phase-1 rule(s) ${std.text.join(ids, ", ")} out of reach from phase 2")
+    }
+    std.text.join(parts, " · ")
+}
+
+/// The pattern string a verdict row's matcher takes (combos re-join
+/// their uri/target in `value` — see db.verdict_from_row).
+pub fn pattern_of(v: fpwb.db.Verdict) -> str {
+    (v.value ?? "").clone()
+}
+
+/// Stable identity of a candidate row across renders.
+pub fn candidate_key(kind: str, value: str, uri: Option<str>,
+                     target: Option<str>) -> str {
+    if kind == "combo" {
+        return "combo:${uri ?? ""}|${target ?? ""}"
+    }
+    "${kind}:${value}"
+}
+
+/// The OWASP_CRS tag alternative for a candidate covering many rules:
+/// the per-rule-ID list disarms exactly what fired; a
+/// ruleRemoveTargetByTag=OWASP_CRS line would also disarm every other
+/// CRS rule on the same scope — unobserved here, and that number is
+/// the 'how narrow must it be' decision. Offered from five rules up (a
+/// handful of rules is already the right width); None when the KB
+/// cannot answer the tag.
+pub fn tag_alternative(reach_rules: Vec<i64>) -> Option<TagAlt> {
+    if reach_rules.len() < 5u64 {
+        return .None
+    }
+    let opt: Option<Set<i64>> = fpwb.kb.rules_with_tag("OWASP_CRS")
+    if opt is .None {
+        return .None
+    }
+    let with_tag: Set<i64> = opt ?? Set.new<i64>()
+    if with_tag.len() == 0u64 {
+        return .None
+    }
+    let covered: Set<i64> = Set.new<i64>()
+    for r in reach_rules {
+        let _ = covered.insert(r)
+    }
+    let observed: u64 = 0
+    let extra: u64 = 0
+    for r in with_tag.items_view() {
+        if covered.contains(r) {
+            observed += 1u64
+        } else {
+            extra += 1u64
+        }
+    }
+    .Some(TagAlt {
+        tag: "OWASP_CRS",
+        total: with_tag.len(),
+        observed: observed,
+        extra: extra,
+    })
+}
+
+/// One verdict pattern -> its exclusion candidate, fully costed.
+///
+/// `phase`/`dead`/`reach` come from reachable_split: the candidate is
+/// costed on the rules its condition can actually silence, and the
+/// phase-1 rules a phase-2 condition cannot reach are named, never
+/// written as no-op ctl lines.
+pub fn candidate_for(v: fpwb.db.Verdict, alerts: Vec<fpwb.db.Alert>,
+                     phase: i64, dead: Vec<i64>,
+                     reach: Vec<fpwb.db.Alert>, scores: Map<str, i64>,
+                     rules_per_uid: Map<str, Vec<i64>>, threshold: i64,
+                     tp_uids: Set<str>,
+                     feeders: Map<i64, Vec<i64>>) -> Candidate {
+    let kind: str = v.kind.clone()
+    let value: str = (v.value ?? "").clone()
+    let uri: str = (v.uri ?? "").clone()
+    let target: str = (v.target ?? "").clone()
+    let rules_set: Set<i64> = Set.new<i64>()
+    for a in alerts {
+        let _ = rules_set.insert(a.rule_id)
+    }
+    let rules: Vec<i64> = Vec.new<i64>()
+    for r in rules_set.items_view() {
+        rules.push(r)
+    }
+    rules.sort()
+    let reach_set: Set<i64> = Set.new<i64>()
+    for a in reach {
+        let _ = reach_set.insert(a.rule_id)
+    }
+    let reach_rules: Vec<i64> = Vec.new<i64>()
+    for r in reach_set.items_view() {
+        reach_rules.push(r)
+    }
+    reach_rules.sort()
+    let tag_alt: Option<TagAlt> = tag_alternative(reach_rules.clone())
+    let cost: CandidateCost = candidate_cost(reach, reach_set, scores,
+                                              rules_per_uid, threshold,
+                                              tp_uids, alerts, dead,
+                                              alerts.len() - reach.len(),
+                                              phase)
+    let verd: str = cost_verdict(cost)
+    let reason: str = cost_reason(cost)
+    let target_disp: str = if target == "" {
+        "(no variable)"
+    } else {
+        target.clone()
+    }
+    let identity: str = if kind == "payload" {
+        value.clone()
+    } else {
+        if kind == "param" {
+            "param ${value}"
+        } else {
+            "${uri} × ${target_disp}"
+        }
+    }
+    let directive: str = if reach_rules.len() > 0u64 {
+        let base: str = if kind == "payload" {
+            payload_directive(value.clone(), reach_rules.clone(), reach.clone(), phase)
+        } else {
+            if kind == "param" {
+                param_directive(value.clone(), reach_rules.clone())
+            } else {
+                combo_directive(uri.clone(), target.clone(), reach_rules.clone())
+            }
+        }
+        if dead.len() > 0u64 {
+            "${base}${dead_rules_comment(dead.clone())}"
+        } else {
+            base
+        }
+    } else {
+        "# ${identity}: every covered rule is phase 1 — unreachable from this phase-2 condition; a phase-1 companion is needed, this line silences nothing"
+    }
+    let feeds: Vec<i64> = Vec.new<i64>()
+    let feeds_set: Set<i64> = Set.new<i64>()
+    for r in reach_rules {
+        let deps: Vec<i64> = feeders.lookup(r) ?? Vec.new<i64>()
+        for d in deps {
+            if feeds_set.insert(d) {
+                feeds.push(d)
+            }
+        }
+    }
+    feeds.sort()
+    let armed: Vec<i64> = Vec.new<i64>()
+    let armed_set: Set<i64> = Set.new<i64>()
+    for pair in feeders.entries() {
+        let f: i64 = pair.0
+        let deps: Vec<i64> = pair.1.clone()
+        if !reach_rules.contains(f) {
+            let hit: bool = false
+            for d in deps {
+                if reach_rules.contains(d) {
+                    hit = true
+                }
+            }
+            if hit && armed_set.insert(f) {
+                armed.push(f)
+            }
+        }
+    }
+    armed.sort()
+    let n_reach: u64 = reach_rules.len()
+    Candidate {
+        kind: kind,
+        verdict_id: v.id,
+        identity: identity,
+        key: candidate_key(kind.clone(), value.clone(), v.uri.clone(), v.target.clone()),
+        value: value,
+        uri: uri,
+        target: target,
+        note: (v.note ?? "").clone(),
+        rules: rules,
+        reach_rules: reach_rules,
+        n_rules: n_reach,
+        dead_rules: dead.clone(),
+        phase: phase,
+        tag_alt: tag_alt,
+        cost: cost,
+        verdict: verd,
+        reason: reason,
+        directive: directive,
+        feeds: feeds,
+        feeders_armed: armed,
+    }
+}
+/// Live false-positive verdicts -> costed exclusion candidates.
+///
+/// Returns the stat summary plus ranked candidate rows: one per live
+/// FP pattern. Red first, then amber, then green by FP mass — cost
+/// owed first, the same ranking philosophy as the worklist's
+/// judgment-owed-first. Every green candidate also carries its greedy
+/// pick order (`greedy_rank`): the sequence the greedy loop would
+/// write them in.
+pub fn exclusion_candidates(pid: i64, threshold: i64) -> ExclusionCandidates
+needs { sql.Db } fails { sql.Error } {
+    let live_fp: Vec<fpwb.db.Verdict> = Vec.new<fpwb.db.Verdict>()
+    for v in fpwb.db.verdicts(pid)? {
+        if v.label == FP {
+            live_fp.push(v.clone())
+        }
+    }
+    let scores: Map<str, i64> = Map.new<str, i64>()
+    for r in fpwb.db.requests_iter(pid)? {
+        scores.insert(r.unique_id.clone(), (r.score_in ?? 0))
+    }
+    // one scan of the CRS alerts feeds every pattern lookup below (per
+    // candidate) — this lens re-costs on every action
+    let alerts: Vec<fpwb.db.Alert> = fpwb.db.alerts_iter(pid, .None, true)?
+    let rules_per_uid: Map<str, Vec<i64>> = Map.new<str, Vec<i64>>()
+    for a in alerts {
+        let uid: str = a.unique_id.clone()
+        let rv: Vec<i64> = rules_per_uid.lookup(uid.clone()) ?? Vec.new<i64>()
+        if !rv.contains(a.rule_id) {
+            rv.push(a.rule_id)
+        }
+        rules_per_uid.insert(uid, rv)
+    }
+    // requests the analyst has judged as attacks (a TP alert anywhere
+    // on them, any rule — the request is the thing the WAF blocks)
+    let tp_uids: Set<str> = Set.new<str>()
+    for a in fpwb.db.alerts_iter(pid, .None, false)? {
+        if a.label == .Some(TP) {
+            let _ = tp_uids.insert(a.unique_id.clone())
+        }
+    }
+    let feeders: Map<i64, Vec<i64>> = fpwb.kb.feeders()
+    let rows: Vec<Candidate> = Vec.new<Candidate>()
+    let scope_by_key: Map<str, Vec<fpwb.db.Alert>> = Map.new<str, Vec<fpwb.db.Alert>>()
+    for v in live_fp {
+        let vv: fpwb.db.Verdict = v.clone()
+        let kind: str = vv.kind.clone()
+        let value: str = pattern_of(vv.clone())
+        let alerts_of: Vec<fpwb.db.Alert> = alerts_for_pattern(pid, kind.clone(), value.clone(), .Some(alerts.clone()))?
+        let split: (i64, Vec<i64>, Vec<fpwb.db.Alert>) = reachable_split(kind.clone(), alerts_of)
+        // the greedy loop's margin is the alerts the written conf silences
+        let key: str = candidate_key(kind.clone(), value.clone(), vv.uri.clone(), vv.target.clone())
+        scope_by_key.insert(key.clone(), split.2.clone())
+        rows.push(candidate_for(vv, alerts_of, split.0, split.1, split.2,
+                                scores, rules_per_uid, threshold, tp_uids,
+                                feeders))
+    }
+    // the greedy pick order — a rank badge per candidate, not one
+    // 'next pick': simulate the greedy loop to exhaustion. Rank #1 is
+    // what writing next buys the most (marginal unblocked requests
+    // first, then FP mass); every later rank is re-costed in the
+    // margin of all earlier picks.
+    let ranked: Set<str> = Set.new<str>()
+    let greedy_ids: Set<i64> = Set.new<i64>()
+    let greedy_pts: Map<str, i64> = Map.new<str, i64>()
+    let ranks: Map<str, i64> = Map.new<str, i64>()
+    let n_rank: i64 = 0
+    loop (pass: u64 = 0) {
+        let best_key: Option<str> = .None
+        let best_unblocks: i64 = -1
+        let best_mass: i64 = -1
+        let best_identity: str = ""
+        for ri in 0..rows.len() {
+            let r: Candidate = rows.get_cloned(ri) ?? continue
+            if r.verdict == "green" && !ranked.contains(r.key.clone()) {
+                let scope: Vec<fpwb.db.Alert> = scope_by_key.lookup(r.key.clone()) ?? Vec.new<fpwb.db.Alert>()
+                let pts: Map<str, i64> = Map.new<str, i64>()
+                let mass_sum: i64 = 0
+                for a in scope {
+                    if !greedy_ids.contains(a.id) {
+                        let uid: str = a.unique_id.clone()
+                        pts.insert(uid.clone(), ((pts.lookup(uid) ?? 0) + a.points))
+                        mass_sum += a.points
+                    }
+                }
+                let unblocks: i64 = 0
+                for pair in pts.entries() {
+                    let uid: str = pair.0
+                    let p: i64 = pair.1
+                    let eff: i64 = (scores.lookup(uid.clone()) ?? 0) - (greedy_pts.lookup(uid) ?? 0)
+                    if eff >= threshold && eff - p < threshold {
+                        unblocks += 1
+                    }
+                }
+                let better: bool = if best_key is .None {
+                    true
+                } else {
+                    if unblocks > best_unblocks {
+                        true
+                    } else {
+                        if unblocks == best_unblocks && mass_sum > best_mass {
+                            true
+                        } else {
+                            if unblocks == best_unblocks && mass_sum == best_mass
+                                    && r.identity < best_identity {
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                }
+                if better {
+                    best_key = .Some(r.key.clone())
+                    best_unblocks = unblocks
+                    best_mass = mass_sum
+                    best_identity = r.identity.clone()
+                }
+            }
+        }
+        if best_key is .Some(bk) {
+            n_rank += 1
+            ranks.insert(bk.clone(), n_rank)
+            let _ = ranked.insert(bk.clone())
+            let scope: Vec<fpwb.db.Alert> = scope_by_key.lookup(bk.clone()) ?? Vec.new<fpwb.db.Alert>()
+            for a in scope {
+                if !greedy_ids.contains(a.id) {
+                    let _ = greedy_ids.insert(a.id)
+                    let uid: str = a.unique_id.clone()
+                    greedy_pts.insert(uid.clone(), ((greedy_pts.lookup(uid) ?? 0) + a.points))
+                }
+            }
+            continue(pass + 1u64)
+        }
+        break
+    }
+    // red first, then amber, then green by FP mass — cost owed first
+    let rank_of: Map<str, i64> = Map.new<str, i64>()
+    rank_of.insert("red", 0)
+    rank_of.insert("amber", 1)
+    rank_of.insert("green", 2)
+    rows.sort_by { a, b =>
+        let ra: i64 = rank_of.lookup(a.verdict.clone()) ?? 3
+        let rb: i64 = rank_of.lookup(b.verdict.clone()) ?? 3
+        if ra < rb {
+            .Less
+        } else {
+            if ra > rb {
+                .Greater
+            } else {
+                if a.cost.n_tp > b.cost.n_tp {
+                    .Less
+                } else {
+                    if a.cost.n_tp < b.cost.n_tp {
+                        .Greater
+                    } else {
+                        if a.cost.n_unrev > b.cost.n_unrev {
+                            .Less
+                        } else {
+                            if a.cost.n_unrev < b.cost.n_unrev {
+                                .Greater
+                            } else {
+                                if a.cost.mass > b.cost.mass {
+                                    .Less
+                                } else {
+                                    if a.cost.mass < b.cost.mass {
+                                        .Greater
+                                    } else {
+                                        if a.identity < b.identity {
+                                            .Less
+                                        } else {
+                                            if a.identity > b.identity {
+                                                .Greater
+                                            } else {
+                                                .Equal
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // stable conf ids, in the order the conf would be written
+    let final_rows: Vec<Candidate> = Vec.new<Candidate>()
+    let conf_id: i64 = 10000
+    let red: u64 = 0
+    let amber: u64 = 0
+    let green: u64 = 0
+    for r in rows {
+        let rr: Candidate = r.clone()
+        conf_id += 1
+        if rr.verdict == "red" {
+            red += 1u64
+        } else {
+            if rr.verdict == "amber" {
+                amber += 1u64
+            } else {
+                green += 1u64
+            }
+        }
+        let dir: str = rr.directive.clone().replace("{conf_id}", "${conf_id}")
+        final_rows.push(Candidate {
+            conf_id: conf_id,
+            greedy_rank: (ranks.lookup(rr.key.clone()) ?? 0),
+            directive: dir,
+            ..rr
+        })
+    }
+    ExclusionCandidates {
+        patterns: live_fp.len(),
+        candidates: final_rows.len(),
+        red: red,
+        amber: amber,
+        green: green,
+        threshold: threshold,
+        rows: final_rows,
+    }
+}
