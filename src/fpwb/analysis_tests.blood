@@ -205,3 +205,119 @@ test "cluster_summary reads the same from fresh reads" {
     }
 }
 
+
+@timeout(ms: 120000)
+test "pivot groups and totals match the reference" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let result = pivot(pid, "value", .Some("union select"), 5)?
+        let n_from: u64 = 0
+        let n_star: u64 = 0
+        let sum_n: u64 = 0
+        let sum_reqs: u64 = 0
+        for r in result.rows {
+            sum_n += r.n
+            sum_reqs += r.reqs
+            if r.key == "union select from users" {
+                n_from = r.n
+            }
+            if r.key == "union select * from users" {
+                n_star = r.n
+            }
+        }
+        // 6 SQLi rules x152 + 920273 ARGS:keys evidence (152)
+        assert n_from == 1064u64
+        // 5 SQLi rules x152 (no libinjection on the * variant) + 920273 (152)
+        assert n_star == 912u64
+        // totals count DISTINCT requests, never the sum of per-group counts
+        assert result.alerts == sum_n
+        assert result.requests <= sum_reqs
+    }
+}
+
+@timeout(ms: 120000)
+test "outliers surface rare (rule, target) pairs" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let outs = outliers(pid, 5)?
+        let found = false
+        for o in outs {
+            if o.rule_id == 920273 && o.target == "ARGS:date" {
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+@timeout(ms: 120000)
+test "duplicates report pins identical and hpp facts" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let rep = duplicates_report(pid)?
+        // multi-instance array params produce identical ARGS_NAMES alerts
+        let id_max: u64 = 0
+        let id_alerts: u64 = 0
+        let id_groups: u64 = 0
+        let rule_set: Set<i64> = Set.new<i64>()
+        for d in rep.identical {
+            let _ = rule_set.insert(d.rule_id)
+            if d.rule_id == 920273 && d.target == "ARGS_NAMES:ids[]" {
+                id_max = d.max_instances
+                id_alerts = d.alerts
+                id_groups = d.groups
+            }
+        }
+        assert id_max >= 5u64
+        assert id_alerts > id_groups
+        // only the bracket-name rules exhibit identical alerts here
+        for r in rule_set.items_view() {
+            assert r == 920273 || r == 942432
+        }
+        // keys was submitted twice (query + body) with DIFFERENT values
+        let hpp_requests: u64 = 0
+        let hpp_values: u64 = 0
+        let hpp_rule: u64 = 0
+        for d in rep.hpp {
+            if d.param == "keys" {
+                hpp_requests = d.requests
+                hpp_values = d.values.len()
+                hpp_rule = d.hpp_rule_requests
+            }
+        }
+        assert hpp_requests >= 76u64
+        assert hpp_values >= 2u64
+        // and rule 921180 fired on those very requests (cross-link)
+        assert hpp_rule >= 76u64
+    }
+}
+
+@timeout(ms: 120000)
+test "correlate by value and by endpoint pattern" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let detail = (cluster_detail(pid, 942431, .None)?) ?? return
+        assert detail.payloads.len() > 0u64
+        let top_value: str = detail.payloads[0].value.clone()
+        let rep = (correlate(pid, "value", top_value, "", 5)?) ?? return
+        assert rep.n_requests > 0u64
+        let has_rule = false
+        for pair in rep.rules_on_value {
+            if pair.0 == 942431 {
+                has_rule = true
+            }
+        }
+        assert has_rule
+        assert rep.n_matched_alerts >= detail.payloads[0].count
+        let sum_alerts: u64 = 0
+        for r in rep.requests {
+            sum_alerts += r.n_alerts
+        }
+        assert rep.n_request_alerts == sum_alerts
+        assert rep.n_request_alerts >= rep.n_matched_alerts
+        assert rep.requests.len() > 0u64
+        // by endpoint pattern
+        let rep2 = (correlate(pid, "uri", "/drupal/index.php/search/node", "", 5)?) ?? return
+        assert rep2.n_requests > 0u64
+    }
+}

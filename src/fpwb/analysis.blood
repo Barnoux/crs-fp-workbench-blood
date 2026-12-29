@@ -1563,3 +1563,1281 @@ pub fn cluster_summary(d: ClusterDetail, kb_e: fpwb.kb.Entry) -> Vec<str> {
     out
 }
 
+
+// ------------------------------------------------------- pattern matching
+
+/// Alert predicate for a generalizable verdict pattern.
+///
+/// kind: "payload" (value = payload string), "combo" (value =
+/// "uri<TAB>target"), "param" (value = parameter name: name echo + its
+/// values). Unknown kinds match nothing.
+pub fn pattern_matches_alert(kind: str, value: str, a: fpwb.db.Alert) -> bool {
+    if kind == "combo" {
+        let parts: Vec<str> = value.split("\t")
+        if parts.len() < 2u64 {
+            return false
+        }
+        let uri: str = parts[0].clone()
+        let target: str = parts[1].clone()
+        return (a.uri == uri || uri_pattern(.Some(a.uri.clone())) == uri) && (a.target ?? "") == target
+    }
+    if kind == "param" {
+        // parameter scope: the whole parameter (name echo + its values),
+        // wherever it occurs — a param verdict is about the parameter,
+        // not one value
+        return a.target == .Some("ARGS:${value}") || a.target == .Some("ARGS_NAMES:${value}")
+    }
+    if kind == "payload" {
+        return alert_value(a) == .Some(value.clone())
+    }
+    false
+}
+
+/// Counter.most_common() over i64 keys (count desc, first-seen ties).
+priv fn most_common_i64(counter: Map<i64, i64>, first: Map<i64, u64>) -> Vec<(i64, i64)> {
+    let entries: Vec<(i64, i64, u64)> = Vec.new<(i64, i64, u64)>()
+    for pair in counter.entries() {
+        entries.push((pair.0, pair.1, (first.lookup(pair.0) ?? 0u64)))
+    }
+    entries.sort_by { a, b =>
+        if a.1 > b.1 {
+            std.Ordering.Less
+        } else {
+            if a.1 < b.1 {
+                std.Ordering.Greater
+            } else {
+                if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    let out: Vec<(i64, i64)> = Vec.new<(i64, i64)>()
+    for e in entries {
+        out.push((e.0, e.1))
+    }
+    out
+}
+
+/// All occurrences of a generalizable verdict pattern, across ALL rules.
+///
+/// This is the "relate" engine: a payload verdict on one rule's cluster
+/// view also covers the same payload firing under other rules / on other
+/// requests. `alerts` may be a preloaded list of the rows
+/// db.alerts_iter(pid, .None, true) yields so a page with many patterns
+/// scans once.
+pub struct PatternMatches {
+    /// sorted distinct request ids
+    pub uids: Vec<str>
+    /// (rule_id, alerts) most_common
+    pub rules: Vec<(i64, i64)>
+    pub uris: Vec<(str, i64)>
+    pub targets: Vec<(str, i64)>
+    pub alerts: u64
+    pub requests: u64
+    pub open: u64
+}
+
+pub fn pattern_matches(pid: i64, kind: str, value: str,
+                       alerts: Option<Vec<fpwb.db.Alert>>) -> PatternMatches
+needs { sql.Db } fails { sql.Error } {
+    let src: Vec<fpwb.db.Alert> = alerts ?? fpwb.db.alerts_iter(pid, .None, true)?
+    let uids: Set<str> = Set.new<str>()
+    let rules: Map<i64, i64> = Map.new<i64, i64>()
+    let rules_first: Map<i64, u64> = Map.new<i64, u64>()
+    let uris: Map<str, i64> = Map.new<str, i64>()
+    let uris_first: Map<str, u64> = Map.new<str, u64>()
+    let targets: Map<str, i64> = Map.new<str, i64>()
+    let targets_first: Map<str, u64> = Map.new<str, u64>()
+    let n_alerts: u64 = 0
+    let n_open: u64 = 0
+    for i in 0..src.len() {
+        let a: fpwb.db.Alert = src[i]
+        if pattern_matches_alert(kind, value, a) {
+            n_alerts += 1
+            let lab: Option<str> = a.label.clone()
+            if lab != .Some(FP) && lab != .Some(TP) {
+                n_open += 1
+            }
+            let _ = uids.insert(a.unique_id.clone())
+            if !rules.contains(a.rule_id) {
+                rules_first.insert(a.rule_id, i)
+            }
+            rules.insert(a.rule_id, ((rules.lookup(a.rule_id) ?? 0) + 1))
+            let uri: str = a.uri.clone()
+            if !uris.contains(uri) {
+                uris_first.insert(uri.clone(), i)
+            }
+            uris.insert(uri.clone(), ((uris.lookup(uri) ?? 0) + 1))
+            let target: str = (a.target ?? "").clone()
+            if !targets.contains(target) {
+                targets_first.insert(target.clone(), i)
+            }
+            targets.insert(target.clone(), ((targets.lookup(target) ?? 0) + 1))
+        }
+    }
+    let sorted_uids: Vec<str> = Vec.new<str>()
+    for uid in uids.items_view() {
+        sorted_uids.push(uid.clone())
+    }
+    sorted_uids.sort()
+    PatternMatches {
+        uids: sorted_uids,
+        rules: most_common_i64(rules, rules_first),
+        uris: most_common_str(uris, uris_first),
+        targets: most_common_str(targets, targets_first),
+        alerts: n_alerts,
+        requests: uids.len(),
+        open: n_open,
+    }
+}
+
+/// Alert rows matching a generalizable verdict pattern (all rules).
+///
+/// `alerts` may be a preloaded list — a page that matches MANY patterns
+/// (the judgments ledger, the exclusion candidates) scans the table
+/// once and passes the list, instead of rescanning per pattern.
+pub fn alerts_for_pattern(pid: i64, kind: str, value: str,
+                          alerts: Option<Vec<fpwb.db.Alert>>) -> Vec<fpwb.db.Alert>
+needs { sql.Db } fails { sql.Error } {
+    let src: Vec<fpwb.db.Alert> = alerts ?? fpwb.db.alerts_iter(pid, .None, true)?
+    let out: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
+    for a in src {
+        if pattern_matches_alert(kind, value, a) {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+/// Alert rows of one cluster carrying a payload value.
+pub fn alerts_for_value(pid: i64, rule_id: i64, value: str) -> Vec<fpwb.db.Alert>
+needs { sql.Db } fails { sql.Error } {
+    let out: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
+    for a in fpwb.db.alerts_iter(pid, .Some(rule_id), true)? {
+        if alert_value(a) == .Some(value.clone()) {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+/// Alert rows of one cluster's (URI, target) sub-split.
+///
+/// Accepts a pattern (as displayed: query stripped, ids collapsed) or a
+/// literal URI; a pattern selects the whole group.
+pub fn alerts_for_combo(pid: i64, rule_id: i64, uri: str, target: str) -> Vec<fpwb.db.Alert>
+needs { sql.Db } fails { sql.Error } {
+    let out: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
+    for a in fpwb.db.alerts_iter(pid, .Some(rule_id), true)? {
+        let a_uri: str = a.uri.clone()
+        if (a_uri == uri || uri_pattern(.Some(a_uri.clone())) == uri) && (a.target ?? "") == target {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+/// A live verdict pattern plus its live coverage (the Verdicts tab).
+pub struct VerdictCoverage {
+    pub verdict: fpwb.db.Verdict
+    pub coverage: PatternMatches
+}
+
+/// All recorded verdict patterns with live coverage (for the Verdicts
+/// tab). The alerts are loaded ONCE and every pattern matches against
+/// that list — the ledger renders after every judgments action, and a
+/// per-pattern table scan made each action pay O(patterns x alerts).
+pub fn verdicts_with_coverage(pid: i64) -> Vec<VerdictCoverage>
+needs { sql.Db } fails { sql.Error } {
+    let rows = fpwb.db.verdicts(pid)?
+    if rows.len() == 0u64 {
+        return Vec.new<VerdictCoverage>()
+    }
+    let alerts: Vec<fpwb.db.Alert> = fpwb.db.alerts_iter(pid, .None, true)?
+    let out: Vec<VerdictCoverage> = Vec.new<VerdictCoverage>()
+    for v in rows {
+        let value: str = (v.value ?? "").clone()
+        out.push(VerdictCoverage {
+            verdict: v.clone(),
+            coverage: pattern_matches(pid, v.kind.clone(), value, .Some(alerts.clone()))?,
+        })
+    }
+    out
+}
+
+/// A withdrawn verdict pattern plus the labels it left operative.
+pub struct DeletedCoverage {
+    pub verdict: fpwb.db.Verdict
+    pub live_labels: u64
+    pub live_requests: u64
+}
+
+/// Alerts a pattern touches. Withdrawn kinds (the removed IP-verdict
+/// fast path) match nothing: the ledger shows their history, not live
+/// coverage they can no longer define.
+priv fn matching_alerts(kind: str, value: str,
+                        alerts: Vec<fpwb.db.Alert>) -> Vec<fpwb.db.Alert> {
+    if kind != "payload" && kind != "combo" && kind != "param" {
+        return Vec.new<fpwb.db.Alert>()
+    }
+    let out: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
+    for a in alerts {
+        if pattern_matches_alert(kind, value, a) {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+/// Withdrawn verdict patterns, each with the labels it left operative.
+///
+/// Deletion withdraws the judgment but never orphans it: the reason
+/// stays, next to a live count of the alerts still carrying the labels
+/// this pattern applied (and that nothing re-judged since).
+pub fn deleted_verdicts_with_coverage(pid: i64) -> Vec<DeletedCoverage>
+needs { sql.Db } fails { sql.Error } {
+    let rows = fpwb.db.deleted_verdicts(pid)?
+    if rows.len() == 0u64 {
+        return Vec.new<DeletedCoverage>()
+    }
+    let alerts: Vec<fpwb.db.Alert> = fpwb.db.alerts_iter(pid, .None, true)?
+    let out: Vec<DeletedCoverage> = Vec.new<DeletedCoverage>()
+    for v in rows {
+        let vlabel: str = v.label.clone()
+        let touched: Vec<fpwb.db.Alert> = matching_alerts(v.kind.clone(), (v.value ?? "").clone(), alerts.clone())
+        let live_labels: u64 = 0
+        let live_uids: Set<str> = Set.new<str>()
+        for a in touched {
+            if a.label == .Some(vlabel.clone()) {
+                live_labels += 1
+                let _ = live_uids.insert(a.unique_id.clone())
+            }
+        }
+        out.push(DeletedCoverage {
+            verdict: v.clone(),
+            live_labels: live_labels,
+            live_requests: live_uids.len(),
+        })
+    }
+    out
+}
+
+// ------------------------------------------------------------- source IPs
+
+/// Per-source-IP analytics row: request/alert/score mass and labels.
+pub struct IpStat {
+    pub ip: str
+    pub requests: u64
+    pub score_mass: i64
+    pub alerts: u64
+    pub blocked: u64
+    /// per-verdict request counts
+    pub labels: Vec<(str, u64)>
+}
+
+/// Per-source-IP analytics: request/alert/score mass and label status.
+///
+/// IPs are not identities and have no labeling shortcut; every alert is
+/// judged through the same alert/payload/combo workflows as any other
+/// traffic.
+pub fn ip_overview(pid: i64, threshold: i64) -> Vec<IpStat>
+needs { sql.Db } fails { sql.Error } {
+    let derived = request_stats(pid)?
+    // flat counters: ip -> i64 fields, (ip, verdict) -> label counts
+    let requests: Map<str, i64> = Map.new<str, i64>()
+    let score_mass: Map<str, i64> = Map.new<str, i64>()
+    let blocked: Map<str, i64> = Map.new<str, i64>()
+    let ip_first: Map<str, u64> = Map.new<str, u64>()
+    let labels: Map<(str, str), i64> = Map.new<(str, str), i64>()
+    let reqs = fpwb.db.requests_iter(pid)?
+    for i in 0..reqs.len() {
+        let r = reqs[i]
+        let ip: str = (r.client_ip ?? "?").clone()
+        if !requests.contains(ip) {
+            ip_first.insert(ip.clone(), i)
+        }
+        requests.insert(ip.clone(), ((requests.lookup(ip) ?? 0) + 1))
+        score_mass.insert(ip.clone(), ((score_mass.lookup(ip) ?? 0) + (r.score_in ?? 0)))
+        if ((r.score_in ?? 0) >= threshold) {
+            blocked.insert(ip.clone(), ((blocked.lookup(ip) ?? 0) + 1))
+        }
+        let verdict: str = match derived.lookup(r.unique_id.clone()) {
+            .Some(st) => st.verdict.clone(),
+            .None => "no-alerts",
+        }
+        labels.insert((ip.clone(), verdict.clone()), ((labels.lookup((ip, verdict)) ?? 0) + 1))
+    }
+    // attribute each alert to its request's source IP
+    let alerts_per_uid: Map<str, i64> = Map.new<str, i64>()
+    let alerts = fpwb.db.alerts_iter(pid, .None, true)?
+    for a in alerts {
+        alerts_per_uid.insert(a.unique_id.clone(), ((alerts_per_uid.lookup(a.unique_id) ?? 0) + 1))
+    }
+    let uid_ip: Map<str, str> = Map.new<str, str>()
+    for r in reqs {
+        uid_ip.insert(r.unique_id.clone(), (r.client_ip ?? "?").clone())
+    }
+    let alert_counts: Map<str, i64> = Map.new<str, i64>()
+    for pair in alerts_per_uid.entries() {
+        let ip: Option<str> = uid_ip.lookup(pair.0)
+        if ip is .Some(v) {
+            alert_counts.insert(v.clone(), ((alert_counts.lookup(v) ?? 0) + pair.1))
+        }
+    }
+    // assemble rows, sorted by (-score_mass, -requests); ties keep
+    // first-seen order (Python's stable sorted over insertion order)
+    let entries: Vec<(i64, i64, u64, str)> = Vec.new<(i64, i64, u64, str)>()
+    for pair in requests.entries() {
+        let ip: str = pair.0.clone()
+        let mass: i64 = (score_mass.lookup(ip) ?? 0).clone()
+        let nreq: i64 = pair.1
+        let first: u64 = ip_first.lookup(ip) ?? 0u64
+        entries.push((0 - mass, 0 - nreq, first, ip))
+    }
+    entries.sort_by { a, b =>
+        if a.0 < b.0 {
+            std.Ordering.Less
+        } else {
+            if a.0 > b.0 {
+                std.Ordering.Greater
+            } else {
+                if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    let out: Vec<IpStat> = Vec.new<IpStat>()
+    for ei in 0..entries.len() {
+        let e = entries[ei]
+        let ip: str = e.3.clone()
+        let label_rows: Vec<(str, i64, u64)> = Vec.new<(str, i64, u64)>()
+        let label_first: Map<str, u64> = Map.new<str, u64>()
+        for pair in labels.entries() {
+            if pair.0.0 == ip {
+                if !label_first.contains(pair.0.1) {
+                    label_first.insert(pair.0.1.clone(), label_rows.len())
+                }
+                label_rows.push((pair.0.1.clone(), pair.1, (label_first.lookup(pair.0.1) ?? 0u64)))
+            }
+        }
+        label_rows.sort_by { a, b =>
+            if a.2 < b.2 {
+                std.Ordering.Less
+            } else {
+                if a.2 > b.2 {
+                    std.Ordering.Greater
+                } else {
+                    std.Ordering.Equal
+                }
+            }
+        }
+        let label_counts: Vec<(str, u64)> = Vec.new<(str, u64)>()
+        for lr in label_rows {
+            label_counts.push((lr.0.clone(), lr.1.to_u64()))
+        }
+        out.push(IpStat {
+            ip: ip,
+            requests: (requests.lookup(ip) ?? 0).to_u64(),
+            score_mass: (score_mass.lookup(ip) ?? 0),
+            alerts: (alert_counts.lookup(ip) ?? 0).to_u64(),
+            blocked: (blocked.lookup(ip) ?? 0).to_u64(),
+            labels: label_counts,
+        })
+    }
+    out
+}
+
+/// (rule, target) pairs with few hits — where unusual FPs or attacks
+/// hide. The sample alert is the first one seen for the pair.
+pub struct Outlier {
+    pub rule_id: i64
+    pub target: str
+    pub count: u64
+    pub msg: str
+    pub uri: str
+    pub unique_id: str
+    pub full_value: Option<str> = .None
+}
+
+pub fn outliers(pid: i64, max_count: i64) -> Vec<Outlier>
+needs { sql.Db } fails { sql.Error } {
+    // (rule_id, target) -> count; first alert per pair kept as evidence
+    let pairs: Map<(i64, str), i64> = Map.new<(i64, str), i64>()
+    let sample_msg: Map<(i64, str), str> = Map.new<(i64, str), str>()
+    let sample_uri: Map<(i64, str), str> = Map.new<(i64, str), str>()
+    let sample_uid: Map<(i64, str), str> = Map.new<(i64, str), str>()
+    let sample_val: Map<(i64, str), Option<str>> = Map.new<(i64, str), Option<str>>()
+    let alerts = fpwb.db.alerts_iter(pid, .None, true)?
+    for a in alerts {
+        let k: (i64, str) = (a.rule_id, (a.target ?? "").clone())
+        pairs.insert(k.clone(), ((pairs.lookup(k) ?? 0) + 1))
+        if !sample_msg.contains(k) {
+            sample_msg.insert(k.clone(), a.msg.clone())
+            sample_uri.insert(k.clone(), a.uri.clone())
+            sample_uid.insert(k.clone(), a.unique_id.clone())
+            sample_val.insert(k, alert_value(a))
+        }
+    }
+    // sorted by (rule_id, target), count <= max_count — Python
+    // sorted(pairs.items()) over the key tuple
+    let entries: Vec<(i64, str, i64)> = Vec.new<(i64, str, i64)>()
+    for pair in pairs.entries() {
+        if pair.1 <= max_count {
+            entries.push((pair.0.0, pair.0.1.clone(), pair.1))
+        }
+    }
+    entries.sort_by { a, b =>
+        if a.0 < b.0 {
+            std.Ordering.Less
+        } else {
+            if a.0 > b.0 {
+                std.Ordering.Greater
+            } else {
+                if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    let out: Vec<Outlier> = Vec.new<Outlier>()
+    for ei in 0..entries.len() {
+        let e = entries[ei]
+        let k: (i64, str) = (e.0, e.1.clone())
+        out.push(Outlier {
+            rule_id: e.0,
+            target: e.1.clone(),
+            count: e.2.to_u64(),
+            msg: (sample_msg.lookup(k) ?? "").clone(),
+            uri: (sample_uri.lookup(k) ?? "").clone(),
+            unique_id: (sample_uid.lookup(k) ?? "").clone(),
+            full_value: sample_val.lookup(k) ?? .None,
+        })
+    }
+    out
+}
+
+// ------------------------------------------------------------- duplicates
+
+/// Byte-identical alert multiplicity on one request (rule, target).
+pub struct IdenticalDup {
+    pub rule_id: i64
+    pub target: str
+    pub groups: u64
+    pub requests: u64
+    pub max_instances: u64
+    pub alerts: u64
+}
+
+/// HTTP Parameter Pollution: one ARGS param, distinct values per request.
+pub struct HppDup {
+    pub param: str
+    pub requests: u64
+    /// up to 4 sample values, sorted
+    pub values: Vec<str>
+    /// requests where 921180 flagged this parameter's counter
+    pub hpp_rule_requests: u64
+}
+
+pub struct DuplicatesReport {
+    pub identical: Vec<IdenticalDup>
+    pub hpp: Vec<HppDup>
+}
+
+/// Duplicate / multiplicity report over all alerts.
+///
+/// Two distinct phenomena — both are REAL WAF behaviour and both
+/// contribute to the anomaly score (never drop alerts for scoring):
+///
+/// 1. *identical* — byte-identical alerts on the same request: one
+///    alert per parameter instance (array syntax: a request with nine
+///    ids[] parameters produces nine identical ARGS_NAMES:ids[]
+///    alerts). From access+error logs alone these are indistinguishable
+///    from genuine log duplication; the WAF behaviour explanation (one
+///    per instance) is the sound default.
+///
+/// 2. *hpp* — the same ARGS:<name> target firing with several DISTINCT
+///    values within one request: the parameter was submitted more than
+///    once with different values (e.g. in the query string AND the POST
+///    body). This is the true HTTP Parameter Pollution signature — and
+///    exactly what rule 921180 detects, so the report cross-links it.
+///
+/// Python folds per-request alert lists; here the alerts are sorted by
+/// (uid, rule, target, values) once and the groups are run-lengths of
+/// that order — same answers, no per-request Vec accumulator.
+pub fn duplicates_report(pid: i64) -> DuplicatesReport
+needs { sql.Db } fails { sql.Error } {
+    let alerts = fpwb.db.alerts_iter(pid, .None, true)?
+    let entries: Vec<(str, i64, str, str, str)> = Vec.new<(str, i64, str, str, str)>()
+    for ai in 0..alerts.len() {
+        let a: fpwb.db.Alert = alerts[ai]
+        entries.push((a.unique_id.clone(), a.rule_id, (a.target ?? "").clone(),
+            (a.matched_value ?? "").clone(), (a.full_value ?? "").clone()))
+    }
+    entries.sort_by { a, b =>
+        if a.0 < b.0 {
+            std.Ordering.Less
+        } else {
+            if a.0 > b.0 {
+                std.Ordering.Greater
+            } else {
+                if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    // 1. identical: byte-identical alerts on one request
+    let ident_groups: Map<(i64, str), i64> = Map.new<(i64, str), i64>()
+    let ident_requests: Set<(i64, str, str)> = Set.new<(i64, str, str)>()
+    let ident_max: Map<(i64, str), i64> = Map.new<(i64, str), i64>()
+    let ident_alerts: Map<(i64, str), i64> = Map.new<(i64, str), i64>()
+    let ident_first: Map<(i64, str), u64> = Map.new<(i64, str), u64>()
+    loop (i: u64 = 0) {
+        if i >= entries.len() {
+            break
+        }
+        let e = entries[i]
+        let k: u64 = loop (k: u64 = i + 1u64) {
+            if k >= entries.len() {
+                break k
+            }
+            let f = entries[k]
+            if f.0 == e.0 && f.1 == e.1 && f.2 == e.2 && f.3 == e.3 && f.4 == e.4 {
+                continue(k + 1u64)
+            }
+            break k
+        }
+        let count: u64 = k - i
+        if count > 1u64 {
+            let key: (i64, str) = (e.1, e.2.clone())
+            if !ident_groups.contains(key) {
+                ident_first.insert(key.clone(), i)
+            }
+            ident_groups.insert(key.clone(), ((ident_groups.lookup(key) ?? 0) + 1))
+            let _ = ident_requests.insert((e.1, e.2.clone(), e.0.clone()))
+            let mx: i64 = ident_max.lookup(key) ?? 0
+            if count.to_i64() > mx {
+                ident_max.insert(key.clone(), count.to_i64())
+            }
+            ident_alerts.insert(key.clone(), ((ident_alerts.lookup(key) ?? 0) + count.to_i64()))
+        }
+        continue(k)
+    }
+    let ident_rows: Vec<(i64, u64, u64, (i64, str))> = Vec.new<(i64, u64, u64, (i64, str))>()
+    for pair in ident_alerts.entries() {
+        ident_rows.push((0 - pair.1, (ident_first.lookup(pair.0) ?? 0u64), 0u64, pair.0.clone()))
+    }
+    ident_rows.sort_by { a, b =>
+        if a.0 < b.0 {
+            std.Ordering.Less
+        } else {
+            if a.0 > b.0 {
+                std.Ordering.Greater
+            } else {
+                if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    let identical: Vec<IdenticalDup> = Vec.new<IdenticalDup>()
+    for r in ident_rows {
+        let key: (i64, str) = r.3.clone()
+        let reqs: u64 = 0u64
+        for pr in ident_requests.items_view() {
+            if pr.0 == key.0 && pr.1 == key.1 {
+                reqs += 1u64
+            }
+        }
+        identical.push(IdenticalDup {
+            rule_id: key.0,
+            target: key.1,
+            groups: (ident_groups.lookup(key) ?? 0).to_u64(),
+            requests: reqs,
+            max_instances: (ident_max.lookup(key) ?? 0).to_u64(),
+            alerts: (ident_alerts.lookup(key) ?? 0).to_u64(),
+        })
+    }
+    DuplicatesReport { identical: identical, hpp: hpp_rows(pid, alerts)? }
+}
+
+/// The hpp half of the duplicates report: the same ARGS param with
+/// distinct values in one request, from the sorted alert entries.
+priv fn hpp_rows(pid: i64, alerts: Vec<fpwb.db.Alert>) -> Vec<HppDup>
+needs { sql.Db } fails { sql.Error } {
+    // (uid, param) runs, sorted; within a run the distinct full_values
+    let keys: Vec<(str, str, str)> = Vec.new<(str, str, str)>()
+    for a in alerts {
+        let target: str = (a.target ?? "").clone()
+        if target.starts_with("ARGS:") {
+            keys.push((a.unique_id.clone(), target[5..].clone(), (a.full_value ?? "").clone()))
+        }
+    }
+    keys.sort_by { a, b =>
+        if a.0 < b.0 {
+            std.Ordering.Less
+        } else {
+            if a.0 > b.0 {
+                std.Ordering.Greater
+            } else {
+                if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    let hpp_requests: Set<(str, str)> = Set.new<(str, str)>()
+    let hpp_values: Set<(str, str)> = Set.new<(str, str)>()
+    let hpp_first: Map<str, u64> = Map.new<str, u64>()
+    loop (i: u64 = 0) {
+        if i >= keys.len() {
+            break
+        }
+        let e = keys[i]
+        let k: u64 = loop (k: u64 = i + 1u64) {
+            if k >= keys.len() {
+                break k
+            }
+            let f = keys[k]
+            if f.0 == e.0 && f.1 == e.1 {
+                continue(k + 1u64)
+            }
+            break k
+        }
+        let distinct: Set<str> = Set.new<str>()
+        loop (j: u64 = i) {
+            if j >= k {
+                break
+            }
+            let f = keys[j]
+            if !f.2.is_empty() {
+                let _ = distinct.insert(f.2.clone())
+            }
+            continue(j + 1u64)
+        }
+        if distinct.len() > 1u64 {
+            if !hpp_first.contains(e.1) {
+                hpp_first.insert(e.1.clone(), i)
+            }
+            let _ = hpp_requests.insert((e.1.clone(), e.0.clone()))
+            let sorted_vals: Vec<str> = Vec.new<str>()
+            for v in distinct.items_view() {
+                sorted_vals.push(v.clone())
+            }
+            sorted_vals.sort()
+            let lim: u64 = if sorted_vals.len() < 5u64 { sorted_vals.len() } else { 5u64 }
+            loop (vi: u64 = 0) {
+                if vi >= lim {
+                    break
+                }
+                let _ = hpp_values.insert((e.1.clone(), sorted_vals[vi].clone()))
+                continue(vi + 1u64)
+            }
+        }
+        continue(k)
+    }
+    // cross-link: rule 921180 detections per parameter name
+    let hpp_rule: Set<(str, str)> = Set.new<(str, str)>()
+    for a in fpwb.db.alerts_iter(pid, .Some(921180), true)? {
+        let target: str = (a.target ?? "").clone()
+        if target.starts_with("TX:paramcounter_ARGS_NAMES:") {
+            let at: u64 = (target.find("ARGS_NAMES:") ?? 0u64) + "ARGS_NAMES:".len()
+            let name: str = target[at..].clone()
+            let _ = hpp_rule.insert((name, a.unique_id.clone()))
+        }
+    }
+    // assemble, sorted by -requests (ties: first-seen)
+    let params: Set<str> = Set.new<str>()
+    for pr in hpp_requests.items_view() {
+        let _ = params.insert(pr.0.clone())
+    }
+    let rows: Vec<(i64, u64, str)> = Vec.new<(i64, u64, str)>()
+    for p in params.items_view() {
+        let pc: str = p.clone()
+        let reqs: u64 = 0
+        for pr in hpp_requests.items_view() {
+            if pr.0 == pc {
+                reqs += 1u64
+            }
+        }
+        rows.push((0 - reqs.to_i64(), (hpp_first.lookup(pc) ?? 0u64), pc))
+    }
+    rows.sort_by { a, b =>
+        if a.0 < b.0 {
+            std.Ordering.Less
+        } else {
+            if a.0 > b.0 {
+                std.Ordering.Greater
+            } else {
+                if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    let out: Vec<HppDup> = Vec.new<HppDup>()
+    for ri in 0..rows.len() {
+        let r = rows[ri]
+        let name: str = r.2.clone()
+        let values: Vec<str> = Vec.new<str>()
+        for pv in hpp_values.items_view() {
+            if pv.0 == name {
+                values.push(pv.1.clone())
+            }
+        }
+        values.sort()
+        let lim: u64 = if values.len() < 4u64 { values.len() } else { 4u64 }
+        let top_values: Vec<str> = values.slice(0, lim)
+        let rule_reqs: u64 = 0
+        for pr in hpp_rule.items_view() {
+            if pr.0 == name {
+                rule_reqs += 1u64
+            }
+        }
+        out.push(HppDup {
+            param: name,
+            requests: (0 - r.0).to_u64(),
+            values: top_values,
+            hpp_rule_requests: rule_reqs,
+        })
+    }
+    out
+}
+
+// ------------------------------------------------------------- pivot / hunt
+
+/// The pivot dimensions, in the fixed order of the Group-by dropdown.
+pub fn pivot_dimensions() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    out.push(("rule_id", "Rule ID"))
+    out.push(("msg", "Rule message"))
+    out.push(("uri", "URI"))
+    out.push(("target", "Target (collection or parameter)"))
+    out.push(("param", "Parameter name"))
+    out.push(("collection", "Collection"))
+    out.push(("value", "Payload value"))
+    out.push(("severity", "Severity"))
+    out.push(("attack_class", "Attack class"))
+    out.push(("pl", "Paranoia level"))
+    out
+}
+
+/// The dropdown groups so the target hierarchy reads as a hierarchy:
+/// collection → parameter → payload, with Target as the raw string.
+pub fn dim_groups() -> Vec<(str, Vec<str>)> {
+    let g1: Vec<str> = ["target", "collection", "param", "value"]
+    let g2: Vec<str> = ["rule_id", "msg", "attack_class", "severity", "pl"]
+    let g3: Vec<str> = ["uri"]
+    let out: Vec<(str, Vec<str>)> = Vec.new<(str, Vec<str>)>()
+    out.push(("Target hierarchy — where the match lives", g1))
+    out.push(("Rule", g2))
+    out.push(("Request", g3))
+    out
+}
+
+/// One line of orientation per pivot dimension, shown under the
+/// Group-by filter — Option.None carries "no opinion" for unknown keys.
+pub fn dimension_help(dim: str) -> Option<str> {
+    if dim == "rule_id" {
+        return .Some("One row per rule that fired, heaviest score mass first.")
+    }
+    if dim == "msg" {
+        return .Some("One row per distinct rule message.")
+    }
+    if dim == "uri" {
+        return .Some("One row per endpoint pattern — query strings stripped, id segments collapse to {id}.")
+    }
+    if dim == "target" {
+        return .Some("Where the rule looked: a whole collection (REQUEST_BODY, ARGS, REQUEST_COOKIES…) or one parameter inside it (ARGS:ids[]). This is the raw target string — use Collection or Parameter name to split the hierarchy.")
+    }
+    if dim == "param" {
+        return .Some("The parameter name inside the target (ARGS:ids[] → ids[]). Collection-level targets like REQUEST_BODY have no parameter inside them — they show as (whole REQUEST_BODY).")
+    }
+    if dim == "collection" {
+        return .Some("The collection the target belongs to: REQUEST_BODY, ARGS, REQUEST_COOKIES… ARGS:ids[] belongs to ARGS; REQUEST_BODY is its own collection.")
+    }
+    if dim == "value" {
+        return .Some("The payload — the matched content inside the parameter (or inside the collection itself, for collection-level targets like REQUEST_BODY).")
+    }
+    if dim == "severity" {
+        return .Some("One row per severity (CRITICAL = 5 points, ERROR = 4, WARNING = 3, NOTICE = 2).")
+    }
+    if dim == "attack_class" {
+        return .Some("One row per attack class (attack-sqli, attack-rce…).")
+    }
+    if dim == "pl" {
+        return .Some("One row per paranoia level.")
+    }
+    .None
+}
+
+/// The grouping key of one alert for a dimension (falls back to rule_id
+/// for unknown dimensions, exactly like Python's _pivot_label_fn).
+priv fn pivot_key(dimension: str, a: fpwb.db.Alert) -> str {
+    let target: str = (a.target ?? "").clone()
+    if dimension == "msg" {
+        return a.msg.clone()
+    }
+    if dimension == "uri" {
+        return uri_pattern(.Some(a.uri.clone()))
+    }
+    if dimension == "target" {
+        return target
+    }
+    if dimension == "param" {
+        if target.contains(":") {
+            let parts: Vec<str> = target.split(":")
+            return parts[1].clone()
+        }
+        return "(whole ${target})"
+    }
+    if dimension == "collection" {
+        if target.contains(":") {
+            let parts: Vec<str> = target.split(":")
+            return parts[0].clone()
+        }
+        return target
+    }
+    if dimension == "value" {
+        return (alert_value(a) ?? "").clone()
+    }
+    if dimension == "severity" {
+        return (a.severity ?? "").clone()
+    }
+    if dimension == "attack_class" {
+        return (a.attack_class ?? "?").clone()
+    }
+    if dimension == "pl" {
+        return match a.pl {
+            .Some(p) => "${p}",
+            .None => "None",
+        }
+    }
+    // rule_id and every unknown dimension
+    "${a.rule_id}"
+}
+
+/// Whether an alert carries the optional case-insensitive hunt text.
+/// (ASCII lowercasing — analyst-typed hunt terms.)
+priv fn pivot_matches(a: fpwb.db.Alert, q: Option<str>) -> bool {
+    let query: str = q ?? ""
+    if query.is_empty() {
+        return true
+    }
+    let text: str = "${a.rule_id} ${a.msg} ${a.uri} ${a.target ?? ""} ${a.full_value ?? ""} ${a.matched_value ?? ""}"
+    std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(query))
+}
+
+/// One grouped hunt row: the same context as the hotspots worklist —
+/// label badges, FP mass, WAF-blocked request count, the rules involved
+/// and sample requests.
+pub struct PivotRow {
+    pub key: str
+    pub n: u64
+    pub mass: i64
+    pub mass_fp: i64
+    pub reqs: u64
+    pub blocked: u64
+    /// per-label alert counts, insertion order
+    pub labels: Vec<(str, u64)>
+    /// (rule_id, alerts) most_common
+    pub rules: Vec<(i64, i64)>
+    pub sample: str
+    pub samples: Vec<str>
+}
+
+pub struct PivotResult {
+    pub rows: Vec<PivotRow>
+    /// the totals count DISTINCT requests (a request appearing in
+    /// several groups is counted once), never the sum of per-group
+    pub alerts: u64
+    pub mass: i64
+    pub requests: u64
+    pub blocked: u64
+}
+
+/// Group alerts by a dimension, optionally filtered by substring.
+/// URI groups collapse to the endpoint pattern (ids/query stripped).
+pub fn pivot(pid: i64, dimension: str, q: Option<str>, threshold: i64) -> PivotResult
+needs { sql.Db } fails { sql.Error } {
+    let scores: Map<str, i64> = Map.new<str, i64>()
+    for r in fpwb.db.requests_iter(pid)? {
+        scores.insert(r.unique_id.clone(), (r.score_in ?? 0))
+    }
+    let n_counts: Map<str, i64> = Map.new<str, i64>()
+    let mass_counts: Map<str, i64> = Map.new<str, i64>()
+    let mass_fp_counts: Map<str, i64> = Map.new<str, i64>()
+    let first_seen: Map<str, u64> = Map.new<str, u64>()
+    let group_uids: Set<(str, str)> = Set.new<(str, str)>()
+    let reqs_counts: Map<str, i64> = Map.new<str, i64>()
+    let samples: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    let labels: Map<(str, str), i64> = Map.new<(str, str), i64>()
+    let label_first: Map<(str, str), u64> = Map.new<(str, str), u64>()
+    let rules: Map<(str, i64), i64> = Map.new<(str, i64), i64>()
+    let rule_first: Map<(str, i64), u64> = Map.new<(str, i64), u64>()
+    let all_reqs: Set<str> = Set.new<str>()
+    let alerts = fpwb.db.alerts_iter(pid, .None, true)?
+    for i in 0..alerts.len() {
+        let a: fpwb.db.Alert = alerts[i]
+        if !pivot_matches(a, q.clone()) {
+            continue
+        }
+        let uid: str = a.unique_id.clone()
+        let _ = all_reqs.insert(uid.clone())
+        let key: str = pivot_key(dimension, a)
+        if !n_counts.contains(key) {
+            first_seen.insert(key.clone(), i)
+        }
+        n_counts.insert(key.clone(), ((n_counts.lookup(key) ?? 0) + 1))
+        mass_counts.insert(key.clone(), ((mass_counts.lookup(key) ?? 0) + a.points))
+        if a.label == .Some(FP) {
+            mass_fp_counts.insert(key.clone(), ((mass_fp_counts.lookup(key) ?? 0) + a.points))
+        }
+        if group_uids.insert((key.clone(), uid.clone())) {
+            reqs_counts.insert(key.clone(), ((reqs_counts.lookup(key) ?? 0) + 1))
+            // sample requests in first-seen order — a stable, representative
+            // slice the analyst can jump into without re-filtering
+            let s: Vec<str> = samples.lookup(key) ?? Vec.new<str>()
+            if s.len() < SAMPLE_REQUESTS {
+                s.push(uid.clone())
+                samples.insert(key.clone(), s)
+            }
+        }
+        let lab: str = label_of(a)
+        let lk: (str, str) = (key.clone(), lab.clone())
+        if !labels.contains(lk) {
+            label_first.insert(lk.clone(), i)
+        }
+        labels.insert(lk.clone(), ((labels.lookup(lk) ?? 0) + 1))
+        let rk: (str, i64) = (key.clone(), a.rule_id)
+        if !rules.contains(rk) {
+            rule_first.insert(rk.clone(), i)
+        }
+        rules.insert(rk.clone(), ((rules.lookup(rk) ?? 0) + 1))
+    }
+    // assemble rows, sorted by (-mass, -n); ties keep first-seen order
+    let order: Vec<(i64, i64, u64, str)> = Vec.new<(i64, i64, u64, str)>()
+    for pair in n_counts.entries() {
+        let key: str = pair.0.clone()
+        let mass: i64 = mass_counts.lookup(key) ?? 0
+        order.push((0 - mass, 0 - pair.1, (first_seen.lookup(key) ?? 0u64), key))
+    }
+    order.sort_by { a, b =>
+        if a.0 < b.0 {
+            std.Ordering.Less
+        } else {
+            if a.0 > b.0 {
+                std.Ordering.Greater
+            } else {
+                if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    let rows: Vec<PivotRow> = Vec.new<PivotRow>()
+    let total_alerts: u64 = 0
+    let total_mass: i64 = 0
+    for oi in 0..order.len() {
+        let e = order[oi]
+        let key: str = e.3.clone()
+        let blocked: u64 = 0
+        for gu in group_uids.items_view() {
+            if gu.0 == key {
+                if ((scores.lookup(gu.1) ?? 0) >= threshold) {
+                    blocked += 1u64
+                }
+            }
+        }
+        let label_rows: Vec<(str, i64, u64)> = Vec.new<(str, i64, u64)>()
+        for lp in labels.entries() {
+            if lp.0.0 == key {
+                label_rows.push((lp.0.1.clone(), lp.1, (label_first.lookup(lp.0) ?? 0u64)))
+            }
+        }
+        label_rows.sort_by { a, b => if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal } }
+        let label_counts: Vec<(str, u64)> = Vec.new<(str, u64)>()
+        for lr in label_rows {
+            label_counts.push((lr.0.clone(), lr.1.to_u64()))
+        }
+        let rule_rows: Vec<(i64, i64, u64)> = Vec.new<(i64, i64, u64)>()
+        for rp in rules.entries() {
+            if rp.0.0 == key {
+                rule_rows.push((rp.0.1, rp.1, (rule_first.lookup(rp.0) ?? 0u64)))
+            }
+        }
+        rule_rows.sort_by { a, b =>
+            if a.1 > b.1 {
+                std.Ordering.Less
+            } else {
+                if a.1 < b.1 {
+                    std.Ordering.Greater
+                } else {
+                    if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
+                }
+            }
+        }
+        let rule_counts: Vec<(i64, i64)> = Vec.new<(i64, i64)>()
+        for rr in rule_rows {
+            rule_counts.push((rr.0, rr.1))
+        }
+        let sample_list: Vec<str> = samples.lookup(key) ?? Vec.new<str>()
+        let sample: str = if sample_list.len() > 0u64 {
+            sample_list[0].clone()
+        } else {
+            ""
+        }
+        let n: i64 = n_counts.lookup(key) ?? 0
+        total_alerts += n.to_u64()
+        total_mass += (mass_counts.lookup(key) ?? 0)
+        rows.push(PivotRow {
+            key: key,
+            n: n.to_u64(),
+            mass: (mass_counts.lookup(key) ?? 0),
+            mass_fp: (mass_fp_counts.lookup(key) ?? 0),
+            reqs: (reqs_counts.lookup(key) ?? 0).to_u64(),
+            blocked: blocked,
+            labels: label_counts,
+            rules: rule_counts,
+            sample: sample,
+            samples: sample_list,
+        })
+    }
+    let blocked_total: u64 = 0
+    for uid in all_reqs.items_view() {
+        if ((scores.lookup(uid) ?? 0) >= threshold) {
+            blocked_total += 1u64
+        }
+    }
+    PivotResult {
+        rows: rows,
+        alerts: total_alerts,
+        mass: total_mass,
+        requests: all_reqs.len(),
+        blocked: blocked_total,
+    }
+}
+
+// ------------------------------------------------------------- correlate
+
+/// The correlation kinds (CORRELATE_KINDS) and their display names.
+pub fn correlate_why(kind: str) -> Option<str> {
+    if kind == "ip" {
+        return .Some("source IP")
+    }
+    if kind == "value" {
+        return .Some("payload value")
+    }
+    if kind == "uri" {
+        return .Some("endpoint pattern")
+    }
+    if kind == "combo" {
+        return .Some("(endpoint, target) combo")
+    }
+    if kind == "target" {
+        return .Some("target")
+    }
+    .None
+}
+
+/// One request row of a correlation, with its derived verdict and the
+/// alert evidence behind it.
+pub struct CorrelateRow {
+    pub unique_id: str
+    pub method: Option<str> = .None
+    pub uri: Option<str> = .None
+    pub status: Option<i64> = .None
+    pub score_in: Option<i64> = .None
+    pub ts: Option<str> = .None
+    pub client_ip: Option<str> = .None
+    pub verdict: str
+    pub n_alerts: u64
+    pub mass: i64
+    pub rules: Vec<i64>
+}
+
+/// Everything in the project sharing one analyst-chosen value — the
+/// 'Correlate' pivot: start from any datum, see every request connected
+/// to it.
+pub struct CorrelateResult {
+    pub kind: str
+    pub value: str
+    pub target: str
+    pub why: str
+    pub n_requests: u64
+    pub requests: Vec<CorrelateRow>
+    pub n_matched_alerts: u64
+    pub n_request_alerts: u64
+    /// the first 200 matched alerts, as evidence
+    pub matched_alerts: Vec<fpwb.db.Alert>
+    /// (rule_id, alerts) most_common
+    pub rules_on_value: Vec<(i64, i64)>
+    pub mass: i64
+    pub blocked: u64
+    /// per-verdict request counts, insertion order
+    pub verdicts: Vec<(str, u64)>
+}
+
+/// Select the alert evidence for one correlation kind.
+priv fn correlation_alert_pred(kind: str, value: str, target: str, a: fpwb.db.Alert) -> bool {
+    if kind == "ip" {
+        return false
+    }
+    if kind == "value" {
+        return alert_value(a) == .Some(value.clone())
+    }
+    if kind == "uri" {
+        return uri_pattern(.Some(a.uri.clone())) == value
+    }
+    if kind == "combo" {
+        return uri_pattern(.Some(a.uri.clone())) == value && (a.target ?? "") == target
+    }
+    // target
+    (a.target ?? "") == value
+}
+
+/// Everything in the project sharing one analyst-chosen value — the
+/// 'Correlate' pivot: start from any datum, see every request connected
+/// to it.
+///
+/// kind=ip     -> all requests from a source IP
+/// kind=value  -> all requests carrying a payload value (across ALL rules)
+/// kind=uri    -> all requests hitting an endpoint pattern
+/// kind=combo  -> all requests with a (uri pattern, target) pair (ALL rules)
+/// kind=target -> all requests whose alerts touch a target collection:param
+pub fn correlate(pid: i64, kind: str, value: str, target: str,
+                 threshold: i64) -> Option<CorrelateResult>
+needs { sql.Db } fails { sql.Error } {
+    if value.is_empty() || correlate_why(kind) == .None {
+        return .None
+    }
+    let alerts = fpwb.db.alerts_iter(pid, .None, true)?
+    // per-uid alert evidence (small vecs: at most one entry per rule)
+    let uid_n: Map<str, i64> = Map.new<str, i64>()
+    let uid_mass: Map<str, i64> = Map.new<str, i64>()
+    let uid_rules: Map<str, Vec<i64>> = Map.new<str, Vec<i64>>()
+    let matched_alerts: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
+    let matched_uids: Set<str> = Set.new<str>()
+    let rules_on_value: Map<i64, i64> = Map.new<i64, i64>()
+    let rules_first: Map<i64, u64> = Map.new<i64, u64>()
+    for ai in 0..alerts.len() {
+        let a: fpwb.db.Alert = alerts[ai]
+        let uid: str = a.unique_id.clone()
+        uid_n.insert(uid.clone(), ((uid_n.lookup(uid) ?? 0) + 1))
+        uid_mass.insert(uid.clone(), ((uid_mass.lookup(uid) ?? 0) + a.points))
+        let rl: Vec<i64> = uid_rules.lookup(uid) ?? Vec.new<i64>()
+        let seen: bool = {
+            let hit = false
+            for r in rl {
+                if r == a.rule_id {
+                    hit = true
+                }
+            }
+            hit
+        }
+        if !seen {
+            rl.push(a.rule_id)
+            uid_rules.insert(uid.clone(), rl)
+        }
+        if correlation_alert_pred(kind, value.clone(), target.clone(), a) {
+            matched_alerts.push(a.clone())
+            let _ = matched_uids.insert(uid)
+            if !rules_on_value.contains(a.rule_id) {
+                rules_first.insert(a.rule_id, ai)
+            }
+            rules_on_value.insert(a.rule_id, ((rules_on_value.lookup(a.rule_id) ?? 0) + 1))
+        }
+    }
+    let derived = request_stats(pid)?
+    let rows: Vec<(i64, u64, CorrelateRow)> = Vec.new<(i64, u64, CorrelateRow)>()
+    let reqs = fpwb.db.requests_iter(pid)?
+    for ri in 0..reqs.len() {
+        let r = reqs[ri]
+        let matches: bool = if kind == "ip" {
+            (r.client_ip ?? "") == value
+        } else {
+            if kind == "uri" {
+                uri_pattern(r.uri.clone()) == value
+            } else {
+                matched_uids.contains(r.unique_id)
+            }
+        }
+        if !matches {
+            continue
+        }
+        let verdict: str = match derived.lookup(r.unique_id.clone()) {
+            .Some(st) => st.verdict.clone(),
+            .None => "no-alerts",
+        }
+        let rules: Vec<i64> = uid_rules.lookup(r.unique_id.clone()) ?? Vec.new<i64>()
+        let sorted_rules: Vec<i64> = rules.clone()
+        sorted_rules.sort()
+        rows.push((0 - (r.score_in ?? 0), ri, CorrelateRow {
+            unique_id: r.unique_id.clone(),
+            method: r.method.clone(),
+            uri: r.uri.clone(),
+            status: r.status.clone(),
+            score_in: r.score_in.clone(),
+            ts: r.ts.clone(),
+            client_ip: r.client_ip.clone(),
+            verdict: verdict,
+            n_alerts: (uid_n.lookup(r.unique_id) ?? 0).to_u64(),
+            mass: (uid_mass.lookup(r.unique_id) ?? 0),
+            rules: sorted_rules,
+        }))
+    }
+    rows.sort_by { a, b =>
+        if a.0 < b.0 {
+            std.Ordering.Less
+        } else {
+            if a.0 > b.0 {
+                std.Ordering.Greater
+            } else {
+                if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    // assemble
+    let request_rows: Vec<CorrelateRow> = Vec.new<CorrelateRow>()
+    let n_request_alerts: u64 = 0
+    let mass_total: i64 = 0
+    let blocked: u64 = 0
+    let verdict_counts: Map<str, i64> = Map.new<str, i64>()
+    for row in rows {
+        request_rows.push(row.2.clone())
+        n_request_alerts += row.2.n_alerts
+        mass_total += row.2.mass
+        if ((row.2.score_in ?? 0) >= threshold) {
+            blocked += 1u64
+        }
+        verdict_counts.insert(row.2.verdict.clone(), ((verdict_counts.lookup(row.2.verdict) ?? 0) + 1))
+    }
+    let verdicts: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    for pair in verdict_counts.entries() {
+        verdicts.push((pair.0.clone(), pair.1.to_u64()))
+    }
+    // rules_on_value most_common
+    let rv: Vec<(i64, i64, u64)> = Vec.new<(i64, i64, u64)>()
+    for pair in rules_on_value.entries() {
+        rv.push((pair.0, pair.1, (rules_first.lookup(pair.0) ?? 0u64)))
+    }
+    rv.sort_by { a, b =>
+        if a.1 > b.1 {
+            std.Ordering.Less
+        } else {
+            if a.1 < b.1 {
+                std.Ordering.Greater
+            } else {
+                if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    let rules_rows: Vec<(i64, i64)> = Vec.new<(i64, i64)>()
+    for e in rv {
+        rules_rows.push((e.0, e.1))
+    }
+    // cap the evidence at 200 alerts
+    let lim: u64 = if matched_alerts.len() < 200u64 { matched_alerts.len() } else { 200u64 }
+    let evidence: Vec<fpwb.db.Alert> = matched_alerts.slice(0, lim)
+    .Some(CorrelateResult {
+        kind: kind.clone(),
+        value: value.clone(),
+        target: target.clone(),
+        why: (correlate_why(kind) ?? "").clone(),
+        n_requests: request_rows.len(),
+        requests: request_rows,
+        n_matched_alerts: matched_alerts.len(),
+        n_request_alerts: n_request_alerts,
+        matched_alerts: evidence,
+        rules_on_value: rules_rows,
+        mass: mass_total,
+        blocked: blocked,
+        verdicts: verdicts,
+    })
+}
