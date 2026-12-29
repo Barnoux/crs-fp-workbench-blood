@@ -1,0 +1,275 @@
+/// SecLang layer tests, ported from tests/test_seclang.py plus the
+/// parser half of tests/test_condition_sandbox.py. The Python tests
+/// assert on the msc_pyparser AST; here the same facts assert on the
+/// hand-written v1 parser's Block/Stanza/Ctl shapes.
+namespace fpwb.seclang
+
+/// parse_rules' error message for a text ("" when it parses).
+fn err_of(text: str) -> str {
+    try { let _ = parse_rules(text)?; "" } catch { e => error_message(e) }
+}
+
+test "syntax error names the line" {
+    let text = "SecRule REQUEST_URI \"@streq /x\" \"id:1,phase:1,pass,nolog\"\nSecRule REQUEST_URI \"@streq /y\" \"id:2,phase:1,pass,,\n"
+    let msg: str = err_of(text)
+    assert msg.contains("line 2")
+}
+
+test "truncated conf is a hard error, not a silent skip" {
+    let msg: str = err_of("SecRule REQUEST_URI \"@streq /x\" \"id:1,phase:1,pass,")
+    assert msg.contains("line 1")
+    assert msg.contains("never") || msg.contains("silently")
+}
+
+test "partial parse after a good rule still fails" {
+    let text = "SecRule REQUEST_URI \"@streq /x\" \"id:1,phase:1,pass,nolog\"\nSecRuleRemoveById 920273\nSecRule REQUEST_URI \"@streq /y\" \"id:2,phase:1,"
+    let msg: str = err_of(text)
+    assert msg.contains("line 3")
+}
+
+test "CRLF and LF pastes parse identically" {
+    let lf = "# comment\n\nSecRule REQUEST_URI \"@streq /x\" \"id:1,phase:1,pass,nolog\"\nSecRuleRemoveById 920273\n"
+    let lf_blocks: Vec<Block> = parse_rules(lf)?
+    let crlf_blocks: Vec<Block> = parse_rules(lf.replace("\n", "\r\n"))?
+    assert lf_blocks.len() == 2u64
+    assert crlf_blocks.len() == 2u64
+    assert lf_blocks[0].line == 3i64 && lf_blocks[1].line == 4i64
+    assert lf_blocks[1].startup && !lf_blocks[0].startup
+    assert crlf_blocks[0].line == 3i64 && crlf_blocks[1].line == 4i64
+}
+
+test "CRLF continuation line parses" {
+    // a continuation backslash before CRLF — a Windows-sourced
+    // tutorial-8 exclusion file carries exactly this shape
+    let lf = r#"# comment
+SecRule REQUEST_URI "@beginsWith /drupal/index.php/contextual/render" \
+    "phase:1,nolog,pass,id:10000,ctl:ruleRemoveTargetById=942431;ARGS:ids[]""#
+    let blocks: Vec<Block> = parse_rules(lf.replace("\n", "\r\n"))?
+    assert blocks.len() == 1u64
+    assert blocks[0].id == .Some(10000i64)
+    let ctl: Ctl = blocks[0].ctls.get_cloned(0) ?? .ById { lo: 1, hi: 0 }
+    match ctl {
+        .Target { lo, hi, target } => {
+            assert lo == 942431i64 && hi == 942431i64
+            assert target == "ARGS:ids[]"
+        }
+        _ => assert false
+    }
+}
+
+test "lone CR line endings parse like LF" {
+    let lf = "SecRule REQUEST_URI \"@streq /x\" \"id:1,phase:1,pass,nolog\"\n"
+    let blocks: Vec<Block> = parse_rules(lf.replace("\n", "\r"))?
+    assert blocks.len() == 1u64 && blocks[0].id == .Some(1i64)
+}
+
+test "logical lines join continuations, first line wins" {
+    let text = r#"SecRule REQUEST_URI "@beginsWith /x" \
+    "id:1,phase:1,pass,nolog"
+
+SecRuleRemoveById 920273"#
+    let ll: Vec<(i64, str)> = logical_lines(text)
+    assert ll.len() == 2u64
+    assert ll[0].0 == 1i64
+    assert ll[0].1 == "SecRule REQUEST_URI \"@beginsWith /x\" \"id:1,phase:1,pass,nolog\""
+    assert ll[1].0 == 4i64 && ll[1].1 == "SecRuleRemoveById 920273"
+}
+
+test "trailing comment after a rule is not lost" {
+    let blocks: Vec<Block> = parse_rules("SecRule REQUEST_URI \"@streq /x\" \"id:1,phase:1,pass\" # trailing\n")?
+    assert blocks.len() == 1u64 && blocks[0].line == 1i64
+}
+
+// ----------------------- the sandbox's parse contract
+// (ported from tests/test_condition_sandbox.py's parser half)
+
+const WP_LOGIN_RULE: str = r#"SecRule REQUEST_FILENAME "@endsWith /wp-login.php" \
+    "id:9507100,phase:1,pass,nolog,t:none,ver:'wp/1.2.0',\
+    ctl:ruleRemoveTargetById=942431;ARGS:redirect_to,\
+    ctl:ruleRemoveTargetById=932236;ARGS:pwd""#
+
+test "parse WP-style endpoint rule" {
+    let blocks: Vec<Block> = parse_rules(WP_LOGIN_RULE)?
+    assert blocks.len() == 1u64
+    let b: Block = blocks.get_cloned(0) ?? Block { line: 0, phase: 0 }
+    assert b.id == .Some(9507100i64) && b.phase == 1i64
+    assert b.stanzas.len() == 1u64
+    assert b.stanzas[0].var_name == "REQUEST_FILENAME"
+    assert b.stanzas[0].op == "endsWith"
+    assert b.stanzas[0].arg == "/wp-login.php"
+    assert !b.stanzas[0].negate
+    let c0: Ctl = b.ctls.get_cloned(0) ?? .ById { lo: 1, hi: 0 }
+    match c0 {
+        .Target { lo, hi, target } => {
+            assert lo == 942431i64 && hi == 942431i64
+            assert target == "ARGS:redirect_to"
+        }
+        _ => assert false
+    }
+    let c1: Ctl = b.ctls.get_cloned(1) ?? .ById { lo: 1, hi: 0 }
+    match c1 {
+        .Target { lo, hi, target } => {
+            assert lo == 932236i64 && hi == 932236i64
+            assert target == "ARGS:pwd"
+        }
+        _ => assert false
+    }
+}
+
+test "parse chain stanzas and operator negation" {
+    let text = r#"SecRule REQUEST_FILENAME "@endsWith /wp-admin/site-health.php" \
+    "id:9507912,phase:1,pass,nolog,chain"
+    SecRule REQUEST_METHOD "@streq GET" \
+    "t:none,ctl:ruleRemoveById=951220""#
+    let blocks: Vec<Block> = parse_rules(text)?
+    assert blocks.len() == 1u64
+    let b: Block = blocks.get_cloned(0) ?? Block { line: 0, phase: 0 }
+    assert b.stanzas.len() == 2u64
+    assert b.stanzas[0].var_name == "REQUEST_FILENAME"
+    assert b.stanzas[0].op == "endsWith"
+    assert b.stanzas[0].arg == "/wp-admin/site-health.php"
+    assert b.stanzas[1].var_name == "REQUEST_METHOD"
+    assert b.stanzas[1].op == "streq" && b.stanzas[1].arg == "GET"
+    let c0: Ctl = b.ctls.get_cloned(0) ?? .ById { lo: 1, hi: 0 }
+    match c0 {
+        .ById { lo, hi } => assert lo == 951220i64 && hi == 951220i64,
+        _ => assert false
+    }
+}
+
+test "parse negated condition" {
+    let blocks: Vec<Block> = parse_rules("SecRule REQUEST_FILENAME \"!@contains /wp-admin/\" \"id:1,phase:1,pass,nolog\"")?
+    assert blocks.len() == 1u64
+    assert blocks[0].stanzas.len() == 1u64
+    assert blocks[0].stanzas[0].op == "contains"
+    assert blocks[0].stanzas[0].arg == "/wp-admin/"
+    assert blocks[0].stanzas[0].negate
+}
+
+test "parse rule id range ctl" {
+    let blocks: Vec<Block> = parse_rules("SecRule REQUEST_FILENAME \"@endsWith /x.php\" \"id:1,phase:1,pass,nolog,ctl:ruleRemoveById=9507100-9507999\"")?
+    let c0: Ctl = blocks[0].ctls.get_cloned(0) ?? .ById { lo: 1, hi: 0 }
+    match c0 {
+        .ById { lo, hi } => assert lo == 9507100i64 && hi == 9507999i64,
+        _ => assert false
+    }
+}
+
+test "ARGS conditions are refused with the construct named" {
+    let msg: str = err_of("SecRule ARGS:action \"@streq resetpass\" \"id:1,phase:2,pass,nolog\"")
+    assert msg.contains("ARGS:action")
+    assert msg.contains("line 1")
+}
+
+test "multiple variables name the construct" {
+    let msg: str = err_of("SecRule REQUEST_URI|REQUEST_FILENAME \"@streq /x\" \"id:1,phase:1,pass,nolog\"")
+    assert msg.contains("REQUEST_URI|REQUEST_FILENAME")
+}
+
+test "counter and negated variables are refused" {
+    let c_msg: str = err_of("SecRule &REQUEST_URI \"@ge 2\" \"id:1,phase:1,pass,nolog\"")
+    assert c_msg.contains("&REQUEST_URI")
+    let n_msg: str = err_of("SecRule !REQUEST_URI \"@streq /x\" \"id:1,phase:1,pass,nolog\"")
+    assert n_msg.contains("!REQUEST_URI")
+}
+
+test "ruleRemoveByTag with a target is refused" {
+    let msg: str = err_of("SecRule REQUEST_URI \"@streq /x\" \"id:1,phase:1,pass,nolog,ctl:ruleRemoveByTag=attack-sqli;ARGS\"")
+    assert msg.contains("ruleRemoveByTag=attack-sqli;ARGS")
+}
+
+test "directives the sandbox does not evaluate are named" {
+    let a: str = err_of("SecAction \"id:900100,phase:1,pass,nolog\"")
+    assert a.contains("SecAction")
+    let i: str = err_of("Include other.conf")
+    assert i.contains("Include")
+    let e: str = err_of("SecRuleEngine DetectionOnly")
+    assert e.contains("SecRuleEngine")
+}
+
+test "unsupported actions are named" {
+    let t_msg: str = err_of("SecRule REQUEST_URI \"@rx /x\" \"id:1,phase:1,pass,nolog,t:lowercase\"")
+    assert t_msg.contains("t:lowercase")
+    let p_msg: str = err_of("SecRule REQUEST_URI \"@rx /x\" \"id:1,pass,nolog\"")
+    assert p_msg.contains("phase")
+    let d_msg: str = err_of("SecRule REQUEST_URI \"@rx /x\" \"id:1,phase:1,pass,nolog,deny\"")
+    assert d_msg.contains("deny")
+}
+
+const TUTORIAL_STARTUP: str = r#"# ModSec Rule Exclusion: 920273 : Invalid character in request
+SecRuleRemoveById 920273
+
+# ModSec Rule Exclusion: 942450 : SQL Hex Encoding Identified
+SecRuleUpdateTargetById 942450 "!REQUEST_COOKIES"
+SecRuleUpdateTargetById 942450 "!REQUEST_COOKIES_NAMES"
+
+# ModSec Rule Exclusion: password parameters, all app rules
+SecRuleUpdateTargetById 930000-944999 "!ARGS:account[pass][pass1]"
+SecRuleUpdateTargetById 930000-944999 "!ARGS:pass""#
+
+test "startup directives parse as unconditional blocks" {
+    let blocks: Vec<Block> = parse_rules(TUTORIAL_STARTUP)?
+    assert blocks.len() == 5u64
+    assert blocks[0].stanzas.len() == 0u64 && blocks[0].phase == 1i64
+    assert blocks[0].startup
+    let c0: Ctl = blocks[0].ctls.get_cloned(0) ?? .ById { lo: 1, hi: 0 }
+    match c0 {
+        .ById { lo, hi } => assert lo == 920273i64 && hi == 920273i64,
+        _ => assert false
+    }
+    let c1: Ctl = blocks[1].ctls.get_cloned(0) ?? .ById { lo: 1, hi: 0 }
+    match c1 {
+        .Target { lo, hi, target } => {
+            assert lo == 942450i64 && hi == 942450i64
+            assert target == "REQUEST_COOKIES"
+        }
+        _ => assert false
+    }
+    // the range form keeps its range — 150k rules are never expanded
+    let c3: Ctl = blocks[3].ctls.get_cloned(0) ?? .ById { lo: 1, hi: 0 }
+    match c3 {
+        .Target { lo, hi, target } => {
+            assert lo == 930000i64 && hi == 944999i64
+            assert target == "ARGS:account[pass][pass1]"
+        }
+        _ => assert false
+    }
+}
+
+test "startup directive without a negated target is an error" {
+    let msg: str = err_of("SecRuleUpdateTargetById 942450 \"ARGS:keys\"")
+    assert msg.contains("SecRuleUpdateTargetById")
+    assert msg.contains("line 1")
+}
+
+const WP_SECTIONED: str = r#"# front-end rule: active everywhere
+SecRule REQUEST_FILENAME "@endsWith /wp-comments-post.php" \
+    "id:9507120,phase:1,pass,nolog,ctl:ruleRemoveTargetById=942431;ARGS:author"
+
+# skip the wp-admin section unless the request is under /wp-admin/
+SecRule REQUEST_FILENAME "!@contains /wp-admin/" \
+    "id:9507400,phase:1,pass,nolog,skipAfter:END-WORDPRESS-ADMIN"
+
+# wp-admin rule: switched off for front-end requests by the skip above
+SecRule REQUEST_FILENAME "@endsWith /wp-admin/setup-config.php" \
+    "id:9507410,phase:1,pass,nolog,ctl:ruleRemoveTargetById=920273;REQUEST_BODY"
+
+SecMarker "END-WORDPRESS-ADMIN""#
+
+test "SecMarker and skipAfter parse" {
+    let blocks: Vec<Block> = parse_rules(WP_SECTIONED)?
+    assert blocks.len() == 3u64       // the marker is not a block
+    let skip: Block = blocks.get_cloned(1) ?? Block { line: 0, phase: 0 }
+    assert skip.skip_after == .Some("END-WORDPRESS-ADMIN")
+    let skip_line: i64 = skip.skip_after_line ?? 0
+    let third_line: i64 = blocks[2].line
+    assert skip_line > third_line     // jumps forward
+    assert skip.switches_off == .Some(1i64)
+    assert blocks[2].skip_after is .None
+}
+
+test "skipAfter without a marker is an error" {
+    let msg: str = err_of("SecRule REQUEST_FILENAME \"!@contains /wp-admin/\" \"id:1,phase:1,pass,nolog,skipAfter:NOWHERE\"")
+    assert msg.contains("NOWHERE")
+    assert msg.contains("line 1")
+}

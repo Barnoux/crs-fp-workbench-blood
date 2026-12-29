@@ -1,0 +1,512 @@
+/// The condition sandbox: replay a hand-written runtime-exclusion
+/// SecRule against the ingested evidence, before a single line is
+/// deployed.
+///
+/// The candidates lens costs the exclusions the app itself
+/// generates; this module costs the ones the engineer writes by
+/// hand — chained conditions, filename operators, tag-based
+/// removals, many ctl actions under one condition, whole package
+/// files. The rule is never executed; it is EVALUATED against the
+/// project's evidence, with the same cost grammar as the candidates
+/// lens (FP mass, unblocks, TP slips, unreviewed exposure,
+/// residual, dead phase-1 ctl lines).
+///
+/// Parsing lives in fpwb.seclang (the v1 contract, hand-written and
+/// honest about its narrowness). One evaluator deviation from the
+/// Python oracle, documented: a conf regex that fails to compile
+/// matches nothing here (Python would crash re.search); the patterns
+/// in play are literal file paths and simple prefixes.
+namespace fpwb.condition_eval
+
+/// The unobserved exposure of a tag-based removal: the tag covers
+/// every rule that carries it (kb.rules_with_tag), the project
+/// observed only the ones that fired.
+pub struct TagExposure {
+    pub tag: str
+    pub total: u64
+    pub observed: u64
+    pub extra: u64
+}
+
+/// One rule block's cost card, in the candidates-lens grammar.
+pub struct Card {
+    pub id: Option<i64>
+    pub line: i64
+    pub phase: i64
+    pub stanzas: Vec<fpwb.seclang.Stanza>
+    pub ctls: Vec<fpwb.seclang.Ctl>
+    pub source: str
+    pub switches_off: Option<i64>
+    pub n_matched: u64
+    pub n_switched_off: u64
+    pub n_silenced: u64
+    pub tag_exposure: Vec<TagExposure>
+    pub dead_rules: Vec<i64>
+    pub cost: fpwb.analysis.CandidateCost
+    pub verdict: str
+    pub reason: str
+    pub warning: str
+}
+
+/// The paste judged against the analyst's labels: which confirmed
+/// FPs it covers, which it leaves (the residual worklist), and
+/// which TPs it would silence (the damage). Rows are (rule_id,
+/// count), most first, id ascending on ties.
+pub struct Audit {
+    pub fp_total: u64
+    pub fp_covered: u64
+    pub fp_gaps: Vec<(i64, u64)>
+    pub tp_silenced: Vec<(i64, u64)>
+}
+
+/// The sandbox's whole answer: one card per block, the aggregate
+/// blocked-before/after, and the package audit.
+pub struct Report {
+    pub cards: Vec<Card>
+    pub n_rules: u64
+    pub blocked_before: u64
+    pub blocked_after: u64
+    pub unblocked: u64
+    pub threshold: i64
+    pub audit: Audit
+}
+
+/// The full-fidelity request field a stanza conditions on.
+fn request_var(request: fpwb.db.RequestRow, var: str) -> str {
+    let uri: str = (request.uri ?? "").clone()
+    if var == "REQUEST_URI" || var == "THE_URI" || var == "REQUEST_URI_RAW" {
+        return uri
+    }
+    if var == "REQUEST_FILENAME" {
+        let cut: u64 = uri.find("?") ?? uri.len()
+        return uri[..cut].clone()
+    }
+    if var == "REQUEST_METHOD" {
+        return (request.method ?? "").clone()
+    }
+    (request.protocol ?? "").clone()
+}
+
+/// One operator against one value. `rx` compiles the pattern per
+/// call; a pattern that cannot compile matches nothing (the
+/// documented deviation — Python would crash instead).
+fn op_match(op: str, arg: str, value: str) -> bool {
+    if op == "unconditionalMatch" {
+        return true
+    }
+    if op == "streq" {
+        return value == arg
+    }
+    if op == "rx" {
+        let m: regex.Matcher = regex.Matcher.compile(arg, regex.CompileOptions {}) catch { _ => return false }
+        return m.captures(value) is .Some(_)
+    }
+    if op == "beginsWith" {
+        return value.starts_with(arg)
+    }
+    if op == "endsWith" {
+        return value.ends_with(arg)
+    }
+    if op == "contains" {
+        return value.contains(arg)
+    }
+    false
+}
+
+/// The ctl target grammar against the alerts' target column: a bare
+/// collection name covers the collection and every member (ARGS
+/// covers ARGS:x); a name:value spec is exact.
+fn target_matches(spec: str, actual: str) -> bool {
+    if spec.is_empty() {
+        return true
+    }
+    if spec.contains(":") {
+        return actual == spec
+    }
+    actual == spec || actual.starts_with("${spec}:")
+}
+
+/// Does one ctl action cover this alert?
+fn ctl_covers(ctl: fpwb.seclang.Ctl, rule_id: i64, target: str,
+              tags: Vec<str>) -> bool {
+    match ctl {
+        .ById { lo, hi } => lo <= rule_id && rule_id <= hi,
+        .Target { lo, hi, target: spec } =>
+            lo <= rule_id && rule_id <= hi
+                && target_matches(spec.clone(), target.clone()),
+        .ByTag { tag, target: spec_opt } => {
+            if !tags.contains(tag.clone()) {
+                false
+            } else {
+                target_matches(spec_opt.clone() ?? "", target.clone())
+            }
+        }
+    }
+}
+
+/// Replay parsed rule blocks over the project's evidence.
+///
+/// Returns one cost card per block in the candidates-lens grammar,
+/// the aggregate blocked-before/after, and the package audit (which
+/// of the analyst's confirmed FPs the paste covers, which it leaves,
+/// which TPs it silences).
+///
+/// Runtime rules are applied per request, per phase, in file order —
+/// a matching skipAfter rule switches the rules between it and the
+/// marker off for that request, exactly as the WP plugin's section
+/// gates do. Startup directives are config-load facts: they apply to
+/// every request and no skip switches them off.
+pub fn evaluate(pid: i64, blocks: Vec<fpwb.seclang.Block>, threshold: i64) -> Report
+needs { sql.Db } fails { sql.Error } {
+    let requests: Vec<fpwb.db.RequestRow> = fpwb.db.requests_iter(pid)?
+    let scores: Map<str, i64> = Map.new<str, i64>()
+    for r in requests {
+        scores.insert(r.unique_id.clone(), (r.score_in ?? 0))
+    }
+    let alerts: Vec<fpwb.db.Alert> = fpwb.db.alerts_iter(pid, .None, true)?
+    let by_uid: Map<str, Vec<fpwb.db.Alert>> = Map.new<str, Vec<fpwb.db.Alert>>()
+    for a in alerts {
+        let uid: str = a.unique_id.clone()
+        let list: Vec<fpwb.db.Alert> = by_uid.lookup(uid.clone()) ?? Vec.new<fpwb.db.Alert>()
+        list.push(a.clone())
+        by_uid.insert(uid, list)
+    }
+    let rules_per_uid: Map<str, Vec<i64>> = Map.new<str, Vec<i64>>()
+    for a in alerts {
+        let uid: str = a.unique_id.clone()
+        let rv: Vec<i64> = rules_per_uid.lookup(uid.clone()) ?? Vec.new<i64>()
+        if !rv.contains(a.rule_id) {
+            rv.push(a.rule_id)
+        }
+        rules_per_uid.insert(uid, rv)
+    }
+    // requests the analyst has judged as attacks (a TP alert anywhere
+    // on them, any rule)
+    let tp_uids: Set<str> = Set.new<str>()
+    for a in fpwb.db.alerts_iter(pid, .None, false)? {
+        if a.label == .Some(fpwb.analysis.TP) {
+            let _ = tp_uids.insert(a.unique_id.clone())
+        }
+    }
+    let n_blocks: u64 = blocks.len()
+    // per-block accumulators, in file order
+    let matched: Vec<Set<str>> = Vec.new<Set<str>>()
+    let switched_off: Vec<Set<str>> = Vec.new<Set<str>>()
+    let silenced: Vec<Vec<fpwb.db.Alert>> = Vec.new<Vec<fpwb.db.Alert>>()
+    loop (i: u64 = 0) {
+        if i >= n_blocks {
+            break
+        }
+        matched.push(Set.new<str>())
+        switched_off.push(Set.new<str>())
+        silenced.push(Vec.new<fpwb.db.Alert>())
+        continue(i + 1u64)
+    }
+    let silenced_ids: Set<i64> = Set.new<i64>()   // the paste's union
+    let startup_idx: Vec<u64> = Vec.new<u64>()
+    let runtime_idx: Vec<u64> = Vec.new<u64>()
+    for bi in 0..blocks.len() {
+        if blocks[bi].startup {
+            startup_idx.push(bi)
+        } else {
+            runtime_idx.push(bi)
+        }
+    }
+    for r in requests {
+        let uid: str = r.unique_id.clone()
+        // startup directives: config-load facts, no condition, no skip
+        for bi in startup_idx {
+            let b: fpwb.seclang.Block = blocks.get_cloned(bi) ?? continue
+            let _ = matched[bi].insert(uid.clone())
+            let req_alerts: Vec<fpwb.db.Alert> = by_uid.lookup(uid.clone()) ?? Vec.new<fpwb.db.Alert>()
+            for a in req_alerts {
+                let hit: bool = false
+                for ci in 0..b.ctls.len() {
+                    let c: fpwb.seclang.Ctl = b.ctls.get_cloned(ci) ?? .ById { lo: 1, hi: 0 }
+                    if ctl_covers(c, a.rule_id, (a.target ?? "").clone(), a.tags_list.clone()) {
+                        hit = true
+                    }
+                }
+                if hit {
+                    silenced[bi].push(a.clone())
+                    let _ = silenced_ids.insert(a.id)
+                }
+            }
+        }
+        // runtime rules: per phase, in file order, with skip semantics
+        for phase_i in 0..2u64 {
+            let phase: i64 = (phase_i + 1u64).to_i64()
+            let marker_line: i64 = 0
+            for bi in runtime_idx {
+                let b: fpwb.seclang.Block = blocks.get_cloned(bi) ?? continue
+                if b.phase != phase {
+                    continue
+                }
+                if marker_line != 0 {
+                    if b.line > marker_line {
+                        marker_line = 0     // past the marker: back on
+                    } else {
+                        let _ = switched_off[bi].insert(uid.clone())
+                        continue
+                    }
+                }
+                let all_match: bool = true
+                for si in 0..b.stanzas.len() {
+                    let s: fpwb.seclang.Stanza = b.stanzas.get_cloned(si) ?? continue
+                    let value: str = request_var(r.clone(), s.var_name.clone())
+                    let res: bool = op_match(s.op.clone(), s.arg.clone(), value)
+                    let m: bool = if s.negate { !res } else { res }
+                    if !m {
+                        all_match = false
+                    }
+                }
+                if !all_match {
+                    continue
+                }
+                let _ = matched[bi].insert(uid.clone())
+                let req_alerts: Vec<fpwb.db.Alert> = by_uid.lookup(uid.clone()) ?? Vec.new<fpwb.db.Alert>()
+                for a in req_alerts {
+                    let hit: bool = false
+                    for ci in 0..b.ctls.len() {
+                        let c: fpwb.seclang.Ctl = b.ctls.get_cloned(ci) ?? .ById { lo: 1, hi: 0 }
+                        if ctl_covers(c, a.rule_id, (a.target ?? "").clone(), a.tags_list.clone()) {
+                            hit = true
+                        }
+                    }
+                    if hit {
+                        silenced[bi].push(a.clone())
+                        let _ = silenced_ids.insert(a.id)
+                    }
+                }
+                if b.skip_after_line is .Some(ml) {
+                    marker_line = ml
+                }
+            }
+        }
+    }
+    // one cost card per block, in file order
+    let fired: Set<i64> = Set.new<i64>()
+    for a in alerts {
+        let _ = fired.insert(a.rule_id)
+    }
+    let cards: Vec<Card> = Vec.new<Card>()
+    for bi in 0..blocks.len() {
+        let b: fpwb.seclang.Block = blocks.get_cloned(bi) ?? continue
+        let sil: Vec<fpwb.db.Alert> = silenced[bi].clone()
+        // phase reachability, exactly as in the candidates: a
+        // phase-2 condition cannot silence a phase-1 rule
+        let dead_set: Set<i64> = Set.new<i64>()
+        for a in sil.clone() {
+            if b.phase == 2 && fpwb.kb.phase(a.rule_id) == .Some(1) {
+                let _ = dead_set.insert(a.rule_id)
+            }
+        }
+        let dead_ids: Vec<i64> = Vec.new<i64>()
+        for d in dead_set.items_view() {
+            dead_ids.push(d)
+        }
+        dead_ids.sort()
+        let reach: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
+        for a in sil.clone() {
+            let is_dead: bool = {
+                let hit: bool = false
+                for d in dead_ids.clone() {
+                    if d == a.rule_id {
+                        hit = true
+                    }
+                }
+                hit
+            }
+            if !is_dead {
+                reach.push(a.clone())
+            }
+        }
+        let covered: Set<i64> = Set.new<i64>()
+        for a in reach.clone() {
+            let _ = covered.insert(a.rule_id)
+        }
+        let n_dead: u64 = sil.len() - reach.len()
+        let cost: fpwb.analysis.CandidateCost = fpwb.analysis.candidate_cost(
+            reach, covered, scores, rules_per_uid, threshold, tp_uids,
+            sil.clone(), dead_ids.clone(), n_dead, b.phase)
+        let verd: str = fpwb.analysis.cost_verdict(cost)
+        let reason: str = fpwb.analysis.cost_reason(cost)
+        let n_matched: u64 = matched[bi].len()
+        let n_switched: u64 = switched_off[bi].len()
+        cards.push(Card {
+            id: b.id.clone(),
+            line: b.line,
+            phase: b.phase,
+            stanzas: b.stanzas.clone(),
+            ctls: b.ctls.clone(),
+            source: b.source.clone(),
+            switches_off: b.switches_off.clone(),
+            n_matched: n_matched,
+            n_switched_off: n_switched,
+            n_silenced: sil.len(),
+            tag_exposure: tag_exposure(b.ctls.clone(), fired.clone()),
+            dead_rules: dead_ids.clone(),
+            cost: cost,
+            verdict: verd,
+            reason: reason,
+            warning: card_warning(b, n_matched, n_switched, sil.len(), requests.len()),
+        })
+    }
+    // the aggregate is "the paste as written": every silenced point
+    // comes off its request (the WAF does not know the labels)
+    let pts_by_uid: Map<str, i64> = Map.new<str, i64>()
+    for a in alerts {
+        if silenced_ids.contains(a.id) {
+            let uid: str = a.unique_id.clone()
+            pts_by_uid.insert(uid.clone(), ((pts_by_uid.lookup(uid) ?? 0) + a.points))
+        }
+    }
+    let blocked_before: u64 = 0
+    let blocked_after: u64 = 0
+    for pair in scores.entries() {
+        let s: i64 = pair.1
+        if s >= threshold {
+            blocked_before += 1u64
+            if s - (pts_by_uid.lookup(pair.0) ?? 0) < threshold {
+                blocked_after += 1u64
+            }
+        }
+    }
+    // the package audit: the paste judged against the analyst's labels
+    let fp_total: u64 = 0
+    let fp_covered: u64 = 0
+    let fp_gaps: Map<i64, u64> = Map.new<i64, u64>()
+    let tp_sil: Map<i64, u64> = Map.new<i64, u64>()
+    for a in alerts {
+        let lab: Option<str> = a.label.clone()
+        if lab == .Some(fpwb.analysis.FP) {
+            fp_total += 1u64
+            if silenced_ids.contains(a.id) {
+                fp_covered += 1u64
+            } else {
+                fp_gaps.insert(a.rule_id, ((fp_gaps.lookup(a.rule_id) ?? 0) + 1u64))
+            }
+        } else {
+            if lab == .Some(fpwb.analysis.TP) && silenced_ids.contains(a.id) {
+                tp_sil.insert(a.rule_id, ((tp_sil.lookup(a.rule_id) ?? 0) + 1u64))
+            }
+        }
+    }
+    let gaps_rows: Vec<(i64, u64)> = Vec.new<(i64, u64)>()
+    for pair in fp_gaps.entries() {
+        gaps_rows.push((pair.0, pair.1))
+    }
+    gaps_rows.sort_by { x, y =>
+        if x.1 > y.1 {
+            .Less
+        } else {
+            if x.1 < y.1 {
+                .Greater
+            } else {
+                if x.0 < y.0 { .Less } else { if x.0 > y.0 { .Greater } else { .Equal } }
+            }
+        }
+    }
+    let tp_rows: Vec<(i64, u64)> = Vec.new<(i64, u64)>()
+    for pair in tp_sil.entries() {
+        tp_rows.push((pair.0, pair.1))
+    }
+    tp_rows.sort_by { x, y =>
+        if x.1 > y.1 {
+            .Less
+        } else {
+            if x.1 < y.1 {
+                .Greater
+            } else {
+                if x.0 < y.0 { .Less } else { if x.0 > y.0 { .Greater } else { .Equal } }
+            }
+        }
+    }
+    Report {
+        cards: cards,
+        n_rules: blocks.len(),
+        blocked_before: blocked_before,
+        blocked_after: blocked_after,
+        unblocked: blocked_before - blocked_after,
+        threshold: threshold,
+        audit: Audit {
+            fp_total: fp_total,
+            fp_covered: fp_covered,
+            fp_gaps: gaps_rows,
+            tp_silenced: tp_rows,
+        },
+    }
+}
+
+/// The unobserved exposure of a tag-based removal: the tag covers
+/// every rule that carries it (kb.rules_with_tag, from the KB's
+/// mechanical facts), the project observed only the ones that fired
+/// — the difference is what a tag line would also disarm on this
+/// scope, with zero observed alerts. Tags the KB cannot answer are
+/// skipped (never guessed); ctl forms without a tag have no
+/// exposure to name.
+fn tag_exposure(ctls: Vec<fpwb.seclang.Ctl>, fired: Set<i64>) -> Vec<TagExposure> {
+    let tags: Set<str> = Set.new<str>()
+    for c in ctls {
+        match c {
+            .ByTag { tag, target: _ } => {
+                let _ = tags.insert(tag.clone())
+            }
+            _ => {}
+        }
+    }
+    let sorted_tags: Vec<str> = Vec.new<str>()
+    for t in tags.items_view() {
+        sorted_tags.push(t.clone())
+    }
+    sorted_tags.sort()
+    let out: Vec<TagExposure> = Vec.new<TagExposure>()
+    for tag in sorted_tags {
+        let opt: Option<Set<i64>> = fpwb.kb.rules_with_tag(tag.clone())
+        if opt is .None {
+            continue
+        }
+        let with_tag: Set<i64> = opt ?? Set.new<i64>()
+        if with_tag.len() == 0u64 {
+            continue
+        }
+        let observed: u64 = 0
+        for r in with_tag.items_view() {
+            if fired.contains(r) {
+                observed += 1u64
+            }
+        }
+        out.push(TagExposure {
+            tag: tag.clone(),
+            total: with_tag.len(),
+            observed: observed,
+            extra: with_tag.len() - observed,
+        })
+    }
+    out
+}
+
+/// The honest caption when a rule does nothing — each case its own
+/// sentence, never a generic 'no effect'.
+fn card_warning(b: fpwb.seclang.Block, n_matched: u64, n_switched: u64,
+                n_silenced: u64, n_requests: u64) -> str {
+    if b.switches_off is .Some(k) {
+        return "skip switch — when it matches, the next ${k} rule(s) until the marker are skipped for those requests"
+    }
+    if n_matched == 0u64 {
+        if n_switched > 0u64 {
+            return "switched off on ${fpwb.analysis.comma_i64(n_switched.to_i64())} request(s) by an earlier skip rule — its condition matched none of the others"
+        }
+        return "this condition never matches any of the ${fpwb.analysis.comma_i64(n_requests.to_i64())} ingested requests — a typo, or a package written for a different setup?"
+    }
+    if n_silenced == 0u64 {
+        if n_switched > 0u64 {
+            return "switched off on ${fpwb.analysis.comma_i64(n_switched.to_i64())} request(s) by an earlier skip rule"
+        }
+        return "the condition matches ${fpwb.analysis.comma_i64(n_matched.to_i64())} request(s) but the ctl actions silence nothing on this traffic"
+    }
+    if n_switched > 0u64 {
+        return "switched off on ${fpwb.analysis.comma_i64(n_switched.to_i64())} request(s) by an earlier skip rule"
+    }
+    ""
+}

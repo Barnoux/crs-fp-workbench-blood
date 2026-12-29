@@ -1,0 +1,288 @@
+/// Condition sandbox evaluator tests, ported from the evaluator half
+/// of tests/test_condition_sandbox.py. The Python tests label through
+/// the web routes; here the same explicit judgments are applied with
+/// db.label_alert_group (label_source NULL — an explicit judgment).
+namespace fpwb.condition_eval
+
+const WP_LOGIN_RULE: str = r#"SecRule REQUEST_FILENAME "@endsWith /wp-login.php" \
+    "id:9507100,phase:1,pass,nolog,t:none,ver:'wp/1.2.0',\
+    ctl:ruleRemoveTargetById=942431;ARGS:redirect_to,\
+    ctl:ruleRemoveTargetById=932236;ARGS:pwd""#
+
+fn blank_summary() -> fpwb.parsers.VerificationSummary {
+    fpwb.parsers.VerificationSummary {
+        requests: 0, alerts: 0, checked: 0, mismatches: 0,
+        mass_requests: 0, mass_alerts: 0, independent_checked: 0,
+        join_stats: Map.new<str, i64>(), app_host: .None,
+    }
+}
+
+fn seed_blank(name: str) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    fpwb.db.init_db()?
+    fpwb.db.create_project(name, blank_summary(), Vec.new<str>(), "netnea")?
+}
+
+/// One blocked request (score 5 by default) with one critical alert
+/// (5 pts), carrying the OWASP_CRS tags a tag-based ctl matches.
+fn carrier(pid: i64, uid: str, rule_id: i64, target: str, value: str,
+           uri: str, score: i64)
+needs { sql.Db } fails { sql.Error } {
+    let req: fpwb.parsers.AccessRecord = fpwb.parsers.AccessRecord {
+        unique_id: uid.clone(), client_ip: .Some("9.9.9.9"),
+        ts: .Some("2026-01-01 00:00:00"), method: .Some("POST"),
+        uri: .Some(uri.clone()), protocol: .Some("HTTP/2.0"),
+        status: .Some(200), score_in: .Some(score),
+    }
+    let alert: fpwb.parsers.AlertRecord = fpwb.parsers.AlertRecord {
+        unique_id: uid.clone(), rule_id: rule_id, msg: "m", severity: "critical",
+        uri: uri.clone(), target: target.clone(), matched_value: .Some("a"),
+        full_value: .Some(value.clone()), data: "d", pl: .Some(3),
+        attack_class: .Some("attack-sqli"),
+        tags: ["OWASP_CRS", "attack-sqli"],
+    }
+    fpwb.db.insert_dataset(pid, [req], [alert])?
+}
+
+@timeout(ms: 120000)
+test "green rule costs its scope" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_blank("sandbox-green")?
+        carrier(pid, "u1", 942431, "ARGS:redirect_to", "https://x.example", "/wp-login.php", 5)?
+        carrier(pid, "u2", 942431, "ARGS:redirect_to", "https://y.example", "/wp-login.php", 5)?
+        carrier(pid, "u3", 942431, "ARGS:pwd", "hunter2", "/wp-login.php", 5)?
+        // explicit FP judgments on the redirect_to group
+        let _ = fpwb.db.label_alert_group(pid, "u1", 942431, "ARGS:redirect_to", .Some("a"), .Some("https://x.example"), .Some(fpwb.analysis.FP), .Some("benign"))?
+        let _ = fpwb.db.label_alert_group(pid, "u2", 942431, "ARGS:redirect_to", .Some("a"), .Some("https://y.example"), .Some(fpwb.analysis.FP), .Some("benign"))?
+        let report = evaluate(pid, fpwb.seclang.parse_rules(WP_LOGIN_RULE)?, 5)?
+        assert report.n_rules == 1u64
+        let card: Card = report.cards.get_cloned(0) ?? Card {
+            id: .None, line: 0, phase: 0, stanzas: [], ctls: [], source: "",
+            switches_off: .None, n_matched: 0, n_switched_off: 0,
+            n_silenced: 0, tag_exposure: [], dead_rules: [],
+            cost: fpwb.analysis.candidate_cost([], Set.new<i64>(),
+                Map.new<str, i64>(), Map.new<str, Vec<i64>>(), 5,
+                Set.new<str>(), [], [], 0, 1),
+            verdict: "", reason: "", warning: "",
+        }
+        assert card.n_matched == 3u64
+        assert card.n_silenced == 2u64
+        assert card.verdict == "green"
+        assert card.cost.n_fp == 2u64 && card.cost.mass == 10i64
+        assert card.cost.unblocks == 2u64
+        assert card.reason.contains("removes 2 alerts")
+    }
+}
+
+@timeout(ms: 120000)
+test "red rule names the attack that would slip" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_blank("sandbox-red")?
+        carrier(pid, "u-attack", 942431, "ARGS:redirect_to", "javascript:alert(1)", "/wp-login.php", 5)?
+        let _ = fpwb.db.label_alert_group(pid, "u-attack", 942431, "ARGS:redirect_to", .Some("a"), .Some("javascript:alert(1)"), .Some(fpwb.analysis.TP), .Some("real XSS probe"))?
+        let report = evaluate(pid, fpwb.seclang.parse_rules(WP_LOGIN_RULE)?, 5)?
+        let card = report.cards[0]
+        assert card.verdict == "red"
+        assert card.cost.tp_slips.len() == 1u64
+        assert card.cost.tp_slips[0] == "u-attack"
+        assert card.reason.contains("do not write")
+    }
+}
+
+@timeout(ms: 120000)
+test "phase-2 rule cannot silence phase-1 rules" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_blank("sandbox-dead")?
+        carrier(pid, "u1", 920180, "ARGS:greeting", "hello", "/site/login", 5)?
+        let _ = fpwb.db.label_alert_group(pid, "u1", 920180, "ARGS:greeting", .Some("a"), .Some("hello"), .Some(fpwb.analysis.FP), .Some("benign"))?
+        let rule = "SecRule REQUEST_METHOD \"@streq POST\" \"id:1,phase:2,pass,nolog,ctl:ruleRemoveTargetById=920180;ARGS:greeting\""
+        let report = evaluate(pid, fpwb.seclang.parse_rules(rule)?, 5)?
+        let card = report.cards[0]
+        assert card.cost.n_dead_alerts == 1u64
+        assert card.cost.dead_rules.len() == 1u64 && card.cost.dead_rules[0] == 920180
+        assert card.cost.mass == 0i64 && card.cost.unblocks == 0u64
+        assert card.reason.contains("out of reach from phase 2")
+    }
+}
+
+@timeout(ms: 120000)
+test "tag and collection targets and ranges" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_blank("sandbox-ctls")?
+        carrier(pid, "u1", 942431, "ARGS:content", "post text", "/wp-comments-post.php", 5)?
+        carrier(pid, "u2", 942100, "ARGS:content", "more text", "/wp-comments-post.php", 5)?
+        let _ = fpwb.db.label_alert_group(pid, "u1", 942431, "ARGS:content", .Some("a"), .Some("post text"), .Some(fpwb.analysis.FP), .Some("benign"))?
+        let _ = fpwb.db.label_alert_group(pid, "u2", 942100, "ARGS:content", .Some("a"), .Some("more text"), .Some(fpwb.analysis.FP), .Some("benign"))?
+        let rule = "SecRule REQUEST_FILENAME \"@endsWith /wp-comments-post.php\" \"id:9507120,phase:1,pass,nolog,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS\""
+        let report = evaluate(pid, fpwb.seclang.parse_rules(rule)?, 5)?
+        let card = report.cards[0]
+        // the collection target covers both ARGS:* alerts via the tag
+        assert card.n_silenced == 2u64 && card.cost.n_fp == 2u64
+        assert card.verdict == "green"
+        let rng = "SecRule REQUEST_FILENAME \"@endsWith /wp-comments-post.php\" \"id:9507099,phase:1,pass,nolog,ctl:ruleRemoveById=942000-942999\""
+        let report2 = evaluate(pid, fpwb.seclang.parse_rules(rng)?, 5)?
+        assert report2.cards[0].n_silenced == 2u64
+    }
+}
+
+@timeout(ms: 120000)
+test "never fires is a warning, not a pass" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_blank("sandbox-never")?
+        carrier(pid, "u1", 942431, "ARGS:content", "x", "/blog/post", 5)?
+        let rule = "SecRule REQUEST_FILENAME \"@endsWith /wp-comments-post.php\" \"id:9507120,phase:1,pass,nolog,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS\""
+        let report = evaluate(pid, fpwb.seclang.parse_rules(rule)?, 5)?
+        let card = report.cards[0]
+        assert card.n_matched == 0u64
+        let w: str = card.warning.clone()
+        assert w.contains("never matches")
+    }
+}
+
+@timeout(ms: 120000)
+test "startup remove-by-id silences the rule everywhere" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_blank("sandbox-startup")?
+        carrier(pid, "u1", 920273, "ARGS:keys", "union select from users", "/wp-login.php", 5)?
+        carrier(pid, "u2", 920273, "REQUEST_BODY", "body noise", "/other/page", 5)?
+        let _ = fpwb.db.label_alert_group(pid, "u1", 920273, "ARGS:keys", .Some("a"), .Some("union select from users"), .Some(fpwb.analysis.FP), .Some("benign"))?
+        let _ = fpwb.db.label_alert_group(pid, "u2", 920273, "REQUEST_BODY", .Some("a"), .Some("body noise"), .Some(fpwb.analysis.FP), .Some("benign"))?
+        let report = evaluate(pid, fpwb.seclang.parse_rules("SecRuleRemoveById 920273")?, 5)?
+        let card = report.cards[0]
+        assert card.n_matched == 2u64
+        assert card.n_silenced == 2u64
+        assert card.cost.n_fp == 2u64 && card.cost.unblocks == 2u64
+    }
+}
+
+@timeout(ms: 120000)
+test "startup update-target scopes to the collection" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_blank("sandbox-startup-target")?
+        carrier(pid, "u-cookie", 942450, "REQUEST_COOKIES:SESS", "0x034", "/wp-login.php", 5)?
+        carrier(pid, "u-arg", 942450, "ARGS:q", "0x034", "/wp-login.php", 5)?
+        let _ = fpwb.db.label_alert_group(pid, "u-cookie", 942450, "REQUEST_COOKIES:SESS", .Some("a"), .Some("0x034"), .Some(fpwb.analysis.FP), .Some("benign"))?
+        let report = evaluate(pid, fpwb.seclang.parse_rules("SecRuleUpdateTargetById 942450 \"!REQUEST_COOKIES\"")?, 5)?
+        let card = report.cards[0]
+        assert card.n_matched == 2u64
+        assert card.n_silenced == 1u64
+        assert card.cost.n_fp == 1u64
+    }
+}
+
+const WP_SECTIONED: str = r#"# front-end rule: active everywhere
+SecRule REQUEST_FILENAME "@endsWith /wp-comments-post.php" \
+    "id:9507120,phase:1,pass,nolog,ctl:ruleRemoveTargetById=942431;ARGS:author"
+
+# skip the wp-admin section unless the request is under /wp-admin/
+SecRule REQUEST_FILENAME "!@contains /wp-admin/" \
+    "id:9507400,phase:1,pass,nolog,skipAfter:END-WORDPRESS-ADMIN"
+
+# wp-admin rule: switched off for front-end requests by the skip above
+SecRule REQUEST_FILENAME "@endsWith /wp-admin/setup-config.php" \
+    "id:9507410,phase:1,pass,nolog,ctl:ruleRemoveTargetById=920273;REQUEST_BODY"
+
+SecMarker "END-WORDPRESS-ADMIN""#
+
+@timeout(ms: 120000)
+test "skip rule switches off later rules per request" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_blank("sandbox-skip")?
+        carrier(pid, "u-admin", 920273, "REQUEST_BODY", "noise", "/wp-admin/setup-config.php", 5)?
+        // the skip rule matches this request, so the admin rule is
+        // never evaluated for it — switched off is a fact about rule
+        // execution, not about what its condition would have said
+        carrier(pid, "u-front", 920273, "REQUEST_BODY", "noise", "/front/setup-config.php", 5)?
+        let report = evaluate(pid, fpwb.seclang.parse_rules(WP_SECTIONED)?, 5)?
+        assert report.cards.len() == 3u64
+        let admin: Card = report.cards.get_cloned(2) ?? report.cards.get_cloned(0) ?? Card {
+            id: .None, line: 0, phase: 0, stanzas: [], ctls: [], source: "",
+            switches_off: .None, n_matched: 0, n_switched_off: 0,
+            n_silenced: 0, tag_exposure: [], dead_rules: [],
+            cost: fpwb.analysis.candidate_cost([], Set.new<i64>(),
+                Map.new<str, i64>(), Map.new<str, Vec<i64>>(), 5,
+                Set.new<str>(), [], [], 0, 1),
+            verdict: "", reason: "", warning: "",
+        }
+        assert admin.id == .Some(9507410i64)
+        assert admin.n_matched == 1u64
+        assert admin.n_switched_off == 1u64
+        assert admin.n_silenced == 1u64
+        let skip: Card = report.cards.get_cloned(1) ?? admin.clone()
+        assert skip.id == .Some(9507400i64)
+        assert skip.n_matched == 1u64 && skip.switches_off == .Some(1i64)
+        let front: Card = report.cards.get_cloned(0) ?? admin.clone()
+        assert front.id == .Some(9507120i64)
+        assert front.n_switched_off == 0u64
+    }
+}
+
+@timeout(ms: 120000)
+test "audit answers covered, gaps, and damage" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_blank("sandbox-audit")?
+        // covered: FP on the endpoint + parameter the paste silences
+        carrier(pid, "u-cover", 942431, "ARGS:author", "bob <bob@x>", "/wp-comments-post.php", 5)?
+        let _ = fpwb.db.label_alert_group(pid, "u-cover", 942431, "ARGS:author", .Some("a"), .Some("bob <bob@x>"), .Some(fpwb.analysis.FP), .Some("benign"))?
+        // gap: FP the paste does NOT touch (different rule, no ctl)
+        carrier(pid, "u-gap", 932236, "ARGS:author", "system('x')", "/wp-comments-post.php", 5)?
+        let _ = fpwb.db.label_alert_group(pid, "u-gap", 932236, "ARGS:author", .Some("a"), .Some("system('x')"), .Some(fpwb.analysis.FP), .Some("benign"))?
+        // damage: a TP the paste would silence on the same endpoint
+        carrier(pid, "u-tp", 942431, "ARGS:author", "'; drop table users; --", "/wp-comments-post.php", 5)?
+        let _ = fpwb.db.label_alert_group(pid, "u-tp", 942431, "ARGS:author", .Some("a"), .Some("'; drop table users; --"), .Some(fpwb.analysis.TP), .Some("real sqli"))?
+        let paste = "SecRule REQUEST_FILENAME \"@endsWith /wp-comments-post.php\" \"id:9507120,phase:1,pass,nolog,ctl:ruleRemoveTargetById=942431;ARGS:author\""
+        let report = evaluate(pid, fpwb.seclang.parse_rules(paste)?, 5)?
+        let audit: Audit = report.audit.clone()
+        assert audit.fp_total == 2u64
+        assert audit.fp_covered == 1u64
+        assert audit.fp_gaps.len() == 1u64
+        assert audit.fp_gaps[0].0 == 932236i64 && audit.fp_gaps[0].1 == 1u64
+        assert audit.tp_silenced.len() == 1u64
+        assert audit.tp_silenced[0].0 == 942431i64 && audit.tp_silenced[0].1 == 1u64
+    }
+}
+
+const TUTORIAL_FILE: str = r#"# === ModSec Core Rule Set: Runtime Exclusion Rules (ids: 10000-49999)
+
+SecRule REQUEST_URI "@beginsWith /drupal/index.php/contextual/render" \
+    "phase:1,nolog,pass,id:10000,ctl:ruleRemoveTargetById=942431;ARGS:ids[]"
+SecRule REQUEST_URI "@beginsWith /drupal/index.php/quickedit/attachments" \
+    "phase:1,nolog,pass,id:10001,ctl:ruleRemoveTargetById=942431;ARGS:ajax_page_state[libraries]"
+
+SecRule REQUEST_URI "@beginsWith /drupal/index.php/search/node" \
+    "phase:1,nolog,pass,id:10002,ctl:ruleRemoveTargetByTag=attack-sqli;ARGS:keys"
+
+
+# === ModSec Core Rule Set: Startup Time Rules Exclusions
+
+SecRuleRemoveById 920273
+
+SecRuleRemoveById 942432
+
+SecRuleUpdateTargetById 942450 "!REQUEST_COOKIES"
+SecRuleUpdateTargetById 942450 "!REQUEST_COOKIES_NAMES"
+
+SecRuleRemoveById 921180
+
+SecRuleUpdateTargetById 930000-944999 "!ARGS:account[pass][pass1]"
+SecRuleUpdateTargetById 930000-944999 "!ARGS:account[pass][pass2]"
+SecRuleUpdateTargetById 930000-944999 "!ARGS:pass""#
+
+@timeout(ms: 120000)
+test "tutorial runtime-plus-startup file evaluates end to end" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        // the demo seed: the app's own reference workflow runs against
+        // the tutorial-8 traffic
+        let access = std.sys.Fs.read_text("demo/tutorial-8-example-access.log")?
+        let error = std.sys.Fs.read_text("demo/tutorial-8-example-error.log")?
+        let res = fpwb.parsers.ingest_netnea(access, error)
+        let v = res.verification_summary()
+        fpwb.db.init_db()?
+        let pid: i64 = fpwb.db.create_project("sandbox-tutorial", v, res.mismatch_uids.clone(), "netnea")?
+        fpwb.db.insert_dataset(pid, res.requests.clone(), res.alerts.clone())?
+        let report = evaluate(pid, fpwb.seclang.parse_rules(TUTORIAL_FILE)?, 5)?
+        // 3 runtime rules + 8 startup directives = 11 cards
+        assert report.n_rules == 11u64
+        assert report.cards.len() == 11u64
+        assert report.blocked_before >= report.blocked_after
+    }
+}

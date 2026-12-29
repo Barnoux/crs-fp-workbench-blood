@@ -1,0 +1,701 @@
+/// The SecLang layer: a hand-written parser for the v1 sandbox
+/// contract.
+///
+/// The Python app delegates to msc_pyparser (the parser underneath the
+/// CRS project's crs-linter) and runs crs-linter for advisory style
+/// findings. Blood has neither; what survives is the never-guess
+/// contract, made stricter and honest about it: this parser accepts
+/// exactly the constructs the sandbox can evaluate (endpoint variables,
+/// the six operators, pass/nolog/t:none/ver/chain/ctl/skipAfter, the
+/// ruleRemove* ctl forms, SecMarker, and the startup exclusion
+/// directives) and raises a hard error naming the construct and the
+/// line for EVERYTHING else — no silent skips, no partial parses
+/// evaluated as whole pastes (the truncated-at-EOF construct ply
+/// accepted silently). The advisory linter findings are dropped (the
+/// sandbox's hard parse errors subsume the parts that mattered); the
+/// Python crs-linter output was advisory-only for generated files.
+namespace fpwb.seclang
+
+/// A construct the toolchain cannot prove it understands. The
+/// message names the construct and the line — never a silent
+/// mis-evaluation.
+pub enum Error {
+    /// a syntax-level failure (unterminated quote, junk after a rule)
+    Syntax { line: i64, what: str }
+    /// a construct truncated at end-of-input — nothing here is ever
+    /// silently skipped
+    Truncated { line: i64 }
+    /// outside the v1 contract; the construct is named
+    Unsupported { line: i64, construct: str }
+    /// a well-formed construct with a bad value (bad range, no phase)
+    Bad { line: i64, what: str }
+}
+
+/// The formatted error message, the Python oracle's wording.
+pub fn error_message(err: Error) -> str {
+    match err {
+        .Syntax { line, what } =>
+            "line ${line}: SecLang syntax error — ${what.clone()}",
+        .Truncated { line } =>
+            "line ${line}: could not parse this line — a truncated or malformed construct (nothing here is ever silently skipped)",
+        .Unsupported { line, construct } =>
+            "line ${line}: unsupported construct '${construct.clone()}' — v1 evaluates endpoint conditions only (REQUEST_URI / REQUEST_FILENAME / REQUEST_METHOD / REQUEST_PROTOCOL), actions pass/nolog/t:none/ver/chain/ctl, and the ruleRemove* ctl forms",
+        .Bad { line, what } => "line ${line}: ${what.clone()}",
+    }
+}
+
+/// One condition stanza: a full-fidelity request field, an operator,
+/// its argument, and the operator negation flag.
+pub struct Stanza {
+    pub var_name: str
+    /// operator without the '@' (streq, rx, beginsWith, ...)
+    pub op: str
+    pub arg: str
+    pub negate: bool
+}
+
+/// One ctl action, in the sandbox's coverage grammar.
+pub enum Ctl {
+    /// ruleRemoveById (id or A-B range)
+    ById { lo: i64, hi: i64 }
+    /// ruleRemoveTargetById / SecRuleUpdateTargetById with a target
+    Target { lo: i64, hi: i64, target: str }
+    /// ruleRemoveByTag (whole rules) / ruleRemoveTargetByTag
+    /// (target Option: .None = whole rule)
+    ByTag { tag: str, target: Option<str> }
+}
+
+/// One rule block: a SecRule with its chained stanzas, or a
+/// STARTUP-time exclusion directive modelled as an unconditional
+/// phase-1 block.
+pub struct Block {
+    pub id: Option<i64> = .None
+    pub line: i64
+    pub phase: i64
+    pub stanzas: Vec<Stanza> = []
+    pub ctls: Vec<Ctl> = []
+    /// the joined logical line this block came from
+    pub source: str = ""
+    /// STARTUP directive: config-load fact, no condition, no skip
+    pub startup: bool = false
+    pub skip_after: Option<str> = .None
+    pub skip_after_line: Option<i64> = .None
+    /// how many same-phase runtime rules a skipAfter switches off
+    pub switches_off: Option<i64> = .None
+}
+
+/// First line number -> the joined logical line, in file order
+/// (Python: dict[int, str]). A trailing backslash joins the next
+/// line, exactly as ModSecurity config files are written. Line
+/// endings are normalized first (LF, CRLF and lone CR parse the
+/// same — the workbench runs on Windows hosts too).
+pub fn logical_lines(text: str) -> Vec<(i64, str)> {
+    let norm: str = text.replace("
+", "
+").replace("", "
+")
+    // lines() splits on real newlines only; the continuation joining
+    // is done here, exactly as ModSecurity config files are written
+    let lines: Vec<str> = norm.lines()
+    let out: Vec<(i64, str)> = Vec.new<(i64, str)>()
+    let first: i64 = 0
+    let parts: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= lines.len() {
+            if first != 0 {          // truncated at EOF: still a line
+                out.push((first, join_parts(parts)))
+            }
+            break
+        }
+        let line: str = lines[i].clone().trim()
+        if first == 0 {
+            if line.is_empty() {
+                continue(i + 1u64)      // blank line: no logical line
+            }
+            first = (i + 1u64).to_i64()
+            parts.push(line.clone())
+        } else {
+            parts.push(line.clone())
+        }
+        if !line.ends_with("\\") {
+            out.push((first, join_parts(parts)))
+            first = 0
+            parts = Vec.new<str>()
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+/// The joined logical line: each physical part loses its
+/// continuation backslash and its surrounding whitespace (Python:
+/// " ".join(part.rstrip("\\").strip() for part in buf)).
+fn join_parts(parts: Vec<str>) -> str {
+    let clean: Vec<str> = Vec.new<str>()
+    for p in parts {
+        let q: str = p.clone()
+        let r: str = if q.ends_with("\\") {
+            q[..q.len() - 1].clone()
+        } else {
+            q
+        }
+        clean.push(r.trim())
+    }
+    std.text.join(clean, " ")
+}
+// ------------------------------------------------------------ the scanner
+
+/// The directive name: everything up to the first whitespace.
+fn first_word(s: str) -> str {
+    let n: u64 = s.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break s.clone()
+        }
+        let b: u8 = s.byte(i)
+        if b == 32u8 || b == 9u8 {
+            break s[..i].clone()
+        }
+        continue(i + 1u64)
+    }
+}
+
+/// Everything after the directive name (untrimmed).
+fn after_first_word(s: str) -> str {
+    let n: u64 = s.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break ""
+        }
+        let b: u8 = s.byte(i)
+        if b == 32u8 || b == 9u8 {
+            break s[i..n].clone()
+        }
+        continue(i + 1u64)
+    }
+}
+
+/// Skip whitespace from `at` in `s`; the new position.
+fn skip_ws(s: str, at: u64) -> u64 {
+    let n: u64 = s.len()
+    loop (i: u64 = at) {
+        if i >= n {
+            break n
+        }
+        let b: u8 = s.byte(i)
+        if b == 32u8 || b == 9u8 {
+            continue(i + 1u64)
+        }
+        break i
+    }
+}
+
+/// The bare token starting at `at` (no quotes there): up to
+/// whitespace. Fails Syntax if the position is at end of line.
+fn bare_token(s: str, at: u64, line: i64, what: str) -> (str, u64) fails { Error } {
+    let n: u64 = s.len()
+    if at >= n {
+        fail .Syntax { line: line, what: what.clone() }
+    }
+    loop (i: u64 = at) {
+        if i >= n {
+            break (s[at..n].clone(), n)
+        }
+        let b: u8 = s.byte(i)
+        if b == 32u8 || b == 9u8 {
+            break (s[at..i].clone(), i)
+        }
+        continue(i + 1u64)
+    }
+}
+
+/// The quoted string starting at `at` (must be a double quote).
+/// Handles the \" escape; returns (content, position after the
+/// closing quote). An unterminated quote is a Truncated error — a
+/// construct truncated at end-of-input is a hard error, never a
+/// silent skip (the ply behavior this layer replaces).
+fn quoted_token(s: str, at: u64, line: i64, what: str) -> (str, u64) fails { Error } {
+    let n: u64 = s.len()
+    if at >= n || s.byte(at) != 34u8 {
+        fail .Syntax { line: line, what: what.clone() }
+    }
+    let out: str = ""
+    loop (i: u64 = at + 1u64) {
+        if i >= n {
+            fail .Truncated { line: line }
+        }
+        let b: u8 = s.byte(i)
+        if b == 92u8 {
+            // backslash escape: keep the next byte verbatim (\" -> ")
+            if i + 1u64 >= n {
+                fail .Truncated { line: line }
+            }
+            out.push(s[i + 1..i + 2].clone())
+            continue(i + 2u64)
+        }
+        if b == 34u8 {
+            break (out, i + 1u64)
+        }
+        out.push(s[i..i + 1].clone())
+        continue(i + 1u64)
+    }
+}
+
+/// The remainder from `at`, which must be empty or a trailing
+/// comment — anything else is junk the parser refuses to guess about.
+fn check_tail(s: str, at: u64, line: i64) fails { Error } {
+    let p: u64 = skip_ws(s, at)
+    if p >= s.len() {
+        return
+    }
+    if s.byte(p) == 35u8 {
+        return          // trailing comment, shares the rule's line
+    }
+    fail .Syntax { line: line, what: "unexpected text after the rule" }
+}
+
+/// 'digits' or 'digits-digits' -> (lo, hi); anything else is None.
+fn parse_range(tok: str) -> Option<(i64, i64)> {
+    let cut: u64 = tok.find("-") ?? tok.len()
+    let lo_s: str = tok[..cut].clone()
+    let hi_s: str = if cut < tok.len() {
+        tok[cut + 1..tok.len()].clone()
+    } else {
+        lo_s.clone()
+    }
+    if !all_digits(lo_s.clone()) || !all_digits(hi_s.clone()) {
+        return .None
+    }
+    let lo: i64 = std.num.parse_i64(lo_s) catch { _ => return .None }
+    let hi: i64 = std.num.parse_i64(hi_s) catch { _ => return .None }
+    .Some((lo, hi))
+}
+
+/// ASCII digits only, at least one.
+fn all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let ok: bool = true
+    loop (i: u64 = 0) {
+        if i >= s.len() {
+            break
+        }
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            ok = false
+        }
+        continue(i + 1u64)
+    }
+    ok
+}
+
+/// Strip one layer of surrounding double quotes, if present.
+fn unquote(tok: str) -> str {
+    let n: u64 = tok.len()
+    if n >= 2u64 && tok.byte(0) == 34u8 && tok.byte(n - 1) == 34u8 {
+        return tok[1..n - 1].clone()
+    }
+    tok.clone()
+}
+
+/// Split the actions string on top-level commas (a comma inside
+/// quotes — ver:'CRS 3.3.0' — is part of the value, not a
+/// separator).
+fn split_actions(actions: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = actions.len()
+    let cur: str = ""
+    let in_s: bool = false
+    let in_d: bool = false
+    loop (i: u64 = 0) {
+        if i >= n {
+            out.push(cur.trim())
+            break
+        }
+        let b: u8 = actions.byte(i)
+        if b == 39u8 && !in_d {
+            in_s = !in_s
+        }
+        if b == 34u8 && !in_s {
+            in_d = !in_d
+        }
+        if b == 44u8 && !in_s && !in_d {
+            out.push(cur.trim())
+            cur = ""
+        } else {
+            cur.push(actions[i..i + 1].clone())
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+// -------------------------------------------------- the v1 grammar checks
+
+/// v1 evaluates endpoint conditions on the full-fidelity fields only.
+fn is_supported_var(v: str) -> bool {
+    v == "REQUEST_URI" || v == "THE_URI" || v == "REQUEST_URI_RAW"
+        || v == "REQUEST_FILENAME" || v == "REQUEST_METHOD"
+        || v == "REQUEST_PROTOCOL"
+}
+
+/// The six operators the sandbox can evaluate.
+fn is_op(o: str) -> bool {
+    o == "streq" || o == "rx" || o == "beginsWith" || o == "endsWith"
+        || o == "contains" || o == "unconditionalMatch"
+}
+
+/// A SecRule's variables token + operator string -> the stanza. v1
+/// evaluates ONE full-fidelity field per stanza — counters,
+/// negations, variable parts, and multi-variable lists all name the
+/// construct and stop (never a silent mis-evaluation).
+fn stanza_from(vars_tok: str, operator: str, line: i64) -> Stanza fails { Error } {
+    if !is_supported_var(vars_tok.clone()) {
+        fail .Unsupported { line: line, construct: vars_tok.clone() }
+    }
+    let negate: bool = operator.starts_with("!")
+    let body: str = if negate {
+        operator[1..operator.len()].clone()
+    } else {
+        operator.clone()
+    }
+    // the operator name is the first word; the rest is its argument
+    let sp: u64 = body.find(" ") ?? body.len()
+    let op_name: str = body[..sp].clone()
+    let arg: str = if sp < body.len() {
+        body[sp + 1..body.len()].clone().trim()
+    } else {
+        ""
+    }
+    if !op_name.starts_with("@") || !is_op(op_name[1..op_name.len()].clone()) {
+        let named: str = if arg.is_empty() {
+            op_name.clone()
+        } else {
+            "${op_name} ${arg}"
+        }
+        fail .Unsupported { line: line, construct: named }
+    }
+    Stanza {
+        var_name: vars_tok.clone(),
+        op: op_name[1..op_name.len()].clone(),
+        arg: arg,
+        negate: negate,
+    }
+}
+
+/// One ctl action value (after 'ctl:') -> the coverage tuple.
+/// 'ruleRemoveTargetById=942431;ARGS:x' decomposes into kind, rule
+/// spec, and target (collection[:member], joined with ':').
+fn ctl_from(value: str, line: i64) -> Ctl fails { Error } {
+    let eq: u64 = value.find("=") ?? value.len()
+    let kind: str = value[..eq].clone()
+    let rest: str = if eq < value.len() {
+        value[eq + 1..value.len()].clone()
+    } else {
+        ""
+    }
+    if kind == "ruleRemoveById" {
+        let rng: Option<(i64, i64)> = parse_range(rest.clone())
+        if rng is .None {
+            fail .Bad { line: line, what: "bad ruleRemoveById '${rest}'" }
+        }
+        let (lo, hi) = rng ?? (0, 0)
+        return .ById { lo: lo, hi: hi }
+    }
+    if kind == "ruleRemoveTargetById" {
+        let semi: u64 = rest.find(";") ?? rest.len()
+        let spec: str = rest[..semi].clone()
+        let target: str = if semi < rest.len() {
+            rest[semi + 1..rest.len()].clone()
+        } else {
+            ""
+        }
+        let rng: Option<(i64, i64)> = parse_range(spec)
+        if rng is .None {
+            fail .Bad { line: line, what: "bad ruleRemoveTargetById '${rest}'" }
+        }
+        let (lo, hi) = rng ?? (0, 0)
+        return .Target { lo: lo, hi: hi, target: target }
+    }
+    if kind == "ruleRemoveByTag" {
+        if rest.contains(";") {
+            // ruleRemoveByTag takes a tag only — a ';target' belongs
+            // to ruleRemoveTargetByTag. Refuse rather than match a
+            // tag that cannot exist.
+            fail .Unsupported { line: line, construct: "ctl:${value}" }
+        }
+        return .ByTag { tag: rest, target: .None }
+    }
+    if kind == "ruleRemoveTargetByTag" {
+        let semi: u64 = rest.find(";") ?? rest.len()
+        let tag: str = rest[..semi].clone()
+        let target: Option<str> = if semi < rest.len() {
+            .Some(rest[semi + 1..rest.len()].clone())
+        } else {
+            .None
+        }
+        return .ByTag { tag: tag, target: target }
+    }
+    fail .Unsupported { line: line, construct: "ctl:${kind}" }
+}
+
+/// A SecRule's action list, decomposed.
+pub struct Actions {
+    pub phase: Option<i64> = .None
+    pub rule_id: Option<i64> = .None
+    pub ctls: Vec<Ctl> = []
+    pub chain: bool = false
+    pub skip_after: Option<str> = .None
+}
+
+/// The action grammar: id, phase (required on a block's first
+/// stanza), pass, nolog, t:none, ver, chain, ctl, skipAfter. Unknown
+/// actions raise with the first offender, keeping the error path
+/// one raise per rule.
+fn actions_from(actions: str, line: i64) -> Actions fails { Error } {
+    let out: Actions = Actions {}
+    for act in split_actions(actions) {
+        if act.is_empty() {
+            continue
+        }
+        let colon: u64 = act.find(":") ?? act.len()
+        let name: str = act[..colon].clone()
+        let arg: str = if colon < act.len() {
+            act[colon + 1..act.len()].clone()
+        } else {
+            ""
+        }
+        if name == "id" {
+            if all_digits(arg.clone()) {
+                // all_digits has vetted the token: parse cannot fail
+                out.rule_id = .Some(std.num.parse_i64(arg) catch { _ => 0i64 })
+            }
+        } else {
+            if name == "phase" {
+                if !all_digits(arg.clone()) {
+                    fail .Bad { line: line, what: "bad phase 'phase:${arg}'" }
+                }
+                // all_digits has vetted the token: parse cannot fail
+                out.phase = .Some(std.num.parse_i64(arg) catch { _ => 0i64 })
+            } else {
+                if name == "ctl" {
+                    out.ctls.push(ctl_from(arg.clone(), line)?)
+                } else {
+                    if name == "t" {
+                        if arg != "none" {
+                            fail .Unsupported { line: line, construct: "t:${arg}" }
+                        }
+                    } else {
+                        if name == "chain" {
+                            out.chain = true
+                        } else {
+                            if name == "skipAfter" {
+                                out.skip_after = .Some(arg.clone())
+                            } else {
+                                if name == "pass" || name == "nolog"
+                                        || name == "ver" {
+                                    // accepted, no effect
+                                } else {
+                                    fail .Unsupported { line: line, construct: name.clone() }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// SecRuleRemoveById / SecRuleRemoveByTag / SecRuleUpdateTargetById /
+/// SecRuleUpdateTargetByTag: STARTUP-time exclusion directives — no
+/// condition, applied at config load, so they hit every request
+/// before any phase. Modelled as a stanza-less (unconditional) block
+/// at phase 1. SecRuleUpdateTarget* without a negated target ADDS a
+/// target — not an exclusion, refused.
+fn startup_block(body: str, line: i64, source: str) -> Block fails { Error } {
+    let args: Vec<str> = Vec.new<str>()
+    for t in fpwb.parsers.words(after_first_word(body)) {
+        args.push(unquote(t.clone()))
+    }
+    let kind: str = first_word(body)
+    let ctls: Vec<Ctl> = Vec.new<Ctl>()
+    if kind == "SecRuleRemoveById" {
+        let rng: Option<(i64, i64)> = if args.len() > 0u64 {
+            parse_range(args[0].clone())
+        } else {
+            .None
+        }
+        if rng is .None {
+            let shown: str = if args.len() > 0u64 {
+                args[0].clone()
+            } else {
+                ""
+            }
+            fail .Bad { line: line, what: "bad SecRuleRemoveById '${shown}'" }
+        }
+        let (lo, hi) = rng ?? (0, 0)
+        ctls.push(.ById { lo: lo, hi: hi })
+    } else {
+        if kind == "SecRuleRemoveByTag" {
+            if args.len() == 0u64 || args[0].is_empty() {
+                fail .Bad { line: line, what: "bad SecRuleRemoveByTag — no tag given" }
+            }
+            ctls.push(.ByTag { tag: args[0].clone(), target: .None })
+        } else {
+            if kind == "SecRuleUpdateTargetById"
+                    || kind == "SecRuleUpdateTargetByTag" {
+                if args.len() != 2u64 || !args[1].starts_with("!") {
+                    fail .Unsupported { line: line, construct: "${kind} (a non-negated target ADDS a target — the sandbox evaluates exclusions only)" }
+                }
+                let target: str = args[1][1..args[1].len()].clone()
+                if kind == "SecRuleUpdateTargetById" {
+                    let rng: Option<(i64, i64)> = parse_range(args[0].clone())
+                    if rng is .None {
+                        fail .Bad { line: line, what: "bad SecRuleUpdateTargetById '${args[0]}'" }
+                    }
+                    let (lo, hi) = rng ?? (0, 0)
+                    ctls.push(.Target { lo: lo, hi: hi, target: target })
+                } else {
+                    ctls.push(.ByTag { tag: args[0].clone(), target: .Some(target) })
+                }
+            } else {
+                fail .Unsupported { line: line, construct: kind.clone() }
+            }
+        }
+    }
+    Block {
+        line: line,
+        phase: 1,
+        ctls: ctls,
+        source: source.clone(),
+        startup: true,
+    }
+}
+
+/// One SecRule logical line -> (stanza, actions), or a hard error.
+fn secrule_parts(body: str, line: i64) -> (Stanza, Actions) fails { Error } {
+    let rest: str = after_first_word(body)
+    let p0: u64 = skip_ws(rest, 0)
+    let (vars_tok, p1): (str, u64) = bare_token(rest, p0, line, "no variable given")?
+    let p2: u64 = skip_ws(rest, p1)
+    let (operator, p3): (str, u64) = quoted_token(rest, p2, line, "expected a quoted operator")?
+    let p4: u64 = skip_ws(rest, p3)
+    let (actions_s, p5): (str, u64) = quoted_token(rest, p4, line, "expected a quoted action list")?
+    check_tail(rest, p5, line)?
+    let stanza: Stanza = stanza_from(vars_tok, operator, line)?
+    let acts: Actions = actions_from(actions_s, line)?
+    (stanza, acts)
+}
+
+/// Runtime-exclusion conf text -> rule blocks, or a hard error.
+///
+/// What the sandbox accepts is the v1 contract — everything outside
+/// it is a hard error naming the construct and the line. A stanza
+/// carrying `chain` makes the next SecRule a further stanza of the
+/// same block. SecMarker lines are inert labels (a section boundary,
+/// not a rule); a `skipAfter:LABEL` action resolves against them —
+/// the label must exist and jump forward, or the file is not the
+/// file ModSecurity would load.
+pub fn parse_rules(text: str) -> Vec<Block> fails { Error } {
+    let joined: Vec<(i64, str)> = logical_lines(text)
+    let source: Map<i64, str> = Map.new<i64, str>()
+    for pair in joined {
+        source.insert(pair.0, pair.1.clone())
+    }
+    // SecMarker labels, in file order
+    let markers: Map<str, i64> = Map.new<str, i64>()
+    for pair in joined {
+        if first_word(pair.1.clone()) == "SecMarker" {
+            let args: Vec<str> = Vec.new<str>()
+            for t in fpwb.parsers.words(after_first_word(pair.1.clone())) {
+                args.push(unquote(t.clone()))
+            }
+            if args.len() != 1u64 || args[0].is_empty() {
+                fail .Bad { line: pair.0, what: "bad SecMarker — exactly one label is required" }
+            }
+            markers.insert(args[0].clone(), pair.0)
+        }
+    }
+    let blocks: Vec<Block> = Vec.new<Block>()
+    let open_line: i64 = 0
+    let open: Block = Block { line: 0, phase: 0 }
+    for pair in joined {
+        let line: i64 = pair.0
+        let body: str = pair.1.clone()
+        let kind: str = first_word(body.clone())
+        if kind.starts_with("#") {
+            continue          // comment line: inert
+        }
+        if kind == "SecMarker" {
+            continue          // validated above; inert label
+        }
+        if kind != "SecRule" {
+            if open_line != 0 {
+                fail .Bad { line: open_line, what: "unterminated chain" }
+            }
+            blocks.push(startup_block(body, line, source.lookup(line) ?? "")?)
+            continue
+        }
+        let (stanza, acts): (Stanza, Actions) = secrule_parts(body, line)?
+        if open_line == 0 {
+            if acts.phase is .None {
+                fail .Bad { line: line, what: "no phase action — the sandbox needs the rule's phase to check ctl reachability" }
+            }
+            open = Block {
+                id: acts.rule_id,
+                line: line,
+                phase: acts.phase ?? 1,
+                stanzas: [stanza],
+                ctls: acts.ctls.clone(),
+                source: source.lookup(line) ?? "",
+                skip_after: acts.skip_after.clone(),
+            }
+            open_line = line
+        } else {
+            // a chained stanza inherits the block's phase; its ctl
+            // actions collect (ModSecurity executes them all)
+            open.stanzas.push(stanza)
+            for c in acts.ctls {
+                open.ctls.push(c.clone())
+            }
+            if acts.skip_after is .Some(_) {
+                fail .Bad { line: line, what: "skipAfter on a chained stanza — the skip belongs to the rule's first stanza" }
+            }
+        }
+        if !acts.chain {
+            blocks.push(open.clone())
+            open_line = 0
+        }
+    }
+    if open_line != 0 {
+        fail .Bad { line: open_line, what: "unterminated chain" }
+    }
+    // resolve skipAfter labels against the markers: the jump must
+    // name a marker that exists further down the file
+    for bi in 0..blocks.len() {
+        let b: Block = blocks.get_cloned(bi) ?? continue
+        if b.skip_after is .None {
+            continue
+        }
+        let label: str = b.skip_after ?? ""
+        let marker_line: i64 = markers.lookup(label.clone()) ?? {
+            fail .Bad { line: b.line, what: "skipAfter:${label} names no SecMarker in this file" }
+        }
+        if marker_line <= b.line {
+            fail .Bad { line: b.line, what: "skipAfter:${label} must jump forward (the marker is at line ${marker_line})" }
+        }
+        let n_off: i64 = 0
+        for oi in 0..blocks.len() {
+            let o: Block = blocks.get_cloned(oi) ?? continue
+            if !o.startup && o.phase == b.phase && b.line < o.line && o.line < marker_line {
+                n_off += 1
+            }
+        }
+        blocks[bi].skip_after_line = .Some(marker_line)
+        blocks[bi].switches_off = .Some(n_off)
+    }
+    blocks
+}

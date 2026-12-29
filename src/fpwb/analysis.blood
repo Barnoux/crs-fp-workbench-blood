@@ -34,7 +34,7 @@ pub fn pc(n: i64, word: str, plural: Option<str>) -> str {
 
 /// f"{n:,}" — thousands separators, sign preserved. (i64::MIN would
 /// overflow the magnitude; counts never reach it.)
-priv fn comma_i64(n: i64) -> str {
+pub fn comma_i64(n: i64) -> str {
     let neg: bool = n < 0
     let mag: u64 = if neg {
         (0 - n).to_u64()
