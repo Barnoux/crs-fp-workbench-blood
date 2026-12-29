@@ -198,3 +198,127 @@ test "overview shows the distribution and filters by verdict" {
         assert body_text(miss).contains("Unknown project 99")
     }
 }
+
+@timeout(ms: 180000)
+test "request detail serves evidence and signature labeling works" {
+    provide { std.sys.Host, sql.sqlite.Memory, WebApp, http.Call.Loopback } {
+        fpwb.db.init_db()?
+        let r1: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local.test/projects/demo"))?
+        let loc: str = r1.header("location") ?? ""
+        // the old bookmark redirects into Explore, keeping the query
+        let rr: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/requests?score=5"))?
+        assert rr.status == 302u16
+        assert rr.header("location") == .Some("/p/1/explore?view=requests&score=5".clone())
+        // an alert-carrying request: take it from the db directly
+        let rows: Vec<fpwb.db.RequestRow> = fpwb.db.requests_iter(1)?
+        let uid: str = {
+            let found: str = ""
+            for rw in rows {
+                let al: Vec<fpwb.db.Alert> = fpwb.db.request_alerts(1, rw.unique_id.clone(), true)?
+                if al.len() > 0u64 {
+                    found = al[0].unique_id.clone()
+                    break
+                }
+            }
+            found
+        }
+        assert uid != ""
+        let dr: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/req/${uid}"))?
+        assert dr.status == 200u16
+        let d: str = body_text(dr)
+        assert d.contains("Score breakdown")
+        assert d.contains("Analyst verdict")
+        assert d.contains("Unique ID")
+        assert d.contains("nav-labels")
+        // unknown request
+        let miss: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/req/nosuch"))?
+        assert miss.status == 404u16
+        assert body_text(miss).contains("Unknown request id")
+        // a second alert-carrying request: the signature tests label
+        // fresh alerts there, away from the FP-labeled group above
+        let uid2: str = {
+            let found: str = ""
+            let seen: u64 = 0u64
+            for rw in rows {
+                let al: Vec<fpwb.db.Alert> = fpwb.db.request_alerts(1, rw.unique_id.clone(), true)?
+                if al.len() > 0u64 {
+                    seen += 1u64
+                    if seen == 2u64 {
+                        found = al[0].unique_id.clone()
+                        break
+                    }
+                }
+            }
+            found
+        }
+        assert uid2 != "" && uid2 != uid
+        // the first breakdown group: label it precisely (label-group)
+        let ev: fpwb.analysis.RequestEvidence = fpwb.analysis.request_evidence(1, uid.clone())?
+        assert ev.score_breakdown.len() > 0u64
+        let rule0: i64 = ev.score_breakdown[0].rule_id
+        let target0: str = ev.score_breakdown[0].target ?? ""
+        let mv0: str = ev.score_breakdown[0].matched_value ?? ""
+        let fv0: str = ev.score_breakdown[0].full_value ?? ""
+        let enc_target: str = url_enc(target0.clone())
+        let enc_mv: str = url_enc(mv0.clone())
+        let enc_fv: str = url_enc(fv0.clone())
+        let group_body: str = "rule_id=${rule0}&target=${enc_target}&matched_value=${enc_mv}&full_value=${enc_fv}&label=false-positive&note="
+        let lgq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/req/${uid}/label-group")
+            .with_bytes_body(std.bytes.of_str(group_body))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let lg: http.ClientResponse = http.Call.execute(lgq)?
+        assert lg.status == 303u16
+        // the applied verdict shows on the page as an FP badge
+        let d2: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/req/${uid}"))?
+        let t2: str = body_text(d2)
+        assert t2.contains("badge l-fp")
+        // missing label choice is rejected visibly
+        let nlq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/req/${uid}/label-group")
+            .with_bytes_body(std.bytes.of_str("rule_id=${rule0}&label="))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let nl: http.ClientResponse = http.Call.execute(nlq)?
+        assert nl.status == 400u16
+        assert body_text(nl).contains("Choose a verdict first")
+        // signature labeling without a signature: rejected
+        let nsq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/req/${uid2}/label")
+            .with_bytes_body(std.bytes.of_str("label=true-positive&note=x&sig_rule=0&sig_target=&sig_value="))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let ns: http.ClientResponse = http.Call.execute(nsq)?
+        assert ns.status == 400u16
+        assert body_text(ns).contains("No signature selected")
+        // signature labeling without a note: justification required
+        // the signature tests act on the second request's own group
+        let ev2: fpwb.analysis.RequestEvidence = fpwb.analysis.request_evidence(1, uid2.clone())?
+        assert ev2.score_breakdown.len() > 0u64
+        let rule2: i64 = ev2.score_breakdown[0].rule_id
+        let target2: str = ev2.score_breakdown[0].target ?? ""
+        let enc_target2: str = url_enc(target2.clone())
+        let sig_body: str = "sig_rule=${rule2}&sig_target=${enc_target2}&sig_value="
+        let jnq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/req/${uid2}/label")
+            .with_bytes_body(std.bytes.of_str("label=true-positive&note=&${sig_body}"))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let jn: http.ClientResponse = http.Call.execute(jnq)?
+        assert jn.status == 400u16
+        assert body_text(jn).contains("A justification is required")
+        // the preview answers htmx with the blast radius, labeling nothing
+        let pvq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/req/${uid2}/label")
+            .with_bytes_body(std.bytes.of_str("label=true-positive&note=x&preview=true&${sig_body}"))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")
+            .with_header("HX-Request", "true")?
+        let pv: http.ClientResponse = http.Call.execute(pvq)?
+        assert pv.status == 200u16
+        assert body_text(pv).contains("preview-note")
+        assert body_text(pv).contains("Would label")
+        // the real signature apply: htmx gets the swapped partial back
+        let apq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/req/${uid2}/label")
+            .with_bytes_body(std.bytes.of_str("label=true-positive&note=real attack&${sig_body}"))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")
+            .with_header("HX-Request", "true")?
+        let ap: http.ClientResponse = http.Call.execute(apq)?
+        assert ap.status == 200u16
+        let at: str = body_text(ap)
+        assert at.contains("request-content")
+        assert at.contains("hx-swap-oob")
+        assert at.contains("badge l-tp")
+    }
+}

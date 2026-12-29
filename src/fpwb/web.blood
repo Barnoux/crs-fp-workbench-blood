@@ -54,7 +54,29 @@ fn id_param(req: http.Request, idx: u64) -> Option<i64> {
 
 /// The top nav for a project page (the base.html nav, stage links
 /// with the same titles; `active` marks the current stage).
-fn push_nav(mut b: html.Buffer, pid: i64, pname: str, active: str) {
+/// The top-nav label counters (partials/nav_labels.html); oob=true
+/// adds hx-swap-oob so an in-place htmx swap refreshes the counts.
+fn push_nav_labels(mut b: html.Buffer, ls: fpwb.analysis.LabelSummary,
+                   oob: bool) {
+    b.raw_trusted("<span class=\"labels\" id=\"nav-labels\" title=\"Requests by analyst verdict\"")
+    if oob {
+        b.raw_trusted(" hx-swap-oob=\"true\"")
+    }
+    b.raw_trusted("><span class=\"nl\"><span class=\"dot dot-fp\" aria-hidden=\"true\"></span>clean ")
+    b.text(fpwb.analysis.comma_i64(ls.fp.to_i64()))
+    b.raw_trusted("</span><span class=\"nl\"><span class=\"dot dot-part\" aria-hidden=\"true\"></span>partial ")
+    b.text(fpwb.analysis.comma_i64(ls.partial.to_i64()))
+    b.raw_trusted("</span><span class=\"nl\"><span class=\"dot dot-tp\" aria-hidden=\"true\"></span>TP ")
+    b.text(fpwb.analysis.comma_i64(ls.tp.to_i64()))
+    b.raw_trusted("</span><span class=\"nl\"><span class=\"dot dot-unrev\" aria-hidden=\"true\"></span>unrev ")
+    b.text(fpwb.analysis.comma_i64(ls.unreviewed.to_i64()))
+    b.raw_trusted("</span><span class=\"nl\">no-alerts ")
+    b.text(fpwb.analysis.comma_i64(ls.no_alerts.to_i64()))
+    b.raw_trusted("</span></span>")
+}
+
+fn push_nav(mut b: html.Buffer, pid: i64, pname: str, active: str,
+            ls: Option<fpwb.analysis.LabelSummary>) {
     b.raw_trusted("<nav class=\"topnav\"><a class=\"brand\" href=\"/\">CRS&nbsp;FP&nbsp;Workbench</a>")
     b.raw_trusted("<span class=\"proj\" title=\"")
     b.text(pname)
@@ -76,7 +98,11 @@ fn push_nav(mut b: html.Buffer, pid: i64, pname: str, active: str) {
     push_nav_link(mut b, pid, "/coverage", "Coverage",
         "What do my own rules cover? — custom-rule coverage against CRS evidence",
         active == "coverage")
-    b.raw_trusted("</div></nav>")
+    b.raw_trusted("</div><button type=\"button\" id=\"fpwb-jump-btn\" class=\"jump-btn\" hidden title=\"Quick jump — rule ID, URI, payload value, or request ID (Ctrl+K)\">Jump to… <kbd>Ctrl K</kbd></button>")
+    if ls is .Some(s) {
+        push_nav_labels(mut b, s, false)
+    }
+    b.raw_trusted("</nav>")
 }
 
 fn push_nav_link(mut b: html.Buffer, pid: i64, suffix: str, label: str,
@@ -97,7 +123,7 @@ fn push_nav_link(mut b: html.Buffer, pid: i64, suffix: str, label: str,
 /// The app shell around a page's content: head, nav (when a project
 /// is in context), main content, scripts.
 fn page(title: str, pid: Option<i64>, pname: str, active: str,
-        content: str) -> str {
+        ls: Option<fpwb.analysis.LabelSummary>, content: str) -> str {
     let b: html.Buffer = html.Buffer.with_capacity(4096)
     b.raw_trusted("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">")
     b.raw_trusted("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
@@ -111,7 +137,7 @@ fn page(title: str, pid: Option<i64>, pname: str, active: str,
     b.raw_trusted("<script src=\"/static/undo.js\" defer></script>")
     b.raw_trusted("</head><body>")
     match pid {
-        .Some(p) => push_nav(mut b, p, pname, active),
+        .Some(p) => push_nav(mut b, p, pname, active, ls),
         .None => b.raw_trusted("<nav class=\"topnav\"><a class=\"brand\" href=\"/\">CRS&nbsp;FP&nbsp;Workbench</a></nav>"),
     }
     b.raw_trusted("<main>")
@@ -138,13 +164,14 @@ fn error_page(status: u16, message: str, pid: Option<i64>, pname: str,
     c.text(back_label)
     c.raw_trusted("</a></p></div>")
     http.Response.html(status, html.Html.raw_trusted(page(
-        "Error — CRS FP Workbench", pid, pname, "", c.to_str())))
+        "Error — CRS FP Workbench", pid, pname, "", .None, c.to_str())))
 }
 
 /// The html status of a full page.
 fn html_ok(title: str, pid: Option<i64>, pname: str, active: str,
+           ls: Option<fpwb.analysis.LabelSummary>,
            content: str) -> http.Response {
-    http.Response.html(200u16, html.Html.raw_trusted(page(title, pid, pname, active, content)))
+    http.Response.html(200u16, html.Html.raw_trusted(page(title, pid, pname, active, ls, content)))
 }
 
 // ------------------------------------------------- multipart form data
@@ -424,7 +451,7 @@ fn pick_app_page(token: str, name: str, apps: Vec<(str, i64)>) -> http.Response 
         c.raw_trusted(" request(s)</label></li>")
     }
     c.raw_trusted("</ul><button type=\"submit\">Create the project</button></form>")
-    html_ok("Pick an app — CRS FP Workbench", .None, "", "", c.to_str())
+    html_ok("Pick an app — CRS FP Workbench", .None, "", "", .None, c.to_str())
 }
 
 /// POST /projects/create-caddy — second step of a multi-app upload.
@@ -518,7 +545,7 @@ fn handle_home() -> http.Response needs { sql.Db } fails { sql.Error } {
         }
         c.raw_trusted("</tbody></table></div>")
     }
-    html_ok("Projects — CRS FP Workbench", .None, "", "", c.to_str())
+    html_ok("Projects — CRS FP Workbench", .None, "", "", .None, c.to_str())
 }
 
 // -------------------------------------------------------- the app layer
@@ -535,6 +562,10 @@ pub fn routes() -> Vec<http.Endpoint> {
         http.get_route("/static/{path}"),
         http.get_route("/p/{pid}"),
         http.get_route("/p/{pid}/overview"),
+        http.get_route("/p/{pid}/requests"),
+        http.get_route("/p/{pid}/req/{uid}"),
+        http.post_route("/p/{pid}/req/{uid}/label"),
+        http.post_route("/p/{pid}/req/{uid}/label-group"),
     ]
 }
 
@@ -569,6 +600,33 @@ fn dispatch(req: http.Request) -> http.Response
                 return error_page(404u16, "Unknown project.", .None, "", "/", "Back to the project list", "error")
             }
             try { handle_overview(req, pid)? } catch { _ => internal_error() }
+        }
+        8u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? {
+                return error_page(404u16, "Unknown project.", .None, "", "/", "Back to the project list", "error")
+            }
+            handle_requests_redirect(req, pid)
+        }
+        9u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? {
+                return error_page(404u16, "Unknown project.", .None, "", "/", "Back to the project list", "error")
+            }
+            let uid: str = req.param(1u64) ?? ""
+            try { handle_request_detail(req, pid, uid)? } catch { _ => internal_error() }
+        }
+        10u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? {
+                return error_page(404u16, "Unknown project.", .None, "", "/", "Back to the project list", "error")
+            }
+            let uid: str = req.param(1u64) ?? ""
+            try { handle_label_request(req, pid, uid)? } catch { _ => internal_error() }
+        }
+        11u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? {
+                return error_page(404u16, "Unknown project.", .None, "", "/", "Back to the project list", "error")
+            }
+            let uid: str = req.param(1u64) ?? ""
+            try { handle_label_group(req, pid, uid)? } catch { _ => internal_error() }
         }
         _ => http.Response.status(404u16),
     }
@@ -783,7 +841,8 @@ fn handle_worklist(req: http.Request, pid: i64) -> http.Response
     } else {
         push_worklist_endpoints(mut c, pid, threshold, show, qp(req, "status"))?
     }
-    html_ok("Worklist — ${p.name}", .Some(pid), p.name.clone(), "worklist", c.to_str())
+    let ls: fpwb.analysis.LabelSummary = fpwb.analysis.label_summary(pid)?
+    html_ok("Worklist — ${p.name}", .Some(pid), p.name.clone(), "worklist", .Some(ls), c.to_str())
 }
 
 /// One stat card of the summary grid.
@@ -1829,5 +1888,1063 @@ fn handle_overview(req: http.Request, pid: i64) -> http.Response
         c.raw_trusted("const cfg = { pid: ${pid}, threshold: ${threshold},\n             total: ${dist.total}, blocked: ${blocked},\n             freq: ${freq_json},\n             vfreq: ${vfreq_json} };")
         c.raw_trusted(overview_js_tail())
     }
-    html_ok("Overview — ${p.name}", .Some(pid), p.name.clone(), "overview", c.to_str())
+    let ls: fpwb.analysis.LabelSummary = fpwb.analysis.label_summary(pid)?
+    html_ok("Overview — ${p.name}", .Some(pid), p.name.clone(), "overview", .Some(ls), c.to_str())
+}
+
+// ------------------------------------------------------ request labeling
+
+/// True when the request came from htmx (the HX-Request header).
+fn is_htmx(req: http.Request) -> bool {
+    (req.header("hx-request") ?? "") == "true"
+}
+
+/// A stored verdict value as short display text (Python _verdict_text).
+fn verdict_text(v: str) -> str {
+    if v == "false-positive" {
+        return "FP"
+    }
+    if v == "true-positive" {
+        return "TP"
+    }
+    v.clone()
+}
+
+/// A JSON string literal, Python json.dumps style (ensure_ascii=False,
+/// control characters escaped) — the label_source audit format.
+fn json_str(s: str) -> str {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("\"")
+    for c: u32 in s.chars() {
+        if c == 34u32 {
+            b.push_str("\\\"")
+        } else {
+            if c == 92u32 {
+                b.push_str("\\\\")
+            } else {
+                if c == 10u32 {
+                    b.push_str("\\n")
+                } else {
+                    if c == 13u32 {
+                        b.push_str("\\r")
+                    } else {
+                        if c == 9u32 {
+                            b.push_str("\\t")
+                        } else {
+                            if c == 8u32 {
+                                b.push_str("\\b")
+                            } else {
+                                if c == 12u32 {
+                                    b.push_str("\\f")
+                                } else {
+                                    if c < 32u32 {
+                                        b.push_str("\\u00${std.text.fmt_hex_u64(c.to_u64(), 2u64)}")
+                                    } else {
+                                        b.push_scalar(c)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    b.push_str("\"")
+    b.to_str()
+}
+
+/// The ownership key of a label source: rule/URI/target — the value
+/// only filters the action (Python _signature_owner). Non-signature
+/// and malformed sources pass through unchanged.
+fn signature_owner(source: Option<str>) -> str {
+    if source is .None {
+        return ""
+    }
+    let s: str = source ?? ""
+    if s.starts_with("signature:") {
+        let bs: Vec<u8> = std.text.into_bytes(s.clone()).into_vec()
+        if bs.len() < 11u64 {
+            return s.clone()
+        }
+        if bs[10] != 91u8 {
+            return s.clone()
+        }
+        let at: u64 = 11u64
+        let spans: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+        loop (k: u64 = 0) {
+            if spans.len() >= 3u64 {
+                break
+            }
+            if at >= bs.len() {
+                return s.clone()
+            }
+            let start: u64 = at
+            if bs[at] == 34u8 {
+                // a JSON string: find the unescaped closing quote
+                let esc: bool = false
+                let j: u64 = at + 1u64
+                loop (m: u64 = 0) {
+                    if j >= bs.len() {
+                        return s.clone()
+                    }
+                    let cb: u8 = bs[j]
+                    if esc {
+                        esc = false
+                    } else {
+                        if cb == 92u8 {
+                            esc = true
+                        } else {
+                            if cb == 34u8 {
+                                break
+                            }
+                        }
+                    }
+                    j += 1u64
+                    continue(m + 1u64)
+                }
+                spans.push((start, j + 1u64))
+                at = j + 1u64
+            } else {
+                // a bare token: the rule number or null, up to , or ]
+                loop (m: u64 = 0) {
+                    if at >= bs.len() {
+                        return s.clone()
+                    }
+                    if bs[at] == 44u8 {
+                        break
+                    }
+                    if bs[at] == 93u8 {
+                        break
+                    }
+                    at += 1u64
+                    continue(m + 1u64)
+                }
+                spans.push((start, at))
+            }
+            if at >= bs.len() {
+                return s.clone()
+            }
+            if bs[at] == 93u8 {
+                break
+            }
+            if bs[at] != 44u8 {
+                return s.clone()
+            }
+            at += 1u64
+            continue(k + 1u64)
+        }
+        if spans.len() < 3u64 {
+            return s.clone()
+        }
+        let p0: (u64, u64) = spans.get_cloned(0) ?? (0, 0)
+        let p1: (u64, u64) = spans.get_cloned(1) ?? (0, 0)
+        let p2: (u64, u64) = spans.get_cloned(2) ?? (0, 0)
+        let e0: str = s[p0.0..p0.1].clone()
+        let e1: str = s[p1.0..p1.1].clone()
+        let e2: str = s[p2.0..p2.1].clone()
+        return "[${e0},${e1},${e2}]"
+    }
+    s.clone()
+}
+
+/// The payload value an alert carries: the full value, else the match.
+fn alert_value(a: fpwb.db.Alert) -> Option<str> {
+    let fv: Option<str> = a.full_value.clone()
+    if fv is .Some(_) {
+        return fv
+    }
+    a.matched_value.clone()
+}
+
+/// The anchor alert of one signature on a request.
+fn signature_alert(pid: i64, uid: str, rule_id: i64, target: str,
+                   value: str) -> Option<fpwb.db.Alert>
+    needs { sql.Db } fails { sql.Error } {
+    let want: Option<str> = if value == "" { .None } else { .Some(value.clone()) }
+    for a in fpwb.db.request_alerts(pid, uid.clone(), true)? {
+        if a.rule_id == rule_id {
+            let at: str = a.target ?? ""
+            if at == target {
+                if want is .None {
+                    return .Some(a.clone())
+                }
+                let av: Option<str> = alert_value(a.clone())
+                if av == want {
+                    return .Some(a.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Identify a complete signature action and its owning anchor
+/// (Python _signature_source): "signature:[rule,"uri","target",value].
+fn signature_source(pid: i64, uid: str, sig_rule: i64, sig_target: str,
+                    sig_value: str) -> Option<str>
+    needs { sql.Db } fails { sql.Error } {
+    if sig_rule == 0 || sig_target == "" {
+        return .None
+    }
+    let anchor: Option<fpwb.db.Alert> =
+        signature_alert(pid, uid.clone(), sig_rule, sig_target.clone(), sig_value.clone())?
+    if anchor is .Some(av) {
+        if av.uri == "" {
+            return .None
+        }
+        let val_part: str = if sig_value == "" {
+            "null"
+        } else {
+            json_str(sig_value.clone())
+        }
+        return .Some("signature:[${sig_rule},${json_str(av.uri.clone())},${json_str(sig_target.clone())},${val_part}]")
+    }
+    .None
+}
+
+/// Fill open alerts on labeling; clear only labels owned by the
+/// action (Python _signature_owned_alerts).
+fn signature_owned_alerts(alerts: Vec<fpwb.db.Alert>, lab: Option<str>,
+                          source: str) -> Vec<fpwb.db.Alert> {
+    let owner: str = signature_owner(.Some(source.clone()))
+    let out: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
+    for a in alerts {
+        let aowner: str = signature_owner(a.label_source.clone())
+        if lab is .Some(_) {
+            if a.label is .None {
+                out.push(a.clone())
+            } else {
+                if aowner == owner {
+                    out.push(a.clone())
+                }
+            }
+        } else {
+            if aowner == owner {
+                out.push(a.clone())
+            }
+        }
+    }
+    out
+}
+/// Matching alerts on one request that this signature action may
+/// fill or clear (Python _signature_action_alerts).
+fn signature_action_alerts(pid: i64, uid: str, sig_rule: i64,
+                           sig_target: str, sig_value: str,
+                           lab: Option<str>, source: str) -> Vec<fpwb.db.Alert>
+    needs { sql.Db } fails { sql.Error } {
+    let want: Option<str> = if sig_value == "" { .None } else { .Some(sig_value.clone()) }
+    let matched: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
+    for a in fpwb.db.request_alerts(pid, uid.clone(), true)? {
+        if a.rule_id == sig_rule {
+            let at: str = a.target ?? ""
+            if at == sig_target {
+                if want is .None {
+                    matched.push(a.clone())
+                } else {
+                    let av: Option<str> = alert_value(a.clone())
+                    if av == want {
+                        matched.push(a.clone())
+                    }
+                }
+            }
+        }
+    }
+    signature_owned_alerts(matched, lab, source)
+}
+
+/// Every alert a signature action would touch: the anchor request
+/// plus its same-signature siblings (Python _signature_action_selection).
+fn signature_action_selection(pid: i64, uid: str, sig_rule: i64,
+                              sig_target: str, sig_value: str,
+                              lab: Option<str>, source: str) -> Vec<fpwb.db.Alert>
+    needs { sql.Db } fails { sql.Error } {
+    let sibs: Vec<fpwb.analysis.Sibling> = fpwb.analysis.signature_siblings(
+        pid, uid.clone(), sig_rule, sig_target.clone(),
+        if sig_value == "" { .None } else { .Some(sig_value.clone()) })?
+    let out: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
+    let first: Vec<fpwb.db.Alert> = signature_action_alerts(
+        pid, uid.clone(), sig_rule, sig_target.clone(), sig_value.clone(),
+        lab.clone(), source.clone())?
+    for a in first {
+        out.push(a.clone())
+    }
+    for s in sibs {
+        let more: Vec<fpwb.db.Alert> = signature_action_alerts(
+            pid, s.unique_id.clone(), sig_rule, sig_target.clone(),
+            sig_value.clone(), lab.clone(), source.clone())?
+        for a in more {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+/// Fill or clear only alerts owned by this signature action
+/// (Python _propagate_signature_label).
+fn propagate_signature_label(pid: i64, uid: str, sig_rule: i64,
+                             sig_target: str, sig_value: str,
+                             lab: Option<str>, note: Option<str>,
+                             source: str)
+    needs { sql.Db } fails { sql.Error } {
+    let alerts: Vec<fpwb.db.Alert> = signature_action_selection(
+        pid, uid.clone(), sig_rule, sig_target.clone(), sig_value.clone(),
+        lab.clone(), source.clone())?
+    let ids: Vec<i64> = Vec.new<i64>()
+    for a in alerts {
+        ids.push(a.id)
+    }
+    let src: Option<str> = if lab is .Some(_) { .Some(source.clone()) } else { .None }
+    fpwb.db.bulk_set_alert_label(pid, ids, lab, note, src)?
+}
+
+/// Error answer for a labeling POST (Python _action_error): plain text
+/// inline for htmx, a full page inside the app shell for a no-JS POST.
+fn action_error(req: http.Request, message: str, status: u16,
+                pid: Option<i64>) -> http.Response {
+    if is_htmx(req) {
+        return http.Response.text(status, message.clone())
+    }
+    let back: str = if pid is .Some(p) { "/p/${p}" } else { "/" }
+    let back: str = req.header("referer") ?? back
+    error_page(status, message, pid, "", back, "Back to the form", "error")
+}
+
+/// The blast radius of a broad action before applying it — facts
+/// only, computed from the apply path's own selection (Python
+/// _preview_response; the scope ladder arrives with the cluster unit).
+fn preview_response(req: http.Request, alerts: Vec<fpwb.db.Alert>,
+                    lab: Option<str>, pid: Option<i64>) -> http.Response {
+    let verb: str = if lab is .None { "clear" } else { "label" }
+    let n: i64 = alerts.len().to_i64()
+    let uids: Set<str> = Set.new<str>()
+    let rules: Set<i64> = Set.new<i64>()
+    let unrev: i64 = 0
+    for a in alerts {
+        uids.insert(a.unique_id.clone())
+        rules.insert(a.rule_id)
+        if a.label is .None {
+            unrev += 1
+        }
+    }
+    let c0: str = fpwb.analysis.pc(n, "alert", .None)
+    let c1: str = fpwb.analysis.pc(uids.len().to_i64(), "request", .None)
+    let c2: str = fpwb.analysis.pc(rules.len().to_i64(), "rule", .None)
+    let tail: str = "${fpwb.analysis.comma_i64(unrev)} currently unreviewed, ${fpwb.analysis.comma_i64(n - unrev)} already judged."
+    if is_htmx(req) {
+        let b: html.Buffer = html.Buffer.with_capacity(128)
+        b.raw_trusted("<p class=\"ok preview-note\">Would ")
+        b.text(verb)
+        b.raw_trusted(" <b>")
+        b.text(c0)
+        b.raw_trusted("</b> across <b>")
+        b.text(c1)
+        b.raw_trusted("</b> and <b>")
+        b.text(c2)
+        b.raw_trusted("</b> — ")
+        b.text(tail)
+        b.raw_trusted("</p>")
+        return http.Response.html(200u16, html.Html.raw_trusted(b.to_str()))
+    }
+    let back: str = if pid is .Some(p) { "/p/${p}" } else { "/" }
+    let back: str = req.header("referer") ?? back
+    error_page(200u16, "Would ${verb} ${c0} across ${c1} and ${c2} — ${tail}",
+        pid, "", back, "Back to the form", "ok")
+}
+
+/// A None field renders as "None" (Jinja's default) — the oracle's
+/// request rows show it verbatim for missing scores and fields.
+fn opt_str(v: Option<str>) -> str {
+    if v is .Some(s) {
+        return s.clone()
+    }
+    "None"
+}
+
+/// Same None-as-"None" rendering for integer fields.
+fn opt_int(v: Option<i64>) -> str {
+    if v is .Some(n) {
+        return "${n}"
+    }
+    "None"
+}
+
+/// The ts filter: "T" → " " once, second precision.
+fn ts_str(v: Option<str>) -> str {
+    let s: str = v ?? ""
+    let t: str = if s.contains("T") {
+        let i: u64 = s.find("T") ?? 0u64
+        let head: str = s[..i].clone()
+        let rest: str = s[i + 1u64..].clone()
+        "${head} ${rest}"
+    } else {
+        s.clone()
+    }
+    trunc(t, 19u64)
+}
+
+/// Escape `value`, wrapping every occurrence of `m` in <mark> —
+/// the Python _highlight filter (escape first, mark second).
+fn push_highlight(mut c: html.Buffer, value: str, m: str) {
+    if value == "" {
+        return
+    }
+    if m == "" {
+        c.text(value)
+        return
+    }
+    if value.contains(m) {
+        let parts: Vec<str> = value.split(m)
+        loop (i: u64 = 0) {
+            if i >= parts.len() {
+                break
+            }
+            if i > 0u64 {
+                c.raw_trusted("<mark>")
+                c.text(m)
+                c.raw_trusted("</mark>")
+            }
+            let part: str = parts.get_cloned(i) ?? ""
+            c.text(part)
+            continue(i + 1u64)
+        }
+    } else {
+        c.text(value)
+    }
+}
+
+/// The back icon (mirrors app/templates/_icons.html).
+fn icon_back(mut c: html.Buffer) {
+    c.raw_trusted("<svg class=\"ic\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"m12 19-7-7 7-7\"/><path d=\"M19 12H5\"/></svg>")
+}
+
+/// Percent-encode a query value (Jinja's urlencode filter).
+fn url_enc(s: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+/// Everything the request page renders — shared by the full page and
+/// the htmx partial (Python _request_ctx).
+pub struct ReqView {
+    pub req: fpwb.db.RequestRow
+    pub ev: fpwb.analysis.RequestEvidence
+    pub sibs: Vec<fpwb.analysis.Sibling>
+    pub sig_rule: i64
+    pub sig_target: str
+    pub sig_value: str
+    pub pv: Map<str, fpwb.db.Verdict>
+    pub rstats: fpwb.analysis.ReqStats
+    pub uri_pat: str
+    pub ls: fpwb.analysis.LabelSummary
+}
+
+/// The request page's content (partials/request_content.html) — the
+/// htmx swap target re-renders it with nav_oob=true to refresh the
+/// top-nav label counters out of band.
+fn push_request_content(mut c: html.Buffer, pid: i64, v: ReqView,
+                        nav_oob: bool) {
+    if nav_oob {
+        push_nav_labels(mut c, v.ls.clone(), true)
+    }
+    let uid: str = v.req.unique_id.clone()
+    let method: str = opt_str(v.req.method)
+    let uri: str = opt_str(v.req.uri)
+    c.raw_trusted("<div id=\"request-content\"><h1 class=\"mono\" style=\"font-size:18px\">")
+    c.text(method)
+    c.raw_trusted(" <span data-pv-kind=\"uri\" data-pv-value=\"")
+    c.text(v.uri_pat.clone())
+    c.raw_trusted("\" title=\"Click for the pivot menu (correlate this endpoint / explore / copy)\">")
+    c.text(uri)
+    c.raw_trusted("</span></h1><p class=\"backlink\"><a href=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("/explore?view=requests\">")
+    icon_back(mut c)
+    c.raw_trusted(" All requests</a></p><div class=\"grid\"><div class=\"card\"><h2>Request</h2><dl class=\"kv\"><dt>Unique ID</dt><dd class=\"mono\">")
+    c.text(uid.clone())
+    c.raw_trusted("</dd><dt>Score in / out</dt><dd><b>")
+    c.text(opt_int(v.req.score_in))
+    c.raw_trusted("</b> / ")
+    c.text(opt_int(v.req.score_out))
+    c.raw_trusted("</dd><dt>Status</dt><dd>")
+    c.text(opt_int(v.req.status))
+    c.raw_trusted("</dd><dt>Time</dt><dd>")
+    c.text(ts_str(v.req.ts))
+    c.raw_trusted("</dd><dt>Client</dt><dd class=\"mono\"><span data-pv-kind=\"ip\" data-pv-value=\"")
+    c.text(opt_str(v.req.client_ip))
+    c.raw_trusted("\" title=\"Click for the pivot menu (correlate this IP / source-IP overview / copy)\">")
+    c.text(opt_str(v.req.client_ip))
+    c.raw_trusted("</span></dd><dt>Referer</dt><dd class=\"mono\">")
+    c.text(opt_str(v.req.referer))
+    c.raw_trusted("</dd><dt>User agent</dt><dd class=\"mono\">")
+    c.text(opt_str(v.req.user_agent))
+    c.raw_trusted("</dd><dt>Content type</dt><dd class=\"mono\">")
+    c.text(opt_str(v.req.content_type))
+    c.raw_trusted("</dd></dl></div><div class=\"card\"><h2>Analyst verdict</h2>")
+    if v.rstats.verdict == "false-positive" {
+        c.raw_trusted("<p><span class=\"badge l-fp\">CONFIRMED CLEAN</span> <span class=\"small\">")
+        c.text(fpwb.analysis.comma_i64(v.rstats.total.to_i64()))
+        c.raw_trusted("/")
+        c.text(fpwb.analysis.comma_i64(v.rstats.total.to_i64()))
+        c.raw_trusted(" alerts confirmed FP</span></p>")
+    } else {
+        if v.rstats.verdict == "partial" {
+            c.raw_trusted("<p><span class=\"badge v-yellow\">PARTIAL</span> <span class=\"small\">")
+            c.text(fpwb.analysis.comma_i64(v.rstats.fp.to_i64()))
+            c.raw_trusted("/")
+            c.text(fpwb.analysis.comma_i64(v.rstats.total.to_i64()))
+            c.raw_trusted(" alerts confirmed FP, ")
+            c.text(fpwb.analysis.comma_i64(v.rstats.unreviewed.to_i64()))
+            c.raw_trusted(" unreviewed — label the remaining match groups below</span></p>")
+        } else {
+            if v.rstats.verdict == "true-positive" {
+                c.raw_trusted("<p><span class=\"badge l-tp\">TRUE POSITIVE</span></p>")
+            } else {
+                if v.rstats.verdict == "no-alerts" {
+                    c.raw_trusted("<p><span class=\"badge l-unrev\">NO ALERTS</span></p>")
+                } else {
+                    c.raw_trusted("<p><span class=\"badge l-unrev\">UNREVIEWED</span> <span class=\"small\">")
+                    c.text(fpwb.analysis.pc(v.rstats.total.to_i64(), "alert", .None))
+                    c.raw_trusted(" to judge</span></p>")
+                }
+            }
+        }
+    }
+    c.raw_trusted("<p class=\"small\"><b>Alerts are the judgment unit:</b> label one match group at a time in the score breakdown below — labeling one parameter does <u>not</u> confirm the others. A request's verdict is derived from its alert labels, never judged directly.</p>")
+    if v.sig_rule > 0 {
+        c.raw_trusted("<form method=\"post\" action=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/req/")
+        c.text(uid.clone())
+        c.raw_trusted("/label\" hx-post=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/req/")
+        c.text(uid.clone())
+        c.raw_trusted("/label\" hx-target=\"#request-content\" hx-swap=\"outerHTML\" hx-disabled-elt=\"find button\"><input type=\"hidden\" name=\"sig_rule\" value=\"")
+        c.text("${v.sig_rule}")
+        c.raw_trusted("\"><input type=\"hidden\" name=\"sig_target\" value=\"")
+        c.text(v.sig_target.clone())
+        c.raw_trusted("\"><input type=\"hidden\" name=\"sig_value\" value=\"")
+        c.text(v.sig_value.clone())
+        c.raw_trusted("\"><p class=\"small\"><b>Signature verdict</b> — rule ")
+        c.text("${v.sig_rule}")
+        c.raw_trusted(", ")
+        c.text(v.sig_target.clone())
+        if v.sig_value != "" {
+            c.raw_trusted(", value ")
+            c.text(v.sig_value.clone())
+        }
+        c.raw_trusted(": fills or clears the matching alerts of this one signature on this request")
+        if v.sibs.len() > 0u64 {
+            c.raw_trusted(" and its <b>")
+            c.text(fpwb.analysis.pc(v.sibs.len().to_i64(), "sibling request", .None))
+            c.raw_trusted("</b>")
+        }
+        c.raw_trusted(". Re-judgment and clear affect only matching alerts owned by this signature, preserving explicit judgments and other match groups.</p><p><label><input type=\"radio\" name=\"label\" value=\"false-positive\"> false positive</label><br><label><input type=\"radio\" name=\"label\" value=\"true-positive\"> true positive</label><br><label><input type=\"radio\" name=\"label\" value=\"none\"> clear labels</label></p><p><label>Justification / note (required for a verdict)<br><textarea name=\"note\" placeholder=\"Why is this signature a false positive (or an attack)?\"></textarea></label></p><button type=\"submit\">apply</button><button type=\"submit\" name=\"preview\" value=\"true\" class=\"btn-ghost\" hx-post=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/req/")
+        c.text(uid.clone())
+        c.raw_trusted("/label\" hx-target=\"next .preview-result\" hx-swap=\"innerHTML\" hx-disabled-elt=\"closest button\" title=\"Show what this action would touch before applying it\">preview</button><div class=\"preview-result\" role=\"status\"></div></form>")
+    } else {
+        c.raw_trusted("<p class=\"small\">No signature selected. To judge one signature across its requests, open a match group's <b>Target</b> drill-down in the score breakdown below; to judge a single match group, use the row's own verdict form.</p>")
+    }
+    c.raw_trusted("</div></div><div class=\"card\"><h2>Score breakdown — where ")
+    c.text(opt_int(v.req.score_in))
+    c.raw_trusted(" points come from <span class=\"small\">")
+    c.text(fpwb.analysis.comma_i64(v.ev.n_alerts.to_i64()))
+    c.raw_trusted(" alerts, collapsed into ")
+    c.text(fpwb.analysis.comma_i64(v.ev.score_breakdown.len().to_i64()))
+    c.raw_trusted(" match groups</span></h2><p class=\"small\">Identical alerts are grouped: they are one alert per <b>parameter instance</b> (e.g. a request submitting <span class=\"mono\">ids[]</span> 9× produces 9 identical alerts — each one scores). ×N shows the instance count.</p><p class=\"small\"><b>Keyboard:</b> with focus anywhere in a row (a focused select keeps its own keys), <b>F</b> false positive · <b>T</b> true positive · <b>C</b> clear · <b>↑↓</b> move between rows — after each judgment, focus jumps to the next unreviewed row. The same per-group judgment as the row's form, without reaching for the mouse.</p><div class=\"table-scroll\"><table class=\"stick-end\"><thead><tr><th>Rule</th><th>Message</th><th>Severity</th><th class=\"num\">Points</th><th>Target</th><th>Match in context</th><th>Group verdict</th></tr></thead><tbody>")
+    for a in v.ev.score_breakdown {
+        let rule_id: i64 = a.rule_id
+        let msg: str = a.msg.clone()
+        let sev: str = opt_str(a.severity)
+        let points: i64 = a.points
+        let total_points: i64 = a.total_points
+        let count: u64 = a.count
+        let target: str = opt_str(a.target)
+        let full_v: str = if a.full_value is .Some(f2) { f2.clone() } else { "" }
+        let matched_v: str = if a.matched_value is .Some(m2) { m2.clone() } else { "" }
+        let has_full: bool = if a.full_value is .Some(_) { true } else { false }
+        let has_matched: bool = if a.matched_value is .Some(_) { true } else { false }
+        let label: str = if a.label is .Some(l2) { l2.clone() } else { "" }
+        let enc_t: str = url_enc(target.clone())
+        let enc_v: str = url_enc(full_v)
+        c.raw_trusted("<tr data-lg-row data-lg-label=\"")
+        c.text(label)
+        c.raw_trusted("\" tabindex=\"0\" title=\"Keyboard: F = false positive, T = true positive, C = clear, ↑↓ = move between rows\"><td><a href=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/cluster/")
+        c.text("${rule_id}")
+        c.raw_trusted("\"><b>")
+        c.text("${rule_id}")
+        c.raw_trusted("</b></a>")
+        if count > 1u64 {
+            c.raw_trusted(" <span class=\"badge pl\">×")
+            c.text("${count}")
+            c.raw_trusted("</span>")
+        }
+        c.raw_trusted("</td><td title=\"")
+        c.text(msg)
+        c.raw_trusted("\">")
+        c.text(trunc(msg, 50u64))
+        if msg.len() > 50u64 {
+            c.raw_trusted("…")
+        }
+        c.raw_trusted("</td><td>")
+        c.text(sev)
+        c.raw_trusted("</td><td class=\"num\">")
+        if count > 1u64 {
+            c.text("${total_points} ")
+            c.raw_trusted("<span class=\"small\">(")
+            c.text("${points}×${count}")
+            c.raw_trusted(")</span>")
+        } else {
+            c.text("${points}")
+        }
+        c.raw_trusted("</td><td class=\"mono\"><a href=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/req/")
+        c.text(uid.clone())
+        c.raw_trusted("?sig_rule=${rule_id}&sig_target=${enc_t}&sig_value=${enc_v}\" data-pv-kind=\"combo\" data-pv-value=\"")
+        c.text(v.uri_pat.clone())
+        c.raw_trusted("\" data-pv-target=\"")
+        c.text(target)
+        c.raw_trusted("\" data-pv-href=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/req/")
+        c.text(uid.clone())
+        c.raw_trusted("?sig_rule=${rule_id}&amp;sig_target=${enc_t}&amp;sig_value=${enc_v}\" data-pv-label=\"Drill into same-signature siblings\" title=\"Click for the pivot menu (or use the first item to drill into siblings)\">")
+        c.text(target)
+        c.raw_trusted("</a></td><td class=\"mono\">")
+        if has_full {
+            if has_matched {
+                if matched_v.len() > 0u64 && full_v.contains(matched_v.clone()) {
+                    c.raw_trusted("<span data-pv-kind=\"value\" data-pv-value=\"")
+                    c.text(full_v)
+                    c.raw_trusted("\" title=\"Click for the pivot menu (explore / correlate / copy this payload) — full value: ")
+                    c.text(full_v)
+                    c.raw_trusted("\">")
+                    push_highlight(mut c, trunc(full_v, 48u64), matched_v)
+                    if full_v.len() > 48u64 {
+                        c.raw_trusted("…")
+                    }
+                    c.raw_trusted("</span>")
+                } else {
+                    c.raw_trusted("<span data-pv-kind=\"value\" data-pv-value=\"")
+                    c.text(full_v)
+                    c.raw_trusted("\" title=\"")
+                    c.text(full_v)
+                    c.raw_trusted("\">")
+                    c.text(trunc(full_v, 48u64))
+                    if full_v.len() > 48u64 {
+                        c.raw_trusted("…")
+                    }
+                    c.raw_trusted("</span>")
+                }
+            } else {
+                c.raw_trusted("<span data-pv-kind=\"value\" data-pv-value=\"")
+                c.text(full_v)
+                c.raw_trusted("\" title=\"")
+                c.text(full_v)
+                c.raw_trusted("\">")
+                c.text(trunc(full_v, 48u64))
+                if full_v.len() > 48u64 {
+                    c.raw_trusted("…")
+                }
+                c.raw_trusted("</span>")
+            }
+        } else {
+            if has_matched {
+                c.raw_trusted("<span data-pv-kind=\"value\" data-pv-value=\"")
+                c.text(matched_v)
+                c.raw_trusted("\" title=\"")
+                c.text(matched_v)
+                c.raw_trusted("\">matched: <mark>")
+                c.text(trunc(matched_v, 48u64))
+                if matched_v.len() > 48u64 {
+                    c.raw_trusted("…")
+                }
+                c.raw_trusted("</mark></span>")
+            }
+        }
+        c.raw_trusted("</td><td>")
+        if label != "" {
+            c.raw_trusted("<span class=\"badge ")
+            if label == "false-positive" {
+                c.raw_trusted("l-fp")
+            } else {
+                if label == "true-positive" {
+                    c.raw_trusted("l-tp")
+                } else {
+                    c.raw_trusted("l-unrev")
+                }
+            }
+            c.raw_trusted("\">")
+            c.text(verdict_text(label))
+            c.raw_trusted("</span>")
+        }
+        c.raw_trusted("<form class=\"inline\" method=\"post\" action=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/req/")
+        c.text(uid.clone())
+        c.raw_trusted("/label-group\" hx-post=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/req/")
+        c.text(uid.clone())
+        c.raw_trusted("/label-group\" hx-target=\"#request-content\" hx-swap=\"outerHTML\" hx-disabled-elt=\"find button\"><input type=\"hidden\" name=\"rule_id\" value=\"")
+        c.text("${rule_id}")
+        c.raw_trusted("\"><input type=\"hidden\" name=\"target\" value=\"")
+        c.text(target)
+        c.raw_trusted("\"><input type=\"hidden\" name=\"matched_value\" value=\"")
+        c.text(matched_v)
+        c.raw_trusted("\"><input type=\"hidden\" name=\"full_value\" value=\"")
+        c.text(full_v)
+        c.raw_trusted("\"><select name=\"label\" aria-label=\"Verdict\"><option value=\"\" selected>verdict…</option><option value=\"false-positive\">FP</option><option value=\"true-positive\">TP</option><option value=\"none\">clear</option></select><button type=\"submit\" title=\"Label only this match group — other groups stay as they are\">apply</button></form></td></tr>")
+    }
+    c.raw_trusted("</tbody></table></div></div>")
+    if v.ev.raw_lines.len() > 0u64 {
+        c.raw_trusted("<div class=\"card\"><h2>Raw alert lines <span class=\"small\">reconstructed from the stored alert fields</span></h2><p class=\"small\">One line per match group, in ModSecurity log order, with the fields the workbench retains — the untruncated [msg] and [data], severity, tags, URI and unique id. The ingest keeps parsed fields, not the original log bytes: [file], [line], [ver], [hostname] and the engine's match message are not stored. A ×N badge marks identical per-instance lines — one alert per parameter instance, each one scored.</p>")
+        for r in v.ev.raw_lines {
+            if r.count > 1u64 {
+                c.raw_trusted("<span class=\"badge v-yellow\">×")
+                c.text("${r.count}")
+                c.raw_trusted(" identical lines</span>")
+            }
+            c.raw_trusted("<pre class=\"config\">")
+            c.text(r.line.clone())
+            c.raw_trusted("</pre>")
+        }
+        c.raw_trusted("</div>")
+    }
+    if v.ev.params.len() > 0u64 {
+        c.raw_trusted("<div class=\"card\"><h2>Reconstructed parameters <span class=\"small\">(from alert evidence)</span></h2><div class=\"table-scroll\"><table><thead><tr><th>Parameter</th><th class=\"num\">Instances</th><th>Values</th><th>Rules that fired</th></tr></thead><tbody>")
+        let pollution: bool = false
+        for p in v.ev.params {
+            c.raw_trusted("<tr><td class=\"mono\"><span data-pv-kind=\"target\" data-pv-value=\"")
+            c.text(p.name.clone())
+            c.raw_trusted("\" title=\"Click for the pivot menu (explore / correlate this parameter)\">")
+            c.text(p.name.clone())
+            c.raw_trusted("</span></td><td class=\"num\">")
+            if p.instances > 1u64 {
+                pollution = true
+                c.raw_trusted("<span class=\"badge v-yellow\">×")
+                c.text("${p.instances}")
+                c.raw_trusted("</span>")
+            } else {
+                c.raw_trusted("1")
+            }
+            c.raw_trusted("</td><td class=\"mono\">")
+            c.text(std.text.join(p.values.clone(), " | "))
+            for val in p.values {
+                if v.pv.lookup(val.clone()) is .Some(vd) {
+                    c.raw_trusted(" <span class=\"badge ")
+                    if vd.label == "false-positive" {
+                        c.raw_trusted("l-fp")
+                    } else {
+                        if vd.label == "true-positive" {
+                            c.raw_trusted("l-tp")
+                        } else {
+                            c.raw_trusted("l-unrev")
+                        }
+                    }
+                    c.raw_trusted("\" title=\"payload verdict pattern: ")
+                    c.text(verdict_text(vd.label))
+                    if vd.note is .Some(nt) {
+                        c.raw_trusted(" — ")
+                        c.text(nt.clone())
+                    }
+                    c.raw_trusted("\">")
+                    if vd.label == "false-positive" {
+                        c.raw_trusted("FP payload")
+                    } else {
+                        if vd.label == "true-positive" {
+                            c.raw_trusted("TP payload")
+                        } else {
+                            c.text("${vd.label} payload")
+                        }
+                    }
+                    c.raw_trusted("</span>")
+                }
+            }
+            c.raw_trusted("</td><td>")
+            for rid in p.rules {
+                c.raw_trusted("<a href=\"/p/")
+                c.text("${pid}")
+                c.raw_trusted("/cluster/")
+                c.text("${rid}")
+                c.raw_trusted("\"><span class=\"badge pl\">")
+                c.text("${rid}")
+                c.raw_trusted("</span></a> ")
+            }
+            c.raw_trusted("</td></tr>")
+        }
+        c.raw_trusted("</tbody></table></div>")
+        if pollution {
+            c.raw_trusted("<p class=\"small\">")
+            icon_alert(mut c)
+            c.raw_trusted(" Parameters with ×N instances were submitted several times in the same request (array syntax or query string + body). If the instances carry <i>different</i> values, this is parameter pollution — see the <a href=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/explore?view=duplicates\">Duplicates explore view</a>.</p>")
+        }
+        c.raw_trusted("</div>")
+    }
+    if v.ev.body is .Some(bd) {
+        c.raw_trusted("<div class=\"card\"><h2>Request body (urlencoded)</h2><pre class=\"config\">")
+        c.text(bd.clone())
+        c.raw_trusted("</pre></div>")
+    }
+    if v.sibs.len() > 0u64 {
+        c.raw_trusted("<div class=\"card\"><h2>Same-signature requests <span class=\"small\">(rule ")
+        c.text("${v.sig_rule}")
+        c.raw_trusted(", ")
+        c.text(v.sig_target.clone())
+        c.raw_trusted(")</span></h2><div class=\"table-scroll\"><table><thead><tr><th class=\"num\">Score</th><th>Label</th><th>Unique ID</th></tr></thead><tbody>")
+        for s in v.sibs {
+            c.raw_trusted("<tr><td class=\"num\">")
+            c.text(opt_int(s.score_in))
+            c.raw_trusted("</td><td>")
+            let sl: str = if s.label == "" { "unreviewed" } else { s.label.clone() }
+            c.text(verdict_text(sl))
+            c.raw_trusted("</td><td class=\"mono\"><a href=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/req/")
+            c.text(s.unique_id.clone())
+            c.raw_trusted("\">")
+            c.text(s.unique_id.clone())
+            c.raw_trusted("</a></td></tr>")
+        }
+        c.raw_trusted("</tbody></table></div></div>")
+    }
+    c.raw_trusted("</div>")
+}
+
+/// Everything the request page renders (Python _request_ctx).
+fn request_view(pid: i64, rq: fpwb.db.RequestRow, sig_rule: i64,
+                sig_target: str, sig_value: str) -> ReqView
+    needs { sql.Db } fails { sql.Error } {
+    let ev: fpwb.analysis.RequestEvidence =
+        fpwb.analysis.request_evidence(pid, rq.unique_id.clone())?
+    let sibs: Vec<fpwb.analysis.Sibling> = if sig_rule > 0 && sig_target != "" {
+        fpwb.analysis.signature_siblings(pid, rq.unique_id.clone(), sig_rule,
+            sig_target.clone(),
+            if sig_value == "" { .None } else { .Some(sig_value.clone()) })?
+    } else {
+        Vec.new<fpwb.analysis.Sibling>()
+    }
+    let derived: Map<str, fpwb.analysis.ReqStats> = fpwb.analysis.request_stats(pid)?
+    let rstats: fpwb.analysis.ReqStats = derived.lookup(rq.unique_id.clone()) ??
+        fpwb.analysis.ReqStats {
+            verdict: "no-alerts", total: 0, tp: 0, fp: 0, unreviewed: 0 }
+    // known payload verdict patterns touching this request (the relate hints)
+    let vals: Set<str> = Set.new<str>()
+    for a in ev.score_breakdown {
+        if a.full_value is .Some(fv) {
+            vals.insert(fv.clone())
+        }
+        if a.matched_value is .Some(mv) {
+            vals.insert(mv.clone())
+        }
+    }
+    for p in ev.params {
+        for vv in p.values {
+            vals.insert(vv.clone())
+        }
+    }
+    let pv: Map<str, fpwb.db.Verdict> = Map.new<str, fpwb.db.Verdict>()
+    for vd in fpwb.db.verdicts(pid)? {
+        if vd.kind == "payload" {
+            let vval: Option<str> = vd.value.clone()
+            let vv: str = vval ?? ""
+            if vals.contains(vv.clone()) {
+                pv.insert(vv, vd.clone())
+            }
+        }
+    }
+    let uri_pat: str = fpwb.analysis.uri_pattern(rq.uri.clone())
+    ReqView {
+        req: rq.clone(),
+        ev: ev,
+        sibs: sibs,
+        sig_rule: sig_rule,
+        sig_target: sig_target.clone(),
+        sig_value: sig_value.clone(),
+        pv: pv,
+        rstats: rstats,
+        uri_pat: uri_pat,
+        ls: fpwb.analysis.label_summary(pid)?,
+    }
+}
+
+/// The old bookmark for the raw request table: Explore owns it now.
+fn handle_requests_redirect(req: http.Request, pid: i64) -> http.Response {
+    let q: str = std.bytes.to_str(req.query()) ?? ""
+    let target: str = if q == "" {
+        "/p/${pid}/explore?view=requests"
+    } else {
+        "/p/${pid}/explore?view=requests&${q}"
+    }
+    http.Response.status(302u16).with_added_header("Location", target)
+}
+
+/// One request's workbench page.
+fn handle_request_detail(req: http.Request, pid: i64, uid: str) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    let rq: Option<fpwb.db.RequestRow> = fpwb.db.get_request(pid, uid.clone())?
+    if rq is .None {
+        return error_page(404u16,
+            "Unknown request id “${uid}” in project ${pid}.",
+            .Some(pid), "", "/p/${pid}/explore?view=requests",
+            "Back to all requests", "error")
+    }
+    let sig_rule: i64 = qp_int(req, "sig_rule", 0)
+    let sig_target: str = qp(req, "sig_target")
+    let sig_value: str = qp(req, "sig_value")
+    let v: ReqView = request_view(pid, rq ?? fpwb.db.RequestRow {
+        id: 0, project_id: pid, unique_id: uid.clone(), client_ip: .None,
+        ts: .None, method: .None, uri: .None, protocol: .None,
+        status: .None, referer: .None, user_agent: .None,
+        content_type: .None, score_in: .None, score_out: .None },
+        sig_rule, sig_target, sig_value)?
+    let ls: fpwb.analysis.LabelSummary = v.ls.clone()
+    let c: html.Buffer = html.Buffer.with_capacity(8192)
+    push_request_content(mut c, pid, v, false)
+    let project: Option<fpwb.db.ProjectRow> = fpwb.db.get_project(pid)?
+    let p: fpwb.db.ProjectRow = project ?? fpwb.db.ProjectRow {
+        id: 0, name: "", created_at: "", format: .None }
+    html_ok("Request ${uid} — ${p.name}", .Some(pid), p.name.clone(), "",
+        .Some(ls), c.to_str())
+}
+/// HTMX: re-render in place (with the nav counters out of band);
+/// otherwise redirect back, preserving the signature context
+/// (Python _request_respond).
+fn request_respond(req: http.Request, pid: i64, uid: str, sig_rule: i64,
+                   sig_target: str, sig_value: str) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    if is_htmx(req) {
+        let rq: Option<fpwb.db.RequestRow> = fpwb.db.get_request(pid, uid.clone())?
+        if rq is .None {
+            return http.Response.text(404u16, "Unknown request id")
+        }
+        let v: ReqView = request_view(pid, rq ?? fpwb.db.RequestRow {
+            id: 0, project_id: pid, unique_id: uid.clone(), client_ip: .None,
+            ts: .None, method: .None, uri: .None, protocol: .None,
+            status: .None, referer: .None, user_agent: .None,
+            content_type: .None, score_in: .None, score_out: .None },
+            sig_rule, sig_target, sig_value)?
+        let c: html.Buffer = html.Buffer.with_capacity(8192)
+        push_request_content(mut c, pid, v, true)
+        return http.Response.html(200u16, html.Html.raw_trusted(c.to_str()))
+    }
+    let fallback: str = "/p/${pid}/req/${uid}"
+    if sig_rule > 0 && sig_target != "" {
+        let enc_t: str = url_enc(sig_target.clone())
+        let enc_v: str = url_enc(sig_value.clone())
+        let fallback: str = "/p/${pid}/req/${uid}?sig_rule=${sig_rule}&sig_target=${enc_t}&sig_value=${enc_v}"
+        return redirect(req.header("referer") ?? fallback)
+    }
+    redirect(req.header("referer") ?? fallback)
+}
+
+/// Signature-scoped labeling: fill or clear the matching alerts of ONE
+/// signature (rule, target, value) on this request and its same-signature
+/// siblings (Python label_request).
+fn handle_label_request(req: http.Request, pid: i64, uid: str) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    let pairs: Vec<(str, str)> = form_of(req)
+    let label: str = q1(pairs.clone(), "label")
+    let note: str = q1(pairs.clone(), "note")
+    let preview: bool = q1(pairs.clone(), "preview") == "true"
+    let sig_rule: i64 = std.num.parse_i64(q1(pairs.clone(), "sig_rule")) catch { _ => 0 }
+    let sig_target: str = q1(pairs.clone(), "sig_target")
+    let sig_value: str = q1(pairs.clone(), "sig_value")
+    // the gate every labeling POST passes (Python _label_or_error)
+    if label == "" {
+        return action_error(req, "Choose a verdict first — false positive, true positive, or clear.", 400u16, .Some(pid))
+    }
+    if fpwb.db.get_request(pid, uid.clone())? is .None {
+        return action_error(req, "Unknown request id", 404u16, .Some(pid))
+    }
+    let lab: Option<str> = if label == "unreviewed" || label == "none" {
+        .None
+    } else {
+        .Some(label.clone())
+    }
+    if lab is .Some(l) {
+        if l != "false-positive" && l != "true-positive" {
+            return action_error(req, "Unknown verdict: ${label}", 400u16, .Some(pid))
+        }
+    }
+    let source: Option<str> = signature_source(pid, uid.clone(), sig_rule, sig_target.clone(), sig_value.clone())?
+    if source is .None {
+        return action_error(req, "No signature selected — this action judges one signature (rule, target, value), never the whole request. Use a match group's Target link in the score breakdown to scope the signature, or label a single match group with the row's own form.", 400u16, .Some(pid))
+    }
+    if preview {
+        // UX plan 1.4: blast radius first, from the apply path's own
+        // selection; nothing is recorded or labeled
+        let alerts: Vec<fpwb.db.Alert> = signature_action_selection(
+            pid, uid.clone(), sig_rule, sig_target.clone(), sig_value.clone(),
+            lab.clone(), source ?? "")?
+        return preview_response(req, alerts, lab, .Some(pid))
+    }
+    if lab is .Some(_) {
+        if note.trim() == "" {
+            return action_error(req, "A justification is required for pattern and broad verdicts — it is the audit trail for every alert this action labels.", 400u16, .Some(pid))
+        }
+    }
+    let note_v: Option<str> = if note == "" { .None } else { .Some(note) }
+    propagate_signature_label(pid, uid.clone(), sig_rule, sig_target.clone(),
+        sig_value.clone(), lab, note_v, source ?? "")?
+    request_respond(req, pid, uid, sig_rule, sig_target, sig_value)?
+}
+
+/// Per-match-group verdict: label only this (rule, target, value) alert
+/// group on this request (Python label_alert_group_route).
+fn handle_label_group(req: http.Request, pid: i64, uid: str) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    let pairs: Vec<(str, str)> = form_of(req)
+    let label: str = q1(pairs.clone(), "label")
+    let note: str = q1(pairs.clone(), "note")
+    let rule_id: i64 = std.num.parse_i64(q1(pairs.clone(), "rule_id")) catch { _ => 0 }
+    let target: str = q1(pairs.clone(), "target")
+    let matched_value: str = q1(pairs.clone(), "matched_value")
+    let full_value: str = q1(pairs.clone(), "full_value")
+    if label == "" {
+        return action_error(req, "Choose a verdict first — false positive, true positive, or clear.", 400u16, .Some(pid))
+    }
+    if fpwb.db.get_request(pid, uid.clone())? is .None {
+        return action_error(req, "Unknown request id", 404u16, .Some(pid))
+    }
+    let lab: Option<str> = if label == "unreviewed" || label == "none" {
+        .None
+    } else {
+        .Some(label.clone())
+    }
+    if lab is .Some(l) {
+        if l != "false-positive" && l != "true-positive" {
+            return action_error(req, "Unknown verdict: ${label}", 400u16, .Some(pid))
+        }
+    }
+    let mv: Option<str> = if matched_value == "" || matched_value == "None" {
+        .None
+    } else {
+        .Some(matched_value)
+    }
+    let fv: Option<str> = if full_value == "" || full_value == "None" {
+        .None
+    } else {
+        .Some(full_value)
+    }
+    let note_v: Option<str> = if note == "" { .None } else { .Some(note) }
+    fpwb.db.label_alert_group(pid, uid.clone(), rule_id, target.clone(), mv, fv, lab, note_v)?
+    let sig_value: str = if fv is .Some(x) {
+        x.clone()
+    } else {
+        if mv is .Some(y) {
+            y.clone()
+        } else {
+            ""
+        }
+    }
+    request_respond(req, pid, uid, rule_id, target, sig_value)?
 }
