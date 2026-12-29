@@ -533,6 +533,7 @@ pub fn routes() -> Vec<http.Endpoint> {
         http.post_route("/projects/demo"),
         http.post_route("/p/{pid}/delete"),
         http.get_route("/static/{path}"),
+        http.get_route("/p/{pid}"),
     ]
 }
 
@@ -555,6 +556,12 @@ fn dispatch(req: http.Request) -> http.Response
                 std.sys.IoError { .. } => http.Response.status(404u16),
                 std.Malformed { .. } => http.Response.status(404u16),
             }
+        }
+        6u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? {
+                return error_page(404u16, "Unknown project.", .None, "", "/", "Back to the project list", "error")
+            }
+            try { handle_worklist(req, pid)? } catch { _ => internal_error() }
         }
         _ => http.Response.status(404u16),
     }
@@ -611,4 +618,631 @@ pub fn main() -> u8 {
         }
         code
     }
+}
+
+// ------------------------------------------------- query string helpers
+
+/// One query parameter, or "" (the first value on repeated keys).
+fn qp(req: http.Request, key: str) -> str {
+    let q: str = std.bytes.to_str(req.query()) ?? ""
+    try { std.url.query_param(q, key)? } catch { _ => "" }
+}
+
+/// A query parameter as i64, or the default.
+fn qp_int(req: http.Request, key: str, dflt: i64) -> i64 {
+    let raw: str = qp(req, key)
+    if raw.is_empty() {
+        return dflt
+    }
+    std.num.parse_i64(raw) catch { _ => dflt }
+}
+
+/// s truncated to n bytes (Python msg[:70]).
+fn trunc(s: str, n: u64) -> str {
+    if s.len() <= n {
+        return s.clone()
+    }
+    s[..n].clone()
+}
+
+/// The count of one label in a HotspotRow's label list.
+fn label_count(labels: Vec<(str, u64)>, name: str) -> u64 {
+    for pair in labels {
+        if pair.0 == name {
+            return pair.1
+        }
+    }
+    0u64
+}
+
+/// "12.3" — tenths of a percent, integer arithmetic (Python
+/// '%.1f' of 100*a/b).
+fn pct_str(part: i64, total: i64) -> str {
+    if total <= 0 {
+        return "0.0"
+    }
+    let t: i64 = (1000 * part) / total
+    "${fpwb.parsers.floor_div(t, 10)}.${if t < 0 { 0 - t } else { t } % 10}"
+}
+
+// ------------------------------------------------------------- worklist
+
+/// The alert icon (mirrors app/templates/_icons.html so the markup
+/// matches the Python oracle).
+fn icon_alert(mut c: html.Buffer) {
+    c.raw_trusted("<svg class=\"ic\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"m21.73 18-8-14a2 2 2 0 0 0-3.46 0l-8 14A2 2 0 0 0 4 20h16a2 2 0 0 0 1.73-2Z\"/><path d=\"M12 9v4\"/><path d=\"M12 17h.01\"/></svg>")
+}
+
+/// A glossary tooltip term (mirrors app/templates/_glossary.html).
+fn push_term(mut c: html.Buffer, key: str) {
+    let def: str = if key == "mass" {
+        "the total points of the alerts — each alert adds its points to its request's anomaly score"
+    } else {
+        if key == "blind spot" {
+            "blocked by the WAF, but nobody has judged why yet"
+        } else {
+            if key == "tuning candidate" {
+                "a rule carrying confirmed false-positive mass — worth scoping an exclusion"
+            } else {
+                ""
+            }
+        }
+    }
+    c.raw_trusted("<dfn class=\"term\" tabindex=\"0\">")
+    c.text(key)
+    c.raw_trusted("<span class=\"term-def\">")
+    c.text(def)
+    c.raw_trusted("</span></dfn>")
+}
+
+/// By-rule worklist order: rules with unreviewed alerts first
+/// (heaviest unreviewed mass — the owed judgment), then confirmed-FP
+/// rules (tuning candidates), then the fully judged rest.
+fn worklist_rank_key(c: fpwb.analysis.Cluster) -> (i64, i64, i64) {
+    if c.n_unreviewed > 0u64 {
+        return (0, 0 - c.mass_unreviewed, 0 - c.mass)
+    }
+    if c.n_fp > 0u64 {
+        return (1, 0 - c.mass_fp, 0 - c.mass)
+    }
+    (2, 0 - c.mass, 0 - c.n.to_i64())
+}
+
+/// GET /p/{pid} — the project home: one queue answering 'what needs
+/// my judgment next?' — by rule or by endpoint, with the endpoints
+/// lens' status chips as a server-side filter.
+fn handle_worklist(req: http.Request, pid: i64) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    let lens: str = qp(req, "lens")
+    if lens != "rules" && lens != "endpoints" {
+        // a mistyped/bookmarked lens falls back to the default queue
+        return http.Response.status(302u16).with_added_header("Location", "/p/${pid}")
+    }
+    let project: Option<fpwb.db.ProjectRow> = fpwb.db.get_project(pid)?
+    if project is .None {
+        return error_page(404u16, "Unknown project ${pid}.",
+            .None, "", "/", "Back to the project list", "error")
+    }
+    let p: fpwb.db.ProjectRow = project ?? fpwb.db.ProjectRow {
+        id: 0, name: "", created_at: "", format: .None }
+    let threshold: i64 = qp_int(req, "threshold", 5)
+    let show: str = qp(req, "show")
+    let verify: fpwb.db.IngestStats = fpwb.db.ingest_stats(pid)?
+    let summary: fpwb.analysis.WorklistSummary =
+        fpwb.analysis.worklist_summary(pid, threshold)?
+    let c: html.Buffer = html.Buffer.with_capacity(8192)
+    c.raw_trusted("<h1>Worklist <span class=\"small\">what needs your judgment next</span></h1>")
+    if verify.mismatches > 0 {
+        c.raw_trusted("<div class=\"warn\"><b>Warning:</b> ")
+        c.text(fpwb.analysis.comma_i64(verify.mismatches))
+        c.raw_trusted(" of ")
+        c.text(fpwb.analysis.comma_i64(verify.checked))
+        c.raw_trusted(" requests do not reconstruct from their alerts. Analysis may be unreliable — check the log format (see <a href=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/overview\">Overview</a>).</div>")
+    }
+    c.raw_trusted("<div class=\"grid\">")
+    push_stat(mut c, fpwb.analysis.comma_i64(summary.unreviewed_alerts.to_i64()),
+        "Alerts awaiting judgment",
+        "${fpwb.analysis.comma_i64(summary.unreviewed_mass)} score points")
+    push_stat(mut c, fpwb.analysis.comma_i64(summary.blind_spot_requests.to_i64()),
+        "Blind spots", "blocked at ${threshold}, still unjudged")
+    push_stat(mut c, fpwb.analysis.comma_i64(summary.fp_alerts.to_i64()),
+        "Confirmed clean", "${fpwb.analysis.comma_i64(summary.fp_mass)} pts — tuning candidates")
+    push_stat(mut c, fpwb.analysis.comma_i64(summary.tp_alerts.to_i64()),
+        "True positive", "")
+    c.raw_trusted("</div>")
+    c.raw_trusted("<div class=\"filterbar card\"><span class=\"small\"><b>Lens</b> — the same queue, grouped two ways:</span>")
+    c.raw_trusted("<a class=\"btn")
+    if lens != "rules" {
+        c.raw_trusted(" btn-ghost")
+    }
+    c.raw_trusted("\" href=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("?lens=rules&amp;threshold=${threshold}\">By rule</a>")
+    c.raw_trusted("<a class=\"btn")
+    if lens != "endpoints" {
+        c.raw_trusted(" btn-ghost")
+    }
+    c.raw_trusted("\" href=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("?lens=endpoints&amp;threshold=${threshold}\">By endpoint</a></div>")
+    if lens == "rules" {
+        push_worklist_rules(mut c, pid, threshold)?
+    } else {
+        push_worklist_endpoints(mut c, pid, threshold, show, qp(req, "status"))?
+    }
+    html_ok("Worklist — ${p.name}", .Some(pid), p.name.clone(), "worklist", c.to_str())
+}
+
+/// One stat card of the summary grid.
+fn push_stat(mut c: html.Buffer, num: str, lbl: str, sub: str) {
+    c.raw_trusted("<div class=\"stat\"><div class=\"num\">")
+    c.text(num)
+    c.raw_trusted("</div><div class=\"lbl\">")
+    c.text(lbl)
+    c.raw_trusted("</div><div class=\"sub\">")
+    c.text(sub)
+    c.raw_trusted("</div></div>")
+}
+
+/// The rules lens: one cluster per rule, owed judgment first.
+fn push_worklist_rules(mut c: html.Buffer, pid: i64, threshold: i64)
+    needs { sql.Db } fails { sql.Error } {
+    let cs: Vec<fpwb.analysis.Cluster> = fpwb.analysis.clusters(pid)?
+    cs.sort_by { a, b =>
+        let ka: (i64, i64, i64) = worklist_rank_key(a)
+        let kb: (i64, i64, i64) = worklist_rank_key(b)
+        if ka.0 < kb.0 { std.Ordering.Less } else if ka.0 > kb.0 { std.Ordering.Greater } else {
+            if ka.1 < kb.1 { std.Ordering.Less } else if ka.1 > kb.1 { std.Ordering.Greater } else {
+                if ka.2 < kb.2 { std.Ordering.Less } else if ka.2 > kb.2 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    // tuning candidates: rules carrying confirmed-FP mass
+    let ranked: Vec<(i64, fpwb.analysis.Cluster)> = Vec.new<(i64, fpwb.analysis.Cluster)>()
+    for cl in cs {
+        if cl.n_fp > 0u64 {
+            ranked.push((0 - cl.mass_fp, cl.clone()))
+        }
+    }
+    ranked.sort_by { x, y =>
+        if x.0 < y.0 { std.Ordering.Less } else if x.0 > y.0 { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    c.raw_trusted("<h2>By rule <span class=\"small\">one cluster per rule — owed judgment first, then tuning candidates</span></h2>")
+    if ranked.len() > 0u64 {
+        c.raw_trusted("<p class=\"small\"><b>")
+    push_term(mut c, "tuning candidate")
+    c.raw_trusted("s</b> — rules carrying confirmed-false-positive ")
+    push_term(mut c, "mass")
+    c.raw_trusted(": ")
+        let lim: u64 = if ranked.len() < 5u64 { ranked.len() } else { 5u64 }
+        loop (i: u64 = 0) {
+            if i >= lim {
+                break
+            }
+            let e: (i64, fpwb.analysis.Cluster) = ranked[i]
+            c.raw_trusted("<a href=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/cluster/")
+            c.text("${e.1.rule_id}")
+            c.raw_trusted("\"><b>")
+            c.text("${e.1.rule_id}")
+            c.raw_trusted("</b></a> <span class=\"small\">(")
+            c.text(fpwb.analysis.pc(e.1.n_fp.to_i64(), "false-positive alert", .None))
+            c.raw_trusted(", ")
+            c.text(fpwb.analysis.comma_i64(e.1.mass_fp))
+            c.raw_trusted(" pts)")
+            if i + 1u64 < lim {
+                c.raw_trusted(", ")
+            }
+            continue(i + 1u64)
+        }
+        c.raw_trusted(". Open a cluster to hunt its evidence and scope the exclusion as narrowly as possible.</p>")
+    }
+    let total_mass: i64 = {
+        let t: i64 = 0
+        for cl in cs {
+            t += cl.mass
+        }
+        t
+    }
+    c.raw_trusted("<div class=\"table-scroll\"><table><thead><tr><th>Rule</th><th>Message</th><th class=\"num\">PL</th><th>Class</th><th class=\"num\">Alerts</th><th class=\"num\">")
+    push_term(mut c, "mass")
+    c.raw_trusted("</th><th class=\"num\">Mass %</th><th class=\"num\">Requests</th><th class=\"num\">URIs</th><th class=\"num\">Targets</th><th>Judgments (FP / TP / open)</th><th>Why next</th></tr></thead><tbody>")
+    for cl in cs {
+        c.raw_trusted("<tr><td><a href=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/cluster/")
+        c.text("${cl.rule_id}")
+        c.raw_trusted("\"><b>")
+        c.text("${cl.rule_id}")
+        c.raw_trusted("</b></a></td><td><a href=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/cluster/")
+        c.text("${cl.rule_id}")
+        c.raw_trusted("\" title=\"")
+        c.text(cl.msg.clone())
+        c.raw_trusted("\">")
+        c.text(trunc(cl.msg.clone(), 70))
+        c.raw_trusted("</a></td><td class=\"num\">")
+        if cl.pl is .Some(plv) {
+            c.raw_trusted("<span class=\"badge pl\">PL")
+            c.text("${plv}")
+            c.raw_trusted("</span>")
+        }
+        c.raw_trusted("</td><td class=\"mono\">")
+        c.text((cl.attack_class ?? "").clone())
+        c.raw_trusted("</td><td class=\"num\">")
+        c.text(fpwb.analysis.comma_i64(cl.n.to_i64()))
+        c.raw_trusted("</td><td class=\"num\">")
+        c.text(fpwb.analysis.comma_i64(cl.mass))
+        c.raw_trusted("</td><td class=\"num\">")
+        c.text(pct_str(cl.mass, total_mass))
+        c.raw_trusted("%</td><td class=\"num\">")
+        c.text(fpwb.analysis.comma_i64(cl.reqs.to_i64()))
+        c.raw_trusted("</td><td class=\"num\">")
+        c.text(fpwb.analysis.comma_i64(cl.n_uris.to_i64()))
+        c.raw_trusted("</td><td class=\"num\">")
+        c.text(fpwb.analysis.comma_i64(cl.n_targets.to_i64()))
+        c.raw_trusted("</td><td><span class=\"badge l-fp\">")
+        c.text(fpwb.analysis.comma_i64(cl.n_fp.to_i64()))
+        c.raw_trusted("</span>")
+        if cl.n_tp > 0u64 {
+            c.raw_trusted(" <span class=\"badge l-tp\">")
+            c.text(fpwb.analysis.comma_i64(cl.n_tp.to_i64()))
+            c.raw_trusted("</span>")
+        }
+        c.raw_trusted(" <span class=\"badge l-unrev\">")
+        c.text(fpwb.analysis.comma_i64(cl.n_unreviewed.to_i64()))
+        c.raw_trusted("</span></td><td class=\"small\">")
+        if cl.n_unreviewed > 0u64 {
+            c.text(fpwb.analysis.comma_i64(cl.mass_unreviewed))
+            c.raw_trusted(" pts unreviewed — judgment owed")
+        } else {
+            if cl.n_fp > 0u64 {
+                c.text(fpwb.analysis.comma_i64(cl.mass_fp))
+                c.raw_trusted(" pts confirmed FP — tuning candidate")
+            } else {
+                c.raw_trusted("fully judged")
+            }
+        }
+        c.raw_trusted("</td></tr>")
+    }
+    c.raw_trusted("</tbody></table></div>")
+}
+
+/// The endpoints lens: (endpoint, target) tuples, blind spots first,
+/// with the server-side status chips.
+fn push_worklist_endpoints(mut c: html.Buffer, pid: i64, threshold: i64,
+                           show: str, status_in: str)
+    needs { sql.Db } fails { sql.Error } {
+    let all_rows: Vec<fpwb.analysis.HotspotRow> = fpwb.analysis.hotspots(pid, threshold)?
+    let n_blind: u64 = 0
+    let n_open: u64 = 0
+    let n_done: u64 = 0
+    for r in all_rows {
+        if r.blocked_unrev > 0u64 {
+            n_blind += 1u64
+        }
+        if r.n_unrev > 0u64 {
+            n_open += 1u64
+        } else {
+            n_done += 1u64
+        }
+    }
+    let status: str = if status_in == "blind" || status_in == "open" || status_in == "done" {
+        status_in
+    } else {
+        "all"
+    }
+    let rows: Vec<fpwb.analysis.HotspotRow> = Vec.new<fpwb.analysis.HotspotRow>()
+    for r in all_rows {
+        let keep: bool = if status == "blind" {
+            r.blocked_unrev > 0u64
+        } else {
+            if status == "open" {
+                r.n_unrev > 0u64
+            } else {
+                if status == "done" {
+                    r.n_unrev == 0u64
+                } else {
+                    true
+                }
+            }
+        }
+        if keep {
+            rows.push(r.clone())
+        }
+    }
+    let gaps: Vec<fpwb.analysis.CoverageGap> = fpwb.analysis.coverage_gaps(pid)?
+    c.raw_trusted("<h2>By endpoint <span class=\"small\">(endpoint, target) tuples by CRS alert mass — blind spots first</span></h2>")
+    for g in gaps {
+        if g.tp_alerts > 0u64 {
+            c.raw_trusted("<div class=\"warn\"><b>")
+            icon_alert(mut c)
+            c.raw_trusted(" Your own rule covers what looks like a real attack.</b> On <span class=\"mono\">")
+            c.text(g.endpoint.clone())
+            c.raw_trusted("</span>, your custom rule fires on requests carrying <b>")
+            c.text(fpwb.analysis.pc(g.tp_alerts.to_i64(), "TP-labeled CRS alert", .None))
+            c.raw_trusted("</b> — if that rule excludes anything, it is a live blind spot. See <a href=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/coverage\">Coverage</a>.</div>")
+        }
+    }
+    if n_blind > 0u64 {
+        c.raw_trusted("<div class=\"warn\"><b>")
+        icon_alert(mut c)
+        c.raw_trusted(" ")
+        c.text(fpwb.analysis.pc(n_blind.to_i64(), "blind-spot tuple", .None))
+        c.raw_trusted("</b> — blocked by the WAF, not yet reviewed. The queue below starts there; each row's first link jumps to its evidence.</div>")
+    }
+    c.raw_trusted("<p class=\"small\">The worklist: tuples whose requests were <b>blocked by the WAF while still unreviewed</b> sort first (")
+    push_term(mut c, "blind spot")
+    c.raw_trusted("s), then tuples with unreviewed ")
+    push_term(mut c, "mass")
+    c.raw_trusted(", heaviest first. A tuple that is <b>fully judged</b> is <b>ok</b> — your judgments already cover it, so it needs no custom-rule coverage and sorts last. <b>Covered</b> means one of your own 900-series rules already fires on that endpoint (see <a href=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("/coverage\">Coverage</a>) — for tuples still generating unjudged mass, coverage is what would silence them in the WAF conf.</p>")
+    c.raw_trusted("<p class=\"small\"><b>Queue:</b> ")
+    push_chip(mut c, pid, "all", "all ${fpwb.analysis.comma_i64(all_rows.len().to_i64())}", status, threshold, show)
+    c.raw_trusted(" · ")
+    push_chip(mut c, pid, "blind", "blind spots ${fpwb.analysis.comma_i64(n_blind.to_i64())}", status, threshold, show)
+    c.raw_trusted(" · ")
+    push_chip(mut c, pid, "open", "needs judgment ${fpwb.analysis.comma_i64(n_open.to_i64())}", status, threshold, show)
+    c.raw_trusted(" · ")
+    push_chip(mut c, pid, "done", "done ${fpwb.analysis.comma_i64(n_done.to_i64())}", status, threshold, show)
+    c.raw_trusted("</p>")
+    c.raw_trusted("<div class=\"card\"><div class=\"table-scroll\"><table><thead><tr><th class=\"num\">#</th><th>What to do</th><th>Endpoint × target</th><th>Matched payload</th><th>Judgment progress</th><th class=\"num\">Traffic</th><th class=\"num\">Mass</th><th>Rules</th><th>Coverage</th></tr></thead><tbody>")
+    let lim: u64 = if show == "all" {
+        rows.len()
+    } else {
+        if rows.len() < 40u64 { rows.len() } else { 40u64 }
+    }
+    loop (i: u64 = 0) {
+        if i >= lim {
+            break
+        }
+        let r: fpwb.analysis.HotspotRow = rows.get_cloned(i) ?? break
+        push_hotspot_row(mut c, pid, i + 1u64, r)
+        continue(i + 1u64)
+    }
+    c.raw_trusted("</tbody></table></div>")
+    if rows.len() > 40u64 && show != "all" {
+        c.raw_trusted("<p class=\"small\">+ ")
+        c.text(fpwb.analysis.comma_i64((rows.len() - 40u64).to_i64()))
+        c.raw_trusted(" lighter tuples not shown — <a href=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("?lens=endpoints&amp;show=all&amp;threshold=${threshold}\">show all ")
+        c.text(fpwb.analysis.comma_i64(rows.len().to_i64()))
+        c.raw_trusted("</a></p>")
+    }
+    c.raw_trusted("</div>")
+}
+
+/// One status chip of the endpoints-lens queue (a server-side
+/// filter link, bold for the active one).
+fn push_chip(mut c: html.Buffer, pid: i64, chip: str, label: str,
+             status: str, threshold: i64, show: str) {
+    let href: str = if chip == "all" {
+        if show == "all" {
+            "/p/${pid}?lens=endpoints&threshold=${threshold}&show=all"
+        } else {
+            "/p/${pid}?lens=endpoints&threshold=${threshold}"
+        }
+    } else {
+        if show == "all" {
+            "/p/${pid}?lens=endpoints&status=${chip}&threshold=${threshold}&show=all"
+        } else {
+            "/p/${pid}?lens=endpoints&status=${chip}&threshold=${threshold}"
+        }
+    }
+    c.raw_trusted("<a href=\"")
+    c.text(href)
+    c.raw_trusted("\">")
+    if status == chip {
+        c.raw_trusted("<b>")
+    }
+    if chip == "blind" {
+        icon_alert(mut c)
+        c.raw_trusted(" ")
+    }
+    c.text(label)
+    if status == chip {
+        c.raw_trusted("</b>")
+    }
+    c.raw_trusted("</a>")
+}
+
+/// One hotspot row of the endpoints lens (the worklist's own
+/// queue): the what-to-do badge, the tuple, its payloads, the
+/// judgment progress bar, traffic, mass, rules, and coverage.
+fn push_hotspot_row(mut c: html.Buffer, pid: i64, idx: u64,
+                    r: fpwb.analysis.HotspotRow) {
+    let first_rule: i64 = if r.rules.len() > 0u64 {
+        (r.rules.get_cloned(0) ?? (0, 0)).0
+    } else {
+        0
+    }
+    let combo: str = "/p/${pid}/cluster/${first_rule}/combo?uri=${r.uri}&amp;target=${r.target}"
+    let nfp: u64 = label_count(r.labels.clone(), "false-positive")
+    let ntp: u64 = label_count(r.labels.clone(), "true-positive")
+    let nun: u64 = label_count(r.labels.clone(), "unreviewed")
+    c.raw_trusted("<tr><td class=\"num small\">")
+    c.text("${idx}")
+    c.raw_trusted("</td><td>")
+    if r.blocked_unrev > 0u64 {
+        c.raw_trusted("<a class=\"badge l-blocked\" href=\"")
+        c.text(combo)
+        c.raw_trusted("\" title=\"Blocked by the WAF with unreviewed CRS alerts — review the evidence in the drill-down\">review ")
+        c.text(fpwb.analysis.comma_i64(r.blocked_unrev.to_i64()))
+        c.raw_trusted(" blocked</a>")
+    } else {
+        if r.n_unrev > 0u64 {
+            c.raw_trusted("<a class=\"badge l-unrev\" href=\"")
+            c.text(combo)
+            c.raw_trusted("\" title=\"")
+            c.text(fpwb.analysis.pc(r.n_unrev.to_i64(), "alert", .None))
+            c.raw_trusted(" not yet judged — the drill-down is where the labeling lives\">judge ")
+            c.text(fpwb.analysis.comma_i64(r.n_unrev.to_i64()))
+            c.raw_trusted(" open</a>")
+        } else {
+            if r.blocked_tp {
+                c.raw_trusted("<span class=\"badge v-green\" title=\"Blocked and judged true-positive — the WAF stopped a real attack, normal behavior\">WAF stopped real attacks — done</span>")
+            } else {
+                c.raw_trusted("<span class=\"badge v-green\" title=\"Fully judged — your judgments already carry it\">done</span>")
+            }
+        }
+    }
+    c.raw_trusted("</td><td class=\"mono\"><a href=\"")
+    c.text(combo)
+    c.raw_trusted("\" data-pv-kind=\"uri\" data-pv-value=\"")
+    c.text(r.uri.clone())
+    c.raw_trusted("\" data-pv-href=\"")
+    c.text(combo)
+    c.raw_trusted("\" data-pv-label=\"Drill into this combo\" title=\"Click for the pivot menu (correlate this endpoint)\">")
+    c.text(r.uri.clone())
+    c.raw_trusted("</a><br>")
+    if r.target.is_empty() {
+        c.raw_trusted("<span class=\"small\"><i>(no variable)</i></span>")
+    } else {
+        c.raw_trusted("<span class=\"small\">")
+        c.text(r.target.clone())
+        c.raw_trusted("</span>")
+    }
+    c.raw_trusted("</td><td class=\"mono small\">")
+    if r.top_values.len() == 0u64 {
+        c.raw_trusted("<i>no payload captured</i>")
+    } else {
+        loop (i: u64 = 0) {
+            if i >= r.top_values.len() {
+                break
+            }
+            let v: str = r.top_values[i].0.clone()
+            let n: i64 = r.top_values[i].1
+            if i > 0u64 {
+                c.raw_trusted("<br>")
+            }
+            c.raw_trusted("<span data-pv-kind=\"value\" data-pv-value=\"")
+            c.text(v)
+            c.raw_trusted("\" title=\"Click for the pivot menu (explore / correlate / copy this payload)\">")
+            c.text(trunc(v, 60))
+            if v.len() > 60u64 {
+                c.raw_trusted("…")
+            }
+            c.raw_trusted(" <span class=\"badge cls\">×")
+            c.text("${n}")
+            c.raw_trusted("</span></span>")
+            continue(i + 1u64)
+        }
+    }
+    c.raw_trusted("</td><td>")
+    let total: i64 = if r.alerts > 0u64 { r.alerts.to_i64() } else { 1 }
+    c.raw_trusted("<div class=\"jp\" role=\"img\" aria-label=\"")
+    c.text(fpwb.analysis.comma_i64(r.alerts.to_i64()))
+    c.raw_trusted(" alerts: ")
+    c.text(fpwb.analysis.comma_i64(nfp.to_i64()))
+    c.raw_trusted(" false positive, ")
+    c.text(fpwb.analysis.comma_i64(ntp.to_i64()))
+    c.raw_trusted(" true positive, ")
+    c.text(fpwb.analysis.comma_i64(nun.to_i64()))
+    c.raw_trusted(" open\" title=\"")
+    c.text(fpwb.analysis.comma_i64(r.alerts.to_i64()))
+    c.raw_trusted(" alerts · FP ")
+    c.text(fpwb.analysis.comma_i64(nfp.to_i64()))
+    c.raw_trusted(" · TP ")
+    c.text(fpwb.analysis.comma_i64(ntp.to_i64()))
+    c.raw_trusted(" · open ")
+    c.text(fpwb.analysis.comma_i64(nun.to_i64()))
+    c.raw_trusted("\"><span class=\"jp-seg jp-fp\" style=\"width: ${pct_str(nfp.to_i64(), total)}%\"></span><span class=\"jp-seg jp-tp\" style=\"width: ${pct_str(ntp.to_i64(), total)}%\"></span><span class=\"jp-seg jp-open\" style=\"width: ${pct_str(nun.to_i64(), total)}%\"></span></div>")
+    c.raw_trusted("<span class=\"small\">")
+    if nfp > 0u64 {
+        c.raw_trusted("FP ")
+        c.text(fpwb.analysis.comma_i64(nfp.to_i64()))
+    }
+    if ntp > 0u64 {
+        if nfp > 0u64 {
+            c.raw_trusted(" · ")
+        }
+        c.raw_trusted("TP ")
+        c.text(fpwb.analysis.comma_i64(ntp.to_i64()))
+    }
+    if nun > 0u64 {
+        if nfp > 0u64 || ntp > 0u64 {
+            c.raw_trusted(" · ")
+        }
+        c.raw_trusted("open ")
+        c.text(fpwb.analysis.comma_i64(nun.to_i64()))
+    }
+    c.raw_trusted("</span></td><td class=\"num small\">")
+    c.text(fpwb.analysis.comma_i64(r.reqs.to_i64()))
+    c.raw_trusted(" reqs<br>")
+    if r.blocked > 0u64 {
+        if r.blocked_unrev > 0u64 {
+            c.raw_trusted("<span class=\"badge l-blocked\">")
+            c.text(fpwb.analysis.comma_i64(r.blocked.to_i64()))
+            c.raw_trusted(" blk (")
+            c.text(fpwb.analysis.comma_i64(r.blocked_unrev.to_i64()))
+            c.raw_trusted(" unrev)</span>")
+        } else {
+            c.text(fpwb.analysis.comma_i64(r.blocked.to_i64()))
+            c.raw_trusted(" blocked")
+        }
+    } else {
+        c.raw_trusted("0 blocked")
+    }
+    c.raw_trusted("</td><td class=\"num\">")
+    c.text(fpwb.analysis.comma_i64(r.mass))
+    c.raw_trusted("</td><td class=\"small\">")
+    let rlim: u64 = if r.rules.len() < 6u64 { r.rules.len() } else { 6u64 }
+    loop (i: u64 = 0) {
+        if i >= rlim {
+            break
+        }
+        let rid: i64 = r.rules[i].0
+        let n: i64 = r.rules[i].1
+        if i > 0u64 {
+            c.raw_trusted(", ")
+        }
+        c.raw_trusted("<a href=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/cluster/")
+        c.text("${rid}")
+        c.raw_trusted("\">")
+        c.text("${rid}")
+        c.raw_trusted("</a>")
+        if n > 1 {
+            c.raw_trusted(" <span class=\"badge pl\">×")
+            c.text("${n}")
+            c.raw_trusted("</span>")
+        }
+        continue(i + 1u64)
+    }
+    if r.rules.len() > 6u64 {
+        c.raw_trusted(" +")
+        c.text("${r.rules.len() - 6u64}")
+        c.raw_trusted(" more")
+    }
+    c.raw_trusted("</td><td>")
+    if r.covered_by.len() > 0u64 {
+        c.raw_trusted("<span class=\"badge v-green\" title=\"Your rules ")
+        let joined: str = {
+            let parts: Vec<str> = Vec.new<str>()
+            for rid in r.covered_by {
+                parts.push("${rid}")
+            }
+            std.text.join(parts, ", ")
+        }
+        c.text(joined)
+        c.raw_trusted(" fire on this endpoint\">covered: ")
+        c.text(joined)
+        c.raw_trusted("</span>")
+    } else {
+        if r.full {
+            c.raw_trusted("<span class=\"small\" title=\"Fully judged already — coverage not needed\">—</span>")
+        } else {
+            c.raw_trusted("<span class=\"badge v-red\" title=\"No custom rule fires on this endpoint — new tuning would start here\">not covered</span>")
+        }
+    }
+    c.raw_trusted("</td></tr>")
 }
