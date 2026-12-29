@@ -679,3 +679,62 @@ test "judgments ledger, fill and withdraw, and the conf export serve" {
         assert body_text(j4).contains("Deleted verdicts")
     }
 }
+
+@timeout(ms: 180000)
+test "condition sandbox replays a pasted rule against the evidence" {
+    provide { std.sys.Host, sql.sqlite.Memory, WebApp, http.Call.Loopback } {
+        fpwb.db.init_db()?
+        let r1: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local.test/projects/demo"))?
+        let loc: str = r1.header("location") ?? ""
+        // GET: the paste form
+        let g: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/sandbox"))?
+        assert g.status == 200u16
+        let gt: str = body_text(g)
+        assert gt.contains("<h1>Condition sandbox")
+        assert gt.contains("Runtime-exclusion conf:")
+        assert gt.contains("Evaluate against the evidence")
+        // POST a runtime exclusion on a real demo endpoint: the report
+        let conf: str = "SecRule REQUEST_URI \"@beginsWith /drupal/index.php/search/node\" \"phase:1,nolog,pass,id:10002,ctl:ruleRemoveTargetByTag=attack-sqli;ARGS:keys\""
+        let enc_conf: str = url_enc(conf.clone())
+        let pq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/sandbox")
+            .with_bytes_body(std.bytes.of_str("conf=${enc_conf}&threshold=5"))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let pr: http.ClientResponse = http.Call.execute(pq)?
+        assert pr.status == 200u16
+        let pt: str = body_text(pr)
+        assert pt.contains("The paste as written")
+        assert pt.contains("REQUEST_URI @beginsWith /drupal/index.php/search/node")
+        assert pt.contains("matches")
+        assert pt.contains("silences")
+        assert pt.contains("Package audit")
+        assert pt.contains("narrow it")
+        // the pasted conf rides back in the textarea
+        assert pt.contains("@beginsWith /drupal/index.php/search/node")
+        // a construct the parser cannot prove it understands: 422, the
+        // line named, never a guess
+        let bad: str = "SecRule ARGS:x \"@streq 1\" \"id:1,phase:2,pass,nolog\""
+        let enc_bad: str = url_enc(bad.clone())
+        let bq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/sandbox")
+            .with_bytes_body(std.bytes.of_str("conf=${enc_bad}&threshold=5"))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let br: http.ClientResponse = http.Call.execute(bq)?
+        assert br.status == 422u16
+        let bt: str = body_text(br)
+        assert bt.contains("Cannot evaluate this conf")
+        assert bt.contains("ARGS")
+        assert bt.contains("line 1")
+        assert !bt.contains("The paste as written")
+        // an empty paste: the form alone, no report section
+        let eq2: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/sandbox")
+            .with_bytes_body(std.bytes.of_str("conf=&threshold=5"))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let er: http.ClientResponse = http.Call.execute(eq2)?
+        assert er.status == 200u16
+        let et: str = body_text(er)
+        assert et.contains("Runtime-exclusion conf:")
+        assert !et.contains("The paste as written")
+        // unknown project
+        let miss: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test/p/99/sandbox"))?
+        assert miss.status == 404u16
+    }
+}

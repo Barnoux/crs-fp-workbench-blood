@@ -587,6 +587,8 @@ pub fn routes() -> Vec<http.Endpoint> {
         http.post_route("/p/{pid}/verdicts/{vid}/delete"),
         http.post_route("/p/{pid}/judgments/{vid}/fill"),
         http.post_route("/p/{pid}/judgments/{vid}/undo"),
+        http.get_route("/p/{pid}/sandbox"),
+        http.post_route("/p/{pid}/sandbox"),
     ]
 }
 
@@ -775,6 +777,18 @@ fn dispatch(req: http.Request) -> http.Response
             let pid: i64 = id_param(req, 0u64) ?? 0
             let vid: i64 = id_param(req, 1u64) ?? 0
             try { handle_verdict_undo(req, pid, vid)? } catch { _ => internal_error() }
+        }
+        33u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? {
+                return error_page(404u16, "Unknown project.", .None, "", "/", "Go back", "error")
+            }
+            try { handle_sandbox_form(req, pid)? } catch { _ => internal_error() }
+        }
+        34u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? {
+                return error_page(404u16, "Unknown project.", .None, "", "/", "Go back", "error")
+            }
+            try { handle_sandbox_run(req, pid)? } catch { _ => internal_error() }
         }
         _ => http.Response.status(404u16),
     }
@@ -6544,4 +6558,260 @@ fn handle_verdict_undo(req: http.Request, pid: i64, vid: i64) -> http.Response
     let _n: i64 = fpwb.db.clear_verdict_labels(pid, vid)?
     fpwb.db.delete_verdict(pid, vid)?
     redirect(req.header("referer") ?? "/p/${pid}/judgments")
+}
+
+// ------------------------------------------------------------- sandbox
+// The condition sandbox (Python /p/{pid}/sandbox): replay a
+// hand-written runtime-exclusion SecRule against the ingested evidence
+// before deploying it.
+
+/// The sandbox's static part: intro, the v1 contract help, the paste
+/// form, and the error box (Python sandbox.html).
+fn push_sandbox_form(mut c: html.Buffer, pid: i64, threshold: i64,
+    conf: str, error: str) {
+    c.raw_trusted("<h1>Condition sandbox <span class=\"small\">test a rule before you deploy it</span></h1><p class=\"small\">Paste a hand-written runtime-exclusion <span class=\"mono\">SecRule</span> — or a whole package file — and the app replays it against this project's ingested evidence: what it would silence, what it would unblock at the threshold, and which blocked attack requests would slip through. The same cost grammar as the <a href=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("/judgments?lens=candidates\">exclusion candidates</a>, for conf the engineer writes by hand. The rule is never executed; it is evaluated against the evidence.</p>")
+    c.raw_trusted("<details class=\"help\"><summary>What the sandbox understands (v1)</summary><div class=\"measure\"><p>Conditions on <span class=\"mono\">REQUEST_URI</span>, <span class=\"mono\">REQUEST_FILENAME</span>, <span class=\"mono\">REQUEST_METHOD</span>, <span class=\"mono\">REQUEST_PROTOCOL</span> with <span class=\"mono\">@rx / @streq / @beginsWith / @endsWith / @contains / @unconditionalMatch</span>, chained stanzas, and the <span class=\"mono\">ruleRemoveById</span> (id or range), <span class=\"mono\">ruleRemoveTargetById</span>, <span class=\"mono\">ruleRemoveByTag</span> and <span class=\"mono\">ruleRemoveTargetByTag</span> ctl actions.</p><p>Anything else — ARGS or cookie conditions, counters, transformations other than <span class=\"mono\">t:none</span>, a non-negated <span class=\"mono\">SecRuleUpdateTarget*</span> spec (that ADDS a target) — is a hard error naming the line. The sandbox never guesses what a construct would do: a wrong number here would deploy a bad exclusion.</p><p><span class=\"mono\">SecMarker</span> lines are inert labels and <span class=\"mono\">skipAfter:LABEL</span> section gates evaluate faithfully: when a skip rule matches a request, the rules between it and the marker are switched off for that request — the WordPress plugin's front-end/wp-admin sectioning, replayed against your own traffic.</p><p>Startup-time exclusion directives — <span class=\"mono\">SecRuleRemoveById</span>, <span class=\"mono\">SecRuleRemoveByTag</span>, <span class=\"mono\">SecRuleUpdateTargetById</span> / <span class=\"mono\">SecRuleUpdateTargetByTag</span> with a negated target — evaluate as unconditional: they hit every request, which is exactly the blast radius the card shows.</p></div></details>")
+    c.raw_trusted("<div class=\"card\"><form method=\"post\" action=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("/sandbox\"><input type=\"hidden\" name=\"threshold\" value=\"")
+    c.text("${threshold}")
+    c.raw_trusted("\"><label class=\"small\" for=\"conf\">Runtime-exclusion conf:</label><br><textarea id=\"conf\" name=\"conf\" rows=\"8\" style=\"width:100%\" placeholder=\"SecRule REQUEST_FILENAME &quot;@endsWith /wp-login.php&quot; &#10;    &quot;id:9507100,phase:1,pass,nolog,&#10;    ctl:ruleRemoveTargetById=942431;ARGS:redirect_to&quot;\">")
+    c.text(conf.clone())
+    c.raw_trusted("</textarea> <button type=\"submit\">Evaluate against the evidence</button></form></div>")
+    if error != "" {
+        c.raw_trusted("<div class=\"warn\" role=\"alert\"><b>Cannot evaluate this conf.</b> <span class=\"mono\">")
+        c.text(error.clone())
+        c.raw_trusted("</span> Fix the named line — the sandbox evaluates only what it can prove it understands.</div>")
+    }
+}
+
+/// The report: the aggregate card, one cost card per pasted rule, and
+/// the package audit against the analyst's own labels (Python
+/// sandbox.html report section).
+fn push_sandbox_report(mut c: html.Buffer, pid: i64,
+    rep: fpwb.condition_eval.Report) {
+    if rep.cards.len() > 0u64 {
+        c.raw_trusted("<div class=\"card\"><p><b>The paste as written</b> at threshold ")
+        c.text("${rep.threshold}")
+        c.raw_trusted(": ")
+        c.text(fpwb.analysis.comma_i64(rep.blocked_before.to_i64()))
+        c.raw_trusted(" blocked → <b>")
+        c.text(fpwb.analysis.comma_i64(rep.blocked_after.to_i64()))
+        c.raw_trusted("</b> blocked (")
+        c.text(fpwb.analysis.comma_i64(rep.unblocked.to_i64()))
+        c.raw_trusted(" unblocked — red rules' attack slips included: the WAF does not know your labels).</p><div class=\"table-scroll\"><table><caption class=\"vh\">One cost card per pasted rule, in the candidates grammar</caption><thead><tr><th scope=\"col\">Rule</th><th scope=\"col\">Coverage</th><th scope=\"col\">Cost</th><th scope=\"col\">Why</th></tr></thead><tbody>")
+        for cd in rep.cards {
+            c.raw_trusted("<tr class=\"verdict-")
+            c.text(cd.verdict.clone())
+            c.raw_trusted("\"><td>")
+            if cd.id is .Some(rid) {
+                c.raw_trusted("<span class=\"badge pl\">${rid}</span> ")
+            }
+            if cd.stanzas.len() > 0u64 {
+                for s in cd.stanzas {
+                    c.raw_trusted("<span class=\"mono small\">")
+                    c.text(s.var_name.clone())
+                    c.raw_trusted(" ")
+                    if s.negate {
+                        c.raw_trusted("!")
+                    }
+                    c.raw_trusted("@")
+                    c.text(s.op.clone())
+                    c.raw_trusted(" ")
+                    c.text(s.arg.clone())
+                    c.raw_trusted("</span><br>")
+                }
+            } else {
+                c.raw_trusted("<span class=\"mono small\">")
+                c.text(cd.source.clone())
+                c.raw_trusted("</span><div class=\"small\">startup-time directive — applies to every request</div>")
+            }
+            c.raw_trusted("</td><td class=\"small\">matches ")
+            c.text(fpwb.analysis.comma_i64(cd.n_matched.to_i64()))
+            c.raw_trusted(" request(s) · silences ")
+            c.text(fpwb.analysis.comma_i64(cd.n_silenced.to_i64()))
+            c.raw_trusted(" alert(s)")
+            if cd.n_switched_off > 0u64 {
+                c.raw_trusted(" · <span class=\"badge pl\" title=\"A matching skipAfter rule earlier in this file switches this rule off for those requests — its ctl actions never run there\">switched off on ")
+                c.text(fpwb.analysis.comma_i64(cd.n_switched_off.to_i64()))
+                c.raw_trusted("</span>")
+            }
+            if cd.dead_rules.len() > 0u64 {
+                c.raw_trusted("<br><span class=\"badge v-yellow\" title=\"A ctl action only disarms rules that execute after it: these phase-1 rules run before this phase-2 condition, so their ctl lines would be silent no-ops\">phase-1 ")
+                let drs: Vec<str> = Vec.new<str>()
+                for dr in cd.dead_rules {
+                    drs.push("${dr}")
+                }
+                let djoined: str = std.text.join(drs, ", ")
+                c.text(djoined)
+                c.raw_trusted(" out of reach</span>")
+            }
+            for t in cd.tag_exposure {
+                c.raw_trusted("<br><span class=\"badge v-yellow\" title=\"The tag covers ")
+                c.text("${t.total}")
+                c.raw_trusted(" CRS rule(s); ")
+                c.text("${t.observed}")
+                c.raw_trusted(" fired on this traffic — the other ")
+                c.text("${t.extra}")
+                c.raw_trusted(" would also be disarmed on this scope, with zero observed alerts\">tag ")
+                c.text(t.tag.clone())
+                c.raw_trusted(": +")
+                c.text(fpwb.analysis.comma_i64(t.extra.to_i64()))
+                c.raw_trusted(" unobserved rule(s) also disarmed</span>")
+            }
+            if cd.warning != "" {
+                c.raw_trusted("<br><span class=\"badge v-yellow\">")
+                c.text(cd.warning.clone())
+                c.raw_trusted("</span>")
+            }
+            c.raw_trusted("</td><td>")
+            if cd.verdict == "red" {
+                c.raw_trusted("<span class=\"badge v-red\" title=\"Writing this exclusion would let a blocked attack request through — its score drops below the threshold with the scope's points gone\">don't write</span>")
+            } else {
+                if cd.verdict == "amber" {
+                    c.raw_trusted("<span class=\"badge v-yellow\" title=\"Unreviewed alerts also match the scope — judge them first or keep the narrower lines\">narrow it</span>")
+                } else {
+                    c.raw_trusted("<span class=\"badge v-green\" title=\"No observed attack would slip below the threshold with this exclusion — safe to write\">safe to write</span>")
+                }
+            }
+            c.raw_trusted("</td><td class=\"small\"><span class=\"why-bound\">")
+            c.text(cd.reason.clone())
+            c.raw_trusted("</span></td></tr>")
+        }
+        c.raw_trusted("</tbody></table></div></div>")
+        // the package audit: the analyst's own judgments against the paste
+        c.raw_trusted("<div class=\"card\"><h2>Package audit — your judgments against this paste</h2>")
+        if rep.audit.fp_total == 0u64 && rep.audit.tp_silenced.len() == 0u64 {
+            c.raw_trusted("<p>You have no confirmed false positives yet — label your traffic first, then the audit can say what this paste would buy and what it would cost.</p>")
+        } else {
+            c.raw_trusted("<p><b>Covered:</b> silences ")
+            c.text(fpwb.analysis.comma_i64(rep.audit.fp_covered.to_i64()))
+            c.raw_trusted(" of your ")
+            c.text(fpwb.analysis.comma_i64(rep.audit.fp_total.to_i64()))
+            c.raw_trusted(" confirmed false-positive alert(s) — those need no line of your own.</p>")
+            if rep.audit.fp_gaps.len() > 0u64 {
+                c.raw_trusted("<p><b>Gaps — your residual worklist:</b> ")
+                c.text(fpwb.analysis.comma_i64(rep.audit.fp_gaps.len().to_i64()))
+                c.raw_trusted(" confirmed false-positive alert(s) this paste does <i>not</i> silence:")
+                let gn: u64 = if rep.audit.fp_gaps.len() < 6u64 { rep.audit.fp_gaps.len() } else { 6u64 }
+                loop (i: u64 = 0) {
+                    if i >= gn {
+                        break
+                    }
+                    if rep.audit.fp_gaps.get_cloned(i) is .Some(gp) {
+                        c.raw_trusted(" <span class=\"badge pl\">${gp.0}</span> ×${gp.1}")
+                    }
+                    continue(i + 1u64)
+                }
+                if rep.audit.fp_gaps.len() > 6u64 {
+                    let gm: u64 = rep.audit.fp_gaps.len() - 6u64
+                    c.raw_trusted(" +${gm} more rules")
+                }
+                c.raw_trusted("</p>")
+            } else {
+                c.raw_trusted("<p><b>Gaps:</b> none — every confirmed false positive you have labeled is covered by this paste.</p>")
+            }
+            if rep.audit.tp_silenced.len() > 0u64 {
+                let tsum: u64 = 0
+                for tp in rep.audit.tp_silenced {
+                    tsum += tp.1
+                }
+                c.raw_trusted("<p><b>Damage:</b> disarms ")
+                c.text(fpwb.analysis.comma_i64(tsum.to_i64()))
+                c.raw_trusted(" true-positive alert(s) you judged as real attacks:")
+                let tn: u64 = if rep.audit.tp_silenced.len() < 6u64 { rep.audit.tp_silenced.len() } else { 6u64 }
+                loop (i: u64 = 0) {
+                    if i >= tn {
+                        break
+                    }
+                    if rep.audit.tp_silenced.get_cloned(i) is .Some(tp2) {
+                        c.raw_trusted(" <span class=\"badge v-red\">${tp2.0}</span> ×${tp2.1}")
+                    }
+                    continue(i + 1u64)
+                }
+                if rep.audit.tp_silenced.len() > 6u64 {
+                    let tm: u64 = rep.audit.tp_silenced.len() - 6u64
+                    c.raw_trusted(" +${tm} more rules")
+                }
+                c.raw_trusted(" — the per-rule cards above say which requests would slip.</p>")
+            } else {
+                c.raw_trusted("<p><b>Damage:</b> disarms no attack you have judged — no true-positive alert is silenced by this paste.</p>")
+            }
+        }
+        c.raw_trusted("</div>")
+    } else {
+        c.raw_trusted("<div class=\"card\"><p>No rules found in the conf — paste a <span class=\"mono\">SecRule</span> block.</p></div>")
+    }
+}
+
+/// GET /p/{pid}/sandbox — the paste form, no report yet (Python
+/// sandbox_form).
+fn handle_sandbox_form(req: http.Request, pid: i64) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    let project: Option<fpwb.db.ProjectRow> = fpwb.db.get_project(pid)?
+    if project is .None {
+        return error_page(404u16, "Unknown project ${pid}.", .None, "",
+            "/", "Back to the project list", "error")
+    }
+    let p: fpwb.db.ProjectRow = project ?? fpwb.db.ProjectRow {
+        id: 0, name: "", created_at: "", format: .None }
+    let threshold: i64 = qp_int(req, "threshold", 5)
+    let ls: fpwb.analysis.LabelSummary = fpwb.analysis.label_summary(pid)?
+    let c: html.Buffer = html.Buffer.with_capacity(8192)
+    push_sandbox_form(mut c, pid, threshold, "", "")
+    html_ok("Condition sandbox — ${p.name}", .Some(pid), p.name.clone(),
+        "judgments", .Some(ls), c.to_str())
+}
+
+/// POST /p/{pid}/sandbox — evaluate the pasted conf. A construct the
+/// parser cannot prove it understands is a hard error naming the line:
+/// the sandbox never guesses, because a wrong number here would deploy
+/// a bad exclusion (Python sandbox_run).
+fn handle_sandbox_run(req: http.Request, pid: i64) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    let project: Option<fpwb.db.ProjectRow> = fpwb.db.get_project(pid)?
+    if project is .None {
+        return error_page(404u16, "Unknown project ${pid}.", .None, "",
+            "/", "Back to the project list", "error")
+    }
+    let p: fpwb.db.ProjectRow = project ?? fpwb.db.ProjectRow {
+        id: 0, name: "", created_at: "", format: .None }
+    let pairs: Vec<(str, str)> = form_of(req)
+    let conf: str = q1(pairs.clone(), "conf")
+    let threshold: i64 = qp_int(req, "threshold", 5)
+    let ls: fpwb.analysis.LabelSummary = fpwb.analysis.label_summary(pid)?
+    let err_msg: str = ""
+    let blocks: Vec<fpwb.seclang.Block> = Vec.new<fpwb.seclang.Block>()
+    try {
+        blocks = fpwb.seclang.parse_rules(conf.clone())?
+    } catch {
+        e => {
+            err_msg = fpwb.seclang.error_message(e)
+        }
+    }
+    if err_msg != "" {
+        let c: html.Buffer = html.Buffer.with_capacity(8192)
+        push_sandbox_form(mut c, pid, threshold, conf.clone(), err_msg.clone())
+        return http.Response.html(422u16,
+            html.Html.raw_trusted(page("Condition sandbox — ${p.name}",
+                .Some(pid), p.name.clone(), "judgments", .Some(ls),
+                c.to_str())))
+    }
+    if blocks.len() > 0u64 {
+        let rep: fpwb.condition_eval.Report =
+            fpwb.condition_eval.evaluate(pid, blocks, threshold)?
+        let c: html.Buffer = html.Buffer.with_capacity(16384)
+        push_sandbox_form(mut c, pid, threshold, conf.clone(), "")
+        push_sandbox_report(mut c, pid, rep)
+        return html_ok("Condition sandbox — ${p.name}", .Some(pid),
+            p.name.clone(), "judgments", .Some(ls), c.to_str())
+    }
+    // an empty paste: the form alone (Python answers report=None, and
+    // the no-rules card lives inside the report section)
+    let c: html.Buffer = html.Buffer.with_capacity(8192)
+    push_sandbox_form(mut c, pid, threshold, conf.clone(), "")
+    html_ok("Condition sandbox — ${p.name}", .Some(pid),
+        p.name.clone(), "judgments", .Some(ls), c.to_str())
 }
