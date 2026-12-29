@@ -1,0 +1,114 @@
+/// Web layer tests — unit A (the shell), driven through
+/// http.Call.Loopback exactly the way the Python route tests drive
+/// the TestClient: statuses, redirects, and the rendered content.
+namespace fpwb.web
+
+fn body_text(r: http.ClientResponse) -> str {
+    std.bytes.to_str(r.body) ?? ""
+}
+
+@timeout(ms: 30000)
+test "home renders the create form and the demo button" {
+    provide { std.sys.Host, sql.sqlite.Memory, WebApp, http.Call.Loopback } {
+        fpwb.db.init_db()?
+        let r: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test/"))?
+        assert r.status == 200u16
+        let t: str = body_text(r)
+        assert t.contains("<h1>Projects</h1>")
+        assert t.contains("dz-form")
+        assert t.contains("multipart/form-data")
+        assert t.contains("Load tutorial-8 demo")
+        assert t.contains("No projects yet")
+        assert t.contains("CRS FP Workbench")
+    }
+}
+
+@timeout(ms: 30000)
+test "static serves css and refuses traversal" {
+    provide { std.sys.Host, sql.sqlite.Memory, WebApp, http.Call.Loopback } {
+        fpwb.db.init_db()?
+        let r: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test/static/style.css"))?
+        assert r.status == 200u16
+        assert r.header("content-type") == .Some("text/css; charset=utf-8")
+        let missing: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test/static/nope.css"))?
+        assert missing.status == 404u16
+        // an encoded traversal attempt is refused by the router (400)
+        // — and never leaks the file it names
+        let escape: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test/static/..%2Fpackage.blood"))?
+        assert escape.status >= 400u16
+        assert !body_text(escape).contains("Package {")
+    }
+}
+
+/// A multipart body with one form field and one file part.
+fn multipart(body: str, boundary: str, parts: Vec<str>) -> str {
+    let out: str = std.text.with_capacity(1024)
+    for p in parts {
+        out.push("--${boundary}\r\n")
+        out.push(p)
+        out.push("\r\n")
+    }
+    out.push("--${boundary}--\r\n")
+    out
+}
+
+@timeout(ms: 120000)
+test "create from a dropped netnea pair, then delete" {
+    provide { std.sys.Host, sql.sqlite.Memory, WebApp, http.Call.Loopback } {
+        fpwb.db.init_db()?
+        // one access line and one error line from the bundled demo logs
+        let access_line: str = std.sys.Fs.read_text("demo/tutorial-8-example-access.log")?.lines()[0].clone()
+        let error_line: str = std.sys.Fs.read_text("demo/tutorial-8-example-error.log")?.lines()[0].clone()
+        let parts: Vec<str> = [
+            "Content-Disposition: form-data; name=\"name\"\r\n\r\nmultipart-test",
+            "Content-Disposition: form-data; name=\"access_log\"; filename=\"a.log\"\r\n\r\n${access_line}",
+            "Content-Disposition: form-data; name=\"error_log\"; filename=\"e.log\"\r\n\r\n${error_line}",
+        ]
+        let body: str = multipart("", "testbnd", parts)
+        let req: http.ClientRequest = http.ClientRequest.post("http://local.test/projects/create")
+            .with_bytes_body(std.bytes.of_str(body))
+            .with_header("Content-Type", "multipart/form-data; boundary=testbnd")?
+        let r: http.ClientResponse = http.Call.execute(req)?
+        assert r.status == 303u16
+        let loc: str = r.header("location") ?? ""
+        assert loc.starts_with("/p/")
+        // the project list shows it
+        let home: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test/"))?
+        let t: str = body_text(home)
+        assert t.contains("multipart-test")
+        assert t.contains("Existing projects")
+        // unknown project paths answer 404 through the router
+        let gone: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test/p/99/overview"))?
+        assert gone.status == 404u16
+        // delete it
+        let pid: str = loc[3..loc.len()].clone()
+        let del: http.ClientRequest = http.ClientRequest.post("http://local.test/p/${pid}/delete")
+            .with_bytes_body(std.bytes.of_str(""))
+        let dr: http.ClientResponse = http.Call.execute(del)?
+        assert dr.status == 303u16
+        assert dr.header("location") == .Some("/")
+        let home2: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test/"))?
+        assert body_text(home2).contains("No projects yet")
+    }
+}
+
+@timeout(ms: 180000)
+test "demo loads once and is reused, not duplicated" {
+    provide { std.sys.Host, sql.sqlite.Memory, WebApp, http.Call.Loopback } {
+        fpwb.db.init_db()?
+        let r1: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local.test/projects/demo"))?
+        assert r1.status == 303u16
+        let loc1: str = r1.header("location") ?? ""
+        assert loc1.starts_with("/p/")
+        // repeated clicks reuse the existing demo project
+        let r2: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local.test/projects/demo"))?
+        assert r2.status == 303u16
+        assert r2.header("location") == .Some(loc1)
+        // the home table shows the demo with its verified counts
+        let home: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test/"))?
+        let t: str = body_text(home)
+        assert t.contains("Tutorial 8 demo (Drupal, CRS 3.3.0, PL4)")
+        assert t.contains("10,000")
+        assert t.contains("28,313")
+    }
+}

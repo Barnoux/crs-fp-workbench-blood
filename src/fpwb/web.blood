@@ -1,0 +1,614 @@
+/// The web layer: routes, handlers and hand-rendered pages (the
+/// Python app's Jinja templates become html.Buffer code — trusted
+/// structure through raw_trusted, every value through the escaping
+/// .text()). Unit A: the shell — home, project create (multipart
+/// upload, netnea + Caddy), the multi-app picker with one-shot
+/// staging, the demo dataset, project delete, static assets, and
+/// full-page errors inside the app shell.
+namespace fpwb.web
+
+const DEMO_NAME: str = "Tutorial 8 demo (Drupal, CRS 3.3.0, PL4)"
+const STAGING_DIR: str = ".staging"
+
+// ------------------------------------------------------------- helpers
+
+/// 303 redirect (the Python app's RedirectResponse convention).
+fn redirect(to: str) -> http.Response {
+    http.Response.status(303u16).with_added_header("Location", to)
+}
+
+/// The request body as text (uploads are plain text — Caddy JSON is
+/// never gzipped; Python decodes utf-8 with replacement).
+fn body_str(req: http.Request) -> str {
+    std.bytes.to_str(req.body_bytes()) ?? ""
+}
+
+/// The urlencoded form pairs of a POST body.
+fn form_of(req: http.Request) -> Vec<(str, str)> {
+    http.Form.parse(body_str(req))
+}
+
+/// The first value of a form key, or "".
+fn q1(pairs: Vec<(str, str)>, key: str) -> str {
+    (http.Form.get_cloned(pairs, key) ?? "").clone()
+}
+
+/// A path parameter as an integer id (digits only), or .None.
+fn id_param(req: http.Request, idx: u64) -> Option<i64> {
+    let val: str = req.param(idx) ?? return .None
+    if val.is_empty() {
+        return .None
+    }
+    loop (i: u64 = 0) {
+        if i >= val.len() {
+            break
+        }
+        let b: u8 = val.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        continue(i + 1u64)
+    }
+    .Some(std.num.parse_i64(val) catch { _ => return .None })
+}
+
+/// The top nav for a project page (the base.html nav, stage links
+/// with the same titles; `active` marks the current stage).
+fn push_nav(mut b: html.Buffer, pid: i64, pname: str, active: str) {
+    b.raw_trusted("<nav class=\"topnav\"><a class=\"brand\" href=\"/\">CRS&nbsp;FP&nbsp;Workbench</a>")
+    b.raw_trusted("<span class=\"proj\" title=\"")
+    b.text(pname)
+    b.raw_trusted("\">")
+    b.text(pname)
+    b.raw_trusted("</span><div class=\"nav-links\">")
+    push_nav_link(mut b, pid, "/overview", "Overview",
+        "Where is the noise? — score distribution and the blocking threshold",
+        active == "overview")
+    push_nav_link(mut b, pid, "", "Worklist",
+        "What needs my judgment next? — the queue, by rule or by endpoint",
+        active == "worklist")
+    push_nav_link(mut b, pid, "/explore", "Explore",
+        "The same evidence from another angle — requests, pivot, outliers, duplicates, IPs",
+        active == "explore")
+    push_nav_link(mut b, pid, "/judgments", "Judgments",
+        "What have I judged? — verdict patterns and their live coverage",
+        active == "judgments")
+    push_nav_link(mut b, pid, "/coverage", "Coverage",
+        "What do my own rules cover? — custom-rule coverage against CRS evidence",
+        active == "coverage")
+    b.raw_trusted("</div></nav>")
+}
+
+fn push_nav_link(mut b: html.Buffer, pid: i64, suffix: str, label: str,
+                  title: str, is_active: bool) {
+    b.raw_trusted("<a href=\"/p/")
+    b.text("${pid}")
+    b.raw_trusted("${suffix}\" title=\"")
+    b.text(title)
+    b.raw_trusted("\"")
+    if is_active {
+        b.raw_trusted(" class=\"active\" aria-current=\"page\"")
+    }
+    b.raw_trusted(">")
+    b.text(label)
+    b.raw_trusted("</a>")
+}
+
+/// The app shell around a page's content: head, nav (when a project
+/// is in context), main content, scripts.
+fn page(title: str, pid: Option<i64>, pname: str, active: str,
+        content: str) -> str {
+    let b: html.Buffer = html.Buffer.with_capacity(4096)
+    b.raw_trusted("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+    b.raw_trusted("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+    b.raw_trusted("<meta name=\"color-scheme\" content=\"light dark\">")
+    b.raw_trusted("<title>")
+    b.text(title)
+    b.raw_trusted("</title>")
+    b.raw_trusted("<link rel=\"stylesheet\" href=\"/static/style.css\">")
+    b.raw_trusted("<script src=\"/static/htmx.min.js\"></script>")
+    b.raw_trusted("<script src=\"/static/chart.umd.min.js\"></script>")
+    b.raw_trusted("<script src=\"/static/undo.js\" defer></script>")
+    b.raw_trusted("</head><body>")
+    match pid {
+        .Some(p) => push_nav(mut b, p, pname, active),
+        .None => b.raw_trusted("<nav class=\"topnav\"><a class=\"brand\" href=\"/\">CRS&nbsp;FP&nbsp;Workbench</a></nav>"),
+    }
+    b.raw_trusted("<main>")
+    b.raw_trusted(content)
+    b.raw_trusted("</main></body></html>")
+    b.to_str()
+}
+
+/// Full-page error inside the app shell — never a bare dead end.
+fn error_page(status: u16, message: str, pid: Option<i64>, pname: str,
+               back: str, back_label: str, tone: str) -> http.Response {
+    let c: html.Buffer = html.Buffer.with_capacity(512)
+    c.raw_trusted("<div class=\"card tone-${tone}\"><h1>")
+    if tone == "error" {
+        c.raw_trusted("Something is off")
+    } else {
+        c.raw_trusted("Done")
+    }
+    c.raw_trusted("</h1><p>")
+    c.text(message)
+    c.raw_trusted("</p><p><a class=\"button\" href=\"")
+    c.text(back)
+    c.raw_trusted("\">")
+    c.text(back_label)
+    c.raw_trusted("</a></p></div>")
+    http.Response.html(status, html.Html.raw_trusted(page(
+        "Error — CRS FP Workbench", pid, pname, "", c.to_str())))
+}
+
+/// The html status of a full page.
+fn html_ok(title: str, pid: Option<i64>, pname: str, active: str,
+           content: str) -> http.Response {
+    http.Response.html(200u16, html.Html.raw_trusted(page(title, pid, pname, active, content)))
+}
+
+// ------------------------------------------------- multipart form data
+
+/// One part of a multipart/form-data body.
+pub struct Part {
+    pub name: str
+    pub filename: Option<str> = .None
+    pub text: str
+}
+
+/// The quoted token after `key="` in a Content-Disposition header, or
+/// the bare token after `key=` — whichever is there.
+fn disposition_token(header: str, key: str) -> Option<str> {
+    let pat: str = "${key}=\""
+    let at: u64 = header.find(pat) ?? return .None
+    let start: u64 = at + pat.len()
+    let endq: u64 = header[start..header.len()].find("\"") ?? return .None
+    return .Some(header[start..start + endq].clone())
+}
+
+/// The bare (unquoted) token after `key=` — for boundaries that
+/// arrive unquoted in the Content-Type.
+fn bare_token_after(header: str, key: str) -> Option<str> {
+    let pat: str = "${key}="
+    let at: u64 = header.find(pat) ?? return .None
+    let start: u64 = at + pat.len()
+    let end: u64 = header[start..header.len()].find(";") ?? header.len() - start
+    .Some(header[start..start + end].clone())
+}
+
+/// A minimal multipart/form-data parser: the dropzone and the
+/// no-JS form send the log files this way. Boundary sections split
+/// on `--boundary`; each part carries Content-Disposition headers
+/// (name, optional filename) before a blank line, then the text
+/// body. Anything unexpected is skipped, never guessed at.
+pub fn parse_multipart(content_type: str, body: str) -> Vec<Part> {
+    let out: Vec<Part> = Vec.new<Part>()
+    let boundary: str = disposition_token(content_type, "boundary")
+        ?? (bare_token_after(content_type, "boundary") ?? return out)
+    let delim: str = "--${boundary}"
+    let sections: Vec<str> = body.split(delim)
+    // section 0 is the preamble; the last is the epilogue after the
+    // closing `--`
+    loop (si: u64 = 1) {
+        if si + 1u64 >= sections.len() {
+            break
+        }
+        let sec: str = sections[si].clone()
+        // strip the leading CRLF (or LF) and the trailing CRLF
+        let s: str = if sec.starts_with("\r\n") {
+            sec[2..sec.len()].clone()
+        } else {
+            if sec.starts_with("\n") { sec[1..sec.len()].clone() } else { sec.clone() }
+        }
+        let cut13: u64 = s.find("\r\n\r\n") ?? s.len() + 1u64
+        let cut10: u64 = s.find("\n\n") ?? s.len() + 1u64
+        let cut: u64 = if cut13 <= s.len() { cut13 } else { cut10 }
+        if cut > s.len() {
+            continue(si + 1u64)
+        }
+        let head_len: u64 = if cut13 <= s.len() { 4u64 } else { 2u64 }
+        let head: str = s[..cut].clone()
+        let text: str = s[cut + head_len..s.len()].clone()
+        // lose one trailing CRLF/LF (it belongs to the next delimiter)
+        let t: str = if text.ends_with("\r\n") {
+            text[..text.len() - 2].clone()
+        } else {
+            if text.ends_with("\n") { text[..text.len() - 1].clone() } else { text.clone() }
+        }
+        let name: str = disposition_token(head, "name") ?? continue(si + 1u64)
+        out.push(Part {
+            name: name,
+            filename: disposition_token(head, "filename"),
+            text: t,
+        })
+        continue(si + 1u64)
+    }
+    out
+}
+
+/// Split non-Caddy files back into the Apache access log and the
+/// ModSecurity error log by content (a line that parses as an access
+/// entry), so files dropped in any order land on the right side of
+/// ingest() (Python: _split_apache).
+fn split_apache(texts: Vec<str>) -> (str, str) {
+    let access: Vec<str> = Vec.new<str>()
+    let error: Vec<str> = Vec.new<str>()
+    for t in texts {
+        let text: str = t.clone()
+        let n_nonblank: i64 = 0
+        let n_access: i64 = 0
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue
+            }
+            n_nonblank += 1
+            if n_nonblank <= 50 {
+                if fpwb.parsers.parse_access_line(line.trim()) is .Some(_) {
+                    n_access += 1
+                }
+            }
+        }
+        let n_head: i64 = if n_nonblank < 50 { n_nonblank } else { 50 }
+        let looks = n_head > 0 && n_access * 2 >= n_head
+        if looks {
+            access.push(text)
+        } else {
+            error.push(text)
+        }
+    }
+    (std.text.join(access.clone(), "\n"), std.text.join(error.clone(), "\n"))
+}
+
+// ------------------------------------------------------- static assets
+
+/// Content types for the bundled assets.
+fn static_type(name: str) -> str {
+    if name.ends_with(".css") {
+        return "text/css; charset=utf-8"
+    }
+    if name.ends_with(".js") {
+        return "text/javascript; charset=utf-8"
+    }
+    if name.ends_with(".svg") {
+        return "image/svg+xml"
+    }
+    "application/octet-stream"
+}
+
+/// Serve one bundled asset — a single path segment, no traversal.
+/// Unreadable or missing files answer 404 (never a directory walk).
+fn handle_static(name: str) -> http.Response
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if name.is_empty() || name.contains("/") || name.contains("..") {
+        return http.Response.status(404u16)
+    }
+    let data: str = std.sys.Fs.read_text("app/static/${name}")?
+    http.Response.bytes(200u16, std.bytes.of_str(data))
+        .with_added_header("Content-Type", static_type(name))
+}
+
+// A multi-app Caddy upload is too big to re-send through the picker
+// form, so the parsed texts wait in .staging under an unguessable
+// token, once only. The Python stash is swept at import; the Blood
+// port keeps the one-shot pop (the picker answers once) and leaves
+// sweeping to the user of a single-user local tool — documented.
+@derive(std.Json)
+pub struct Stash {
+    pub name: str
+    pub texts: Vec<str>
+}
+
+/// Stash an upload for the app picker; returns the one-time token.
+fn stash_upload(name: str, texts: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(STAGING_DIR)?
+    let ts: std.time.Timestamp = std.sys.Clock.wall()
+    let token: str = "fpwb-${ts.ns}"
+    let stash: Stash = Stash { name: name.clone(), texts: texts.clone() }
+    std.sys.write_text("${STAGING_DIR}/${token}.json", std.json.encode(stash))?
+    token
+}
+
+/// Pop a stash: the picker answers once, then the token is spent.
+fn pop_stash(token: str) -> Option<Stash> needs { std.sys.Fs } {
+    if token.is_empty() || token.contains("/") || token.contains("..") {
+        return .None
+    }
+    let path: str = "${STAGING_DIR}/${token}.json"
+    let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let stash: Stash = std.json.decode(text) catch { _ => return .None }
+    // one-shot: best-effort removal, a failed unlink only means the
+    // token can be answered twice
+    let _ = std.sys.Fs.remove(path) catch { _ => () }
+    .Some(stash)
+}
+
+// ------------------------------------------------------ creation paths
+
+/// Shared tail of every creation path: guard, persist, redirect.
+fn finish_create(name: str, res: fpwb.parsers.IngestResult,
+                 app_host: Option<str>, fmt: str) -> http.Response
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if res.requests.len() == 0u64 {
+        return error_page(400u16,
+            "No requests could be parsed. Supported formats: the netnea extended Apache log pair, or Caddy JSON logs (Coraza WAF). Is this one of them?",
+            .None, "", "/", "Back to the project list", "error")
+    }
+    let verify: fpwb.parsers.VerificationSummary = res.verification_summary()
+    let sample: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= res.mismatch_uids.len() || i >= 20u64 {
+            break
+        }
+        sample.push(res.mismatch_uids[i].clone())
+        continue(i + 1u64)
+    }
+    if app_host is .Some(h) {
+        verify.app_host = .Some(h.clone())
+    }
+    let pid: i64 = fpwb.db.create_project(name.clone(), verify, sample.clone(), fmt.clone())?
+    fpwb.db.insert_dataset(pid, res.requests.clone(), res.alerts.clone())?
+    redirect("/p/${pid}")
+}
+
+/// POST /projects/create — the dropzone / no-JS form (multipart).
+/// The format is detected per file: Caddy JSON logs (Coraza WAF) are
+/// merged, a netnea Apache pair is split back into access vs error
+/// by content, so drop order does not matter.
+fn handle_create(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let ctype: str = req.header("content-type") ?? ""
+    let parts: Vec<Part> = parse_multipart(ctype, body_str(req))
+    let name: str = {
+        let mut_name: str = ""
+        for p in parts {
+            if p.name == "name" {
+                mut_name = p.text.clone()
+            }
+        }
+        mut_name
+    }
+    let texts: Vec<str> = Vec.new<str>()
+    for p in parts {
+        if p.filename is .Some(f) && f != "" && !p.text.trim().is_empty() {
+            texts.push(p.text.clone())
+        }
+    }
+    let any_caddy: bool = {
+        let hit: bool = false
+        for t in texts {
+            if fpwb.parsers.is_caddy_log(t.clone()) {
+                hit = true
+            }
+        }
+        hit
+    }
+    if any_caddy {
+        let apps: Vec<(str, i64)> = fpwb.parsers.caddy_apps(texts.clone())
+        if apps.len() > 1u64 {
+            // a Caddy log serving several apps goes to a host picker
+            let token: str = stash_upload(name.clone(), texts.clone())?
+            return pick_app_page(token, name, apps)
+        }
+        let host: Option<str> = if apps.len() == 1u64 {
+            .Some(apps[0].0.clone())
+        } else {
+            .None
+        }
+        let res: fpwb.parsers.IngestResult = fpwb.parsers.ingest_caddy(texts, host.clone())
+        return finish_create(name, res, host, "caddy")?
+    }
+    let (access_text, error_text): (str, str) = split_apache(texts)
+    let res: fpwb.parsers.IngestResult = fpwb.parsers.ingest_netnea(access_text, error_text)
+    finish_create(name, res, .None, "netnea")?
+}
+
+/// The host picker: one project, one app.
+fn pick_app_page(token: str, name: str, apps: Vec<(str, i64)>) -> http.Response {
+    let c: html.Buffer = html.Buffer.with_capacity(1024)
+    c.raw_trusted("<h1>Which app is this project for?</h1>")
+    c.raw_trusted("<p>The uploaded Caddy log serves several apps. A project is scoped to one app — pick the one this project is about.</p>")
+    c.raw_trusted("<form method=\"post\" action=\"/projects/create-caddy\" class=\"card\">")
+    c.raw_trusted("<input type=\"hidden\" name=\"token\" value=\"")
+    c.text(token)
+    c.raw_trusted("\"><input type=\"hidden\" name=\"name\" value=\"")
+    c.text(name)
+    c.raw_trusted("\"><ul class=\"app-list\">")
+    for pair in apps {
+        c.raw_trusted("<li><label><input type=\"radio\" name=\"app_host\" value=\"")
+        c.text(pair.0)
+        c.raw_trusted("\" required> ")
+        c.text(pair.0)
+        c.raw_trusted(" — ")
+        c.text("${pair.1}")
+        c.raw_trusted(" request(s)</label></li>")
+    }
+    c.raw_trusted("</ul><button type=\"submit\">Create the project</button></form>")
+    html_ok("Pick an app — CRS FP Workbench", .None, "", "", c.to_str())
+}
+
+/// POST /projects/create-caddy — second step of a multi-app upload.
+fn handle_create_caddy(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    let pairs: Vec<(str, str)> = form_of(req)
+    let token: str = q1(pairs.clone(), "token")
+    let app_host: str = q1(pairs.clone(), "app_host")
+    let name: str = q1(pairs.clone(), "name")
+    let stash: Option<Stash> = pop_stash(token)
+    if stash is .None {
+        return error_page(410u16,
+            "Unknown or expired upload — please start again from the project list.",
+            .None, "", "/", "Back to the project list", "error")
+    }
+    let s: Stash = stash ?? Stash { name: "", texts: [] }
+    let res: fpwb.parsers.IngestResult = fpwb.parsers.ingest_caddy(
+        s.texts.clone(), .Some(app_host.clone()))
+    let final_name: str = if name.is_empty() { s.name.clone() } else { name }
+    finish_create(final_name, res, .Some(app_host), "caddy")?
+}
+
+/// POST /projects/demo — the bundled tutorial-8 dataset. Repeated
+/// clicks reuse the existing demo project.
+fn handle_demo() -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Fs }
+    fails { sql.Error, std.sys.IoError, std.Malformed } {
+    match fpwb.db.find_project_by_name(DEMO_NAME)? {
+        .Some(p) => return redirect("/p/${p.id}"),
+        .None => {}
+    }
+    let access_text: str = std.sys.Fs.read_text("demo/tutorial-8-example-access.log")?
+    let error_text: str = std.sys.Fs.read_text("demo/tutorial-8-example-error.log")?
+    let res: fpwb.parsers.IngestResult = fpwb.parsers.ingest_netnea(access_text, error_text)
+    finish_create(DEMO_NAME, res, .None, "netnea")?
+}
+
+/// POST /p/{pid}/delete
+fn handle_delete(pid: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    fpwb.db.delete_project(pid)?
+    redirect("/")
+}
+
+// ------------------------------------------------------------- the home
+
+/// GET / — the project list, the create form, and the demo button.
+fn handle_home() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let c: html.Buffer = html.Buffer.with_capacity(4096)
+    c.raw_trusted("<h1>Projects</h1><div class=\"grid\">")
+    c.raw_trusted("<div class=\"card\"><h2>Create a project</h2>")
+    c.raw_trusted("<form id=\"dz-form\" action=\"/projects/create\" method=\"post\" enctype=\"multipart/form-data\">")
+    c.raw_trusted("<p><label>Name<br><input type=\"text\" name=\"name\" placeholder=\"e.g. drupal-prod baseline\"></label></p>")
+    c.raw_trusted("<div id=\"dropzone\" class=\"dropzone\" tabindex=\"0\" role=\"button\" aria-label=\"Drop log files here, or press Enter to browse\">")
+    c.raw_trusted("<input type=\"file\" id=\"dz-input\" multiple hidden>")
+    c.raw_trusted("<p class=\"dz-hint\">Drag &amp; drop log files here, or <span class=\"dz-browse\">click to browse</span></p>")
+    c.raw_trusted("<div id=\"dz-chips\" class=\"dz-chips\"></div></div>")
+    c.raw_trusted("<p><button type=\"submit\" id=\"dz-submit\" disabled>Ingest &amp; verify</button></p></form>")
+    c.raw_trusted("<noscript><form action=\"/projects/create\" method=\"post\" enctype=\"multipart/form-data\">")
+    c.raw_trusted("<p><label>Name<br><input type=\"text\" name=\"name\" placeholder=\"e.g. drupal-prod baseline\"></label></p>")
+    c.raw_trusted("<p><label>Log files — netnea Apache pair or Caddy JSON<br><input type=\"file\" name=\"access_log\" required></label></p>")
+    c.raw_trusted("<p><label>Second log file (netnea error log, or a second Caddy log)<br><input type=\"file\" name=\"error_log\"></label></p>")
+    c.raw_trusted("<button type=\"submit\">Ingest &amp; verify</button></form></noscript>")
+    c.raw_trusted("<p class=\"small\">The format is detected per file. netnea pair: the extended Apache access log (with anomaly scores) + the ModSecurity error log. Caddy: the JSON logs of a Coraza WAF (access + WAF entries interleaved — upload several files and they are merged). A Caddy log serving several apps asks you to pick one app — the project is scoped to it. Verification: the per-request anomaly score must equal the sum of its alert contributions (CRITICAL=5, ERROR=4, WARNING=3, NOTICE=2; Coraza scores are checked against the rule 980170 correlation report; monitor-only rules with severity <i>emergency</i> contribute 0).</p></div>")
+    c.raw_trusted("<div class=\"card\"><h2>Load the demo dataset</h2>")
+    c.raw_trusted("<p>Tutorial 8 example: 10,000 requests against a Drupal install behind CRS 3.3.0 at Paranoia Level 4 — 28,313 alerts of pure false-positive pain.</p>")
+    c.raw_trusted("<form action=\"/projects/demo\" method=\"post\"><button type=\"submit\">Load tutorial-8 demo</button></form></div></div>")
+    c.raw_trusted("<h2>Existing projects</h2>")
+    let projects: Vec<fpwb.db.ProjectRow> = fpwb.db.projects()?
+    if projects.len() == 0u64 {
+        c.raw_trusted("<p>No projects yet — create one above or load the demo.</p>")
+    } else {
+        c.raw_trusted("<div class=\"table-scroll\"><table><thead><tr><th>ID</th><th>Name</th><th>Requests</th><th>Alerts</th><th>Created</th><th></th></tr></thead><tbody>")
+        for p in projects {
+            let stats: fpwb.db.IngestStats = fpwb.db.ingest_stats(p.id)?
+            c.raw_trusted("<tr><td>")
+            c.text("${p.id}")
+            c.raw_trusted("</td><td><a href=\"/p/")
+            c.text("${p.id}")
+            c.raw_trusted("\">")
+            c.text(p.name.clone())
+            c.raw_trusted("</a></td><td class=\"num\">")
+            c.text(fpwb.analysis.comma_i64(stats.requests))
+            c.raw_trusted("</td><td class=\"num\">")
+            c.text(fpwb.analysis.comma_i64(stats.alerts))
+            c.raw_trusted("</td><td>")
+            c.text(p.created_at.clone())
+            c.raw_trusted("</td><td><form class=\"inline\" action=\"/p/")
+            c.text("${p.id}")
+            c.raw_trusted("/delete\" method=\"post\" onsubmit=\"return confirm('Delete project and all its data?')\">")
+            c.raw_trusted("<button class=\"btn-danger btn-sm\" type=\"submit\">delete</button></form></td></tr>")
+        }
+        c.raw_trusted("</tbody></table></div>")
+    }
+    html_ok("Projects — CRS FP Workbench", .None, "", "", c.to_str())
+}
+
+// -------------------------------------------------------- the app layer
+
+/// The route table (unit A; later units append — the ids are
+/// positional and stable).
+pub fn routes() -> Vec<http.Endpoint> {
+    [
+        http.get_route("/"),
+        http.post_route("/projects/create"),
+        http.post_route("/projects/create-caddy"),
+        http.post_route("/projects/demo"),
+        http.post_route("/p/{pid}/delete"),
+        http.get_route("/static/{path}"),
+    ]
+}
+
+fn dispatch(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    match req.route_id() {
+        0u32 => try { handle_home()? } catch { _ => internal_error() },
+        1u32 => try { handle_create(req)? } catch { _ => internal_error() },
+        2u32 => try { handle_create_caddy(req)? } catch { _ => internal_error() },
+        3u32 => try { handle_demo()? } catch { _ => internal_error() },
+        4u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? {
+                return error_page(404u16, "Unknown project.", .None, "", "/", "Go back", "error")
+            }
+            try { handle_delete(pid)? } catch { _ => internal_error() }
+        }
+        5u32 => {
+            let name: str = req.param(0u64) ?? ""
+            try { handle_static(name)? } catch {
+                std.sys.IoError { .. } => http.Response.status(404u16),
+                std.Malformed { .. } => http.Response.status(404u16),
+            }
+        }
+        _ => http.Response.status(404u16),
+    }
+}
+
+fn internal_error() -> http.Response {
+    error_page(500u16, "The database refused — nothing was changed.",
+        .None, "", "/", "Go back", "error")
+}
+
+/// The workbench app: hand-rendered pages over the shared db.
+pub layer WebApp: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let rts: Vec<http.Endpoint> = routes()
+        for i in 0..rts.len() {
+            b.add_endpoint(rts[i], i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        dispatch(req)
+    }
+}
+
+/// The entrypoint: FPWB_DB names the database file (default
+/// workbench.db, like the Python app's repo-local default).
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let db_path: str = std.sys.Env.var("FPWB_DB") ?? "workbench.db"
+        let code: u8 = try {
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                fpwb.db.init_db()?
+                provide { WebApp } {
+                    std.sys.Stdio.eprintln("CRS FP Workbench on http://127.0.0.1:8000")
+                    try {
+                        http.serve(8000u16)?
+                        0u8
+                    } catch {
+                        _ => {
+                            std.sys.Stdio.eprintln("error: failed to serve HTTP")
+                            1u8
+                        }
+                    }
+                }
+            }
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("error: the workbench failed to start")
+                1u8
+            }
+        }
+        code
+    }
+}
