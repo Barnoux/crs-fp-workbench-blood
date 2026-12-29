@@ -1,0 +1,281 @@
+/// db tests — ported from tests/test_db_3nf.py plus the labeling-ownership
+/// contracts (tests/test_labeling_safety.py) that live in the db layer.
+namespace fpwb.db
+
+fn fresh_db() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    init_db()?
+    init_db()?      // idempotent
+}
+
+fn mk_request(uid: str, score: Option<i64>) -> fpwb.parsers.AccessRecord {
+    fpwb.parsers.AccessRecord {
+        unique_id: uid.clone(),
+        client_ip: .Some("9.9.9.9"),
+        ts: .Some("2026-01-01 00:00:00"),
+        method: .Some("GET"),
+        uri: .Some("/x?y=1"),
+        protocol: .Some("HTTP/1.1"),
+        status: .Some(200),
+        score_in: score,
+        score_out: .Some(0),
+    }
+}
+
+fn mk_alert(uid: str, rid: i64, sev: str, target: str, tags: Vec<str>) -> fpwb.parsers.AlertRecord {
+    fpwb.parsers.AlertRecord {
+        unique_id: uid.clone(),
+        rule_id: rid,
+        msg: "some rule message",
+        severity: sev.clone(),
+        uri: "/x",
+        target: target.clone(),
+        matched_value: .Some("m"),
+        full_value: .Some("full"),
+        data: "raw",
+        tags: tags.clone(),
+        pl: .Some(1),
+        attack_class: .Some("attack-sqli"),
+    }
+}
+
+fn demo_summary() -> fpwb.parsers.VerificationSummary {
+    fpwb.parsers.VerificationSummary {
+        requests: 2,
+        alerts: 2,
+        checked: 2,
+        mismatches: 0,
+        mass_requests: 5,
+        mass_alerts: 5,
+        independent_checked: 0,
+        join_stats: Map.new<str, i64>(),
+        app_host: .None,
+    }
+}
+
+test "init_db is idempotent and the schema matches the 3NF invariants" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        fresh_db()?
+        // rule facts live in their own table, keyed by the determinant
+        let n: i64 = sql"SELECT COUNT(*) FROM rules".scalar<i64>()?
+        assert n == 0i64
+        // alert tags live in the child table
+        let n2: i64 = sql"SELECT COUNT(*) FROM alert_tags".scalar<i64>()?
+        assert n2 == 0i64
+        // verdicts carry atomic uri/target columns
+        let cols = sql"PRAGMA table_info(verdicts)".query_as<ColInfoRow>()?
+        let has_uri: bool = false
+        let has_target: bool = false
+        let has_deleted: bool = false
+        for c in cols {
+            if c.name == "uri" {
+                has_uri = true
+            }
+            if c.name == "target" {
+                has_target = true
+            }
+            if c.name == "deleted_at" {
+                has_deleted = true
+            }
+        }
+        assert has_uri && has_target && has_deleted
+    }
+}
+
+test "create_project stores the verification record and the mismatch sample" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        fresh_db()?
+        let sample: Vec<str> = Vec.new<str>()
+        sample.push("uid-1")
+        sample.push("uid-2")
+        let pid: i64 = create_project("p1", demo_summary(), sample, "netnea")?
+        let stats = ingest_stats(pid)?
+        assert stats.requests == 2i64
+        assert stats.mass_requests == 5i64
+        assert stats.mismatch_uids_sample.len() == 2u64
+        assert stats.mismatch_uids_sample[0] == "uid-1"
+        let p = get_project(pid)?
+        assert p is .Some(_)
+        assert (p ?? return).name == "p1"
+        assert ((p ?? return).format ?? "") == "netnea"
+        // find by name
+        let found = find_project_by_name("p1")?
+        assert found is .Some(_)
+    }
+}
+
+test "insert_dataset round-trips: rule facts joined, tags split, points computed" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        fresh_db()?
+        let pid: i64 = create_project("p", demo_summary(), Vec.new<str>(), "netnea")?
+        let reqs: Vec<fpwb.parsers.AccessRecord> = Vec.new<fpwb.parsers.AccessRecord>()
+        reqs.push(mk_request("u1", .Some(5)))
+        reqs.push(mk_request("u2", .Some(3)))
+        let alerts: Vec<fpwb.parsers.AlertRecord> = Vec.new<fpwb.parsers.AlertRecord>()
+        let tags1: Vec<str> = Vec.new<str>()
+        tags1.push("attack-sqli")
+        tags1.push("paranoia-level/1")
+        alerts.push(mk_alert("u1", 942100, "CRITICAL", "ARGS:keys", tags1))
+        alerts.push(mk_alert("u1", 899001, "emergency", "ARGS:own", Vec.new<str>()))
+        alerts.push(mk_alert("u2", 942432, "WARNING", "ARGS:op", Vec.new<str>()))
+        insert_dataset(pid, reqs, alerts)?
+
+        // the 3NF read: msg/pl from rules, tags split, points computed
+        let all = alerts_iter(pid, .None, false)?
+        assert all.len() == 3u64
+        let a942100 = all[0]
+        assert a942100.rule_id == 942100i64
+        assert a942100.msg == "some rule message"
+        assert (a942100.pl ?? 0i64) == 1i64
+        assert (a942100.attack_class ?? "") == "attack-sqli"
+        assert a942100.tags_list.len() == 2u64
+        assert a942100.points == 5i64
+        // crs_only: the analyst's own rule never mixes in
+        let crs = crs_alerts_iter(pid, .None)?
+        assert crs.len() == 2u64
+        // requests ordered by descending score
+        let req_rows = requests_iter(pid)?
+        assert req_rows.len() == 2u64
+        assert req_rows[0].unique_id == "u1"
+        assert (req_rows[0].score_in ?? 0i64) == 5i64
+        // one request's alerts, ordered by rule then id
+        let ra = request_alerts(pid, "u1", true)?
+        assert ra.len() == 1u64
+        assert ra[0].rule_id == 942100i64
+        // rule facts snapshot
+        let facts = rule_facts(pid)?
+        assert facts.contains(942100i64)
+        assert facts.contains(899001i64)
+    }
+}
+
+test "labeling: bulk labels record source; group labels are NULL-safe and explicit" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        fresh_db()?
+        let pid: i64 = create_project("p", demo_summary(), Vec.new<str>(), "netnea")?
+        let reqs: Vec<fpwb.parsers.AccessRecord> = Vec.new<fpwb.parsers.AccessRecord>()
+        reqs.push(mk_request("u1", .Some(5)))
+        let alerts: Vec<fpwb.parsers.AlertRecord> = Vec.new<fpwb.parsers.AlertRecord>()
+        alerts.push(mk_alert("u1", 942100, "CRITICAL", "ARGS:keys", Vec.new<str>()))
+        alerts.push(mk_alert("u1", 942100, "CRITICAL", "ARGS:other", Vec.new<str>()))
+        insert_dataset(pid, reqs, alerts)?
+        let rows = alerts_iter(pid, .None, false)?
+        let id0: i64 = rows[0].id
+        let id1: i64 = rows[1].id
+        let ids: Vec<i64> = Vec.new<i64>()
+        ids.push(id0)
+        bulk_set_alert_label(pid, ids, .Some("false-positive"), .Some("note"), .Some("verdict:7"))?
+        let map = alert_label_map(pid)?
+        assert map.lookup(id0) == .Some(.Some("false-positive"))
+        assert map.lookup(id1) == .Some(.None)
+        // the group label matches exactly one target (NULL-safe on evidence)
+        let n: i64 = label_alert_group(pid, "u1", 942100i64, "ARGS:other",
+            .Some("m"), .Some("full"), .Some("true-positive"), .None)?
+        assert n == 1i64
+        // label_source is NULL on the group label (explicit)
+        let rows2 = alerts_iter(pid, .None, false)?
+        let group_source_set: bool = true
+        for r in rows2 {
+            if r.target == .Some("ARGS:other") {
+                group_source_set = r.label_source is .Some(_)
+            }
+        }
+        assert !group_source_set
+    }
+}
+
+test "verdicts: last judgment wins, combos rejoin, undo only clears its own labels" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        fresh_db()?
+        let pid: i64 = create_project("p", demo_summary(), Vec.new<str>(), "netnea")?
+        let reqs: Vec<fpwb.parsers.AccessRecord> = Vec.new<fpwb.parsers.AccessRecord>()
+        reqs.push(mk_request("u1", .Some(5)))
+        let alerts: Vec<fpwb.parsers.AlertRecord> = Vec.new<fpwb.parsers.AlertRecord>()
+        alerts.push(mk_alert("u1", 942100, "CRITICAL", "ARGS:keys", Vec.new<str>()))
+        insert_dataset(pid, reqs, alerts)?
+
+        let v1: i64 = add_verdict(pid, "payload", "m", "false-positive", .Some("benign"))?
+        // last judgment wins: same pattern re-judged replaces the row
+        let v2: i64 = add_verdict(pid, "payload", "m", "true-positive", .None)?
+        let live = verdicts(pid)?
+        assert live.len() == 1u64
+        assert live[0].id == v2
+        assert live[0].label == "true-positive"
+
+        // combo verdicts store atomically and rejoin on read
+        let v3: i64 = add_verdict(pid, "combo", "/x\tARGS:keys", "false-positive", .None)?
+        let live2 = verdicts(pid)?
+        assert live2.len() == 2u64
+        let combo_value: str = ""
+        for v in live2 {
+            if v.id == v3 {
+                combo_value = (v.value ?? "").clone()
+            }
+        }
+        assert combo_value == "/x\tARGS:keys"
+
+        // withdraw: tombstone, not a shred
+        delete_verdict(pid, v1)?
+        // (v1 was already replaced by v2; tombstone v2 instead)
+        delete_verdict(pid, v2)?
+        assert verdicts(pid)?.len() == 1u64
+        let gone = deleted_verdicts(pid)?
+        assert gone.len() == 1u64
+
+        // undo ownership: only verdict-owned labels clear, never explicit
+        let rows = alerts_iter(pid, .None, false)?
+        let aid: i64 = rows[0].id
+        let ids: Vec<i64> = Vec.new<i64>()
+        ids.push(aid)
+        bulk_set_alert_label(pid, ids, .Some("false-positive"), .None, .Some("verdict:99"))?
+        let cleared: i64 = clear_verdict_labels(pid, 99i64)?
+        assert cleared == 1i64
+        let map = alert_label_map(pid)?
+        assert map.lookup(aid) == .Some(.None)
+    }
+}
+
+test "delete_project removes every owned row" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        fresh_db()?
+        let sample: Vec<str> = Vec.new<str>()
+        let pid: i64 = create_project("gone", demo_summary(), sample, "netnea")?
+        let reqs: Vec<fpwb.parsers.AccessRecord> = Vec.new<fpwb.parsers.AccessRecord>()
+        reqs.push(mk_request("u1", .Some(5)))
+        let tags: Vec<str> = Vec.new<str>()
+        tags.push("attack-sqli")
+        let alerts: Vec<fpwb.parsers.AlertRecord> = Vec.new<fpwb.parsers.AlertRecord>()
+        alerts.push(mk_alert("u1", 942100, "CRITICAL", "ARGS:keys", tags))
+        insert_dataset(pid, reqs, alerts)?
+        let _ = add_verdict(pid, "payload", "m", "false-positive", .None)?
+        delete_project(pid)?
+        assert get_project(pid)? is .None
+        assert alerts_iter(pid, .None, false)?.is_empty()
+        assert requests_iter(pid)?.is_empty()
+        assert verdicts(pid)?.is_empty()
+        let n: i64 = sql"SELECT COUNT(*) FROM alert_tags".scalar<i64>()?
+        assert n == 0i64
+    }
+}
+
+test "search escapes LIKE wildcards and groups its hits" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        fresh_db()?
+        let pid: i64 = create_project("p", demo_summary(), Vec.new<str>(), "netnea")?
+        let reqs: Vec<fpwb.parsers.AccessRecord> = Vec.new<fpwb.parsers.AccessRecord>()
+        reqs.push(mk_request("uid-abc", .Some(5)))
+        let alerts: Vec<fpwb.parsers.AlertRecord> = Vec.new<fpwb.parsers.AlertRecord>()
+        alerts.push(mk_alert("uid-abc", 942100, "CRITICAL", "ARGS:keys", Vec.new<str>()))
+        insert_dataset(pid, reqs, alerts)?
+        // plain substring finds the rule, the request, and the value
+        let (rules, reqs_h, vals) = search_project(pid, "uid", 8i64)?
+        assert rules.is_empty()
+        assert reqs_h.len() == 1u64
+        assert reqs_h[0].key == "uid-abc"
+        assert vals.len() == 0u64
+        // a % query must not match everything
+        let (rules2, reqs2, vals2) = search_project(pid, "%", 8i64)?
+        assert rules2.is_empty()
+        assert reqs2.is_empty()
+        assert vals2.is_empty()
+    }
+}

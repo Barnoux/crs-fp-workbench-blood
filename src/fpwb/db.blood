@@ -1,0 +1,892 @@
+/// SQLite storage for the CRS False-Positive Workbench (Blood port of app/db.py).
+///
+/// Third normal form:
+/// - every table is keyed by its determinant. Rule facts (msg, pl, attack
+///   class) live in rules(project_id, rule_id) — a per-PROJECT snapshot of
+///   what the logs actually ran, never rewritten by a later KB regeneration;
+///   alert tags live in alert_tags(alert_id, tag); combo verdicts in atomic
+///   uri/target columns; the ingest verification in ingest_stats scalars
+///   with the mismatch sample in a child table.
+/// - alerts carry only per-alert evidence: no copied rule facts, no
+///   severity-derived points (computed at read), no CSV tag lists. alerts.uri
+///   is the alert line's own [uri] evidence (path only) — a different fact
+///   from requests.uri (which carries the query string), not a copy of it.
+///   label_source distinguishes explicit labels (NULL) from pattern- and
+///   signature-owned labels so broad actions preserve explicit judgments.
+///
+/// Python opened one connection (one transaction) per call; here every
+/// write is one sql.tx_write and every read is a query — same shape.
+namespace fpwb.db
+
+// ------------------------------------------------------------------ schema
+
+pub const SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS projects(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  format TEXT
+);
+CREATE TABLE IF NOT EXISTS ingest_stats(
+  project_id INTEGER PRIMARY KEY,
+  requests INTEGER NOT NULL DEFAULT 0,
+  alerts INTEGER NOT NULL DEFAULT 0,
+  checked INTEGER NOT NULL DEFAULT 0,
+  mismatches INTEGER NOT NULL DEFAULT 0,
+  mass_requests INTEGER NOT NULL DEFAULT 0,
+  mass_alerts INTEGER NOT NULL DEFAULT 0,
+  independent_checked INTEGER NOT NULL DEFAULT 0,
+  joined_by_uri INTEGER NOT NULL DEFAULT 0,
+  joined_by_time INTEGER NOT NULL DEFAULT 0,
+  unjoined INTEGER NOT NULL DEFAULT 0,
+  app_host TEXT,
+  filtered_requests INTEGER NOT NULL DEFAULT 0,
+  filtered_waf INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS ingest_mismatch_sample(
+  project_id INTEGER NOT NULL,
+  position INTEGER NOT NULL,
+  uid TEXT NOT NULL,
+  PRIMARY KEY (project_id, position)
+);
+CREATE TABLE IF NOT EXISTS requests(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL,
+  unique_id TEXT NOT NULL,
+  client_ip TEXT, ts TEXT, method TEXT, uri TEXT, protocol TEXT,
+  status INTEGER, referer TEXT, user_agent TEXT, content_type TEXT,
+  score_in INTEGER, score_out INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_req_uid ON requests(project_id, unique_id);
+CREATE INDEX IF NOT EXISTS idx_req_score ON requests(project_id, score_in);
+CREATE TABLE IF NOT EXISTS rules(
+  project_id INTEGER NOT NULL,
+  rule_id INTEGER NOT NULL,
+  msg TEXT, pl INTEGER, attack_class TEXT,
+  PRIMARY KEY (project_id, rule_id)
+);
+CREATE TABLE IF NOT EXISTS alerts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL,
+  unique_id TEXT NOT NULL,
+  rule_id INTEGER NOT NULL,
+  severity TEXT,
+  uri TEXT,
+  target TEXT, matched_value TEXT, full_value TEXT,
+  data TEXT,
+  label TEXT, label_note TEXT,
+  label_source TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_al_rule ON alerts(project_id, rule_id);
+CREATE INDEX IF NOT EXISTS idx_al_uid ON alerts(project_id, unique_id);
+CREATE INDEX IF NOT EXISTS idx_al_label ON alerts(project_id, label);
+CREATE TABLE IF NOT EXISTS alert_tags(
+  alert_id INTEGER NOT NULL,
+  tag TEXT NOT NULL,
+  PRIMARY KEY (alert_id, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_al_tag ON alert_tags(tag);
+CREATE TABLE IF NOT EXISTS verdicts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  value TEXT,
+  uri TEXT,
+  target TEXT,
+  label TEXT NOT NULL,
+  note TEXT,
+  created_at TEXT NOT NULL,
+  deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_verdict_pat ON verdicts(project_id, kind, value);
+CREATE INDEX IF NOT EXISTS idx_verdict_combo ON verdicts(project_id, kind, uri, target);
+"""
+
+// ------------------------------------------------------------- row structs
+
+@derive(sql.Row)
+pub struct ProjectRow {
+    id: i64
+    name: str
+    created_at: str
+    format: Option<str> = .None
+}
+
+@derive(sql.Row)
+pub struct IngestStatsRow {
+    project_id: i64
+    requests: i64
+    alerts: i64
+    checked: i64
+    mismatches: i64
+    mass_requests: i64
+    mass_alerts: i64
+    independent_checked: i64
+    joined_by_uri: i64
+    joined_by_time: i64
+    unjoined: i64
+    app_host: Option<str> = .None
+    filtered_requests: i64
+    filtered_waf: i64
+}
+
+@derive(sql.Row)
+pub struct RequestRow {
+    id: i64
+    project_id: i64
+    unique_id: str
+    client_ip: Option<str> = .None
+    ts: Option<str> = .None
+    method: Option<str> = .None
+    uri: Option<str> = .None
+    protocol: Option<str> = .None
+    status: Option<i64> = .None
+    referer: Option<str> = .None
+    user_agent: Option<str> = .None
+    content_type: Option<str> = .None
+    score_in: Option<i64> = .None
+    score_out: Option<i64> = .None
+}
+
+@derive(sql.Row)
+pub struct RuleRow {
+    project_id: i64
+    rule_id: i64
+    msg: Option<str> = .None
+    pl: Option<i64> = .None
+    attack_class: Option<str> = .None
+}
+
+@derive(sql.Row)
+pub struct VerdictRow {
+    id: i64
+    project_id: i64
+    kind: str
+    value: Option<str> = .None
+    uri: Option<str> = .None
+    target: Option<str> = .None
+    label: str
+    note: Option<str> = .None
+    created_at: str
+    deleted_at: Option<str> = .None
+}
+
+@derive(sql.Row)
+priv struct UidRow {
+    uid: str
+}
+
+@derive(sql.Row)
+priv struct IdRow {
+    id: i64
+}
+
+@derive(sql.Row)
+priv struct ColInfoRow {
+    name: str
+}
+
+@derive(sql.Row)
+priv struct TagPairRow {
+    alert_id: i64
+    tag: str
+}
+
+// ---------------------------------------------------------- analysis shapes
+
+/// The ingest verification record: atomic stats plus the mismatch sample
+/// (Python: a dict with the same keys).
+pub struct IngestStats {
+    requests: i64
+    alerts: i64
+    checked: i64
+    mismatches: i64
+    mass_requests: i64
+    mass_alerts: i64
+    independent_checked: i64
+    joined_by_uri: i64
+    joined_by_time: i64
+    unjoined: i64
+    app_host: Option<str> = .None
+    filtered_requests: i64
+    filtered_waf: i64
+    mismatch_uids_sample: Vec<str> = Vec.new<str>()
+}
+
+pub fn IngestStats.zero() -> IngestStats {
+    IngestStats {
+        requests: 0, alerts: 0, checked: 0, mismatches: 0,
+        mass_requests: 0, mass_alerts: 0, independent_checked: 0,
+        joined_by_uri: 0, joined_by_time: 0, unjoined: 0,
+        filtered_requests: 0, filtered_waf: 0,
+    }
+}
+
+/// One alert in the analysis shape: the 3NF join already applied, the CSV
+/// tags split, points computed from severity (never stored).
+pub struct Alert {
+    id: i64
+    project_id: i64
+    unique_id: str
+    rule_id: i64
+    severity: Option<str> = .None
+    msg: str
+    pl: Option<i64> = .None
+    attack_class: Option<str> = .None
+    /// the alert line's own [uri] evidence (path only)
+    uri: str
+    target: Option<str> = .None
+    matched_value: Option<str> = .None
+    full_value: Option<str> = .None
+    data: Option<str> = .None
+    /// CSV of the alert's tags (the db shape) — tags_list is the split view
+    tags: str
+    tags_list: Vec<str> = Vec.new<str>()
+    label: Option<str> = .None
+    label_note: Option<str> = .None
+    /// verdict:<id> / signature:<key>; NULL = explicit
+    label_source: Option<str> = .None
+    /// severity points, computed at read
+    points: i64
+}
+
+/// The joined alert select (rule facts from rules, tags from alert_tags),
+/// as a composable Query (sql interpolation binds values, it never pastes
+/// text — composition goes through sql.join_queries).
+fn alert_select_q() -> sql.Query {
+    sql"""
+SELECT a.id AS id, a.project_id AS project_id, a.unique_id AS unique_id, a.rule_id AS rule_id,
+       a.severity AS severity,
+       COALESCE(r.msg, '') AS msg, r.pl AS pl, r.attack_class AS attack_class,
+       COALESCE(a.uri, '') AS uri,
+       a.target AS target, a.matched_value AS matched_value, a.full_value AS full_value, a.data AS data,
+       COALESCE(tg.tags, '') AS tags,
+       a.label AS label, a.label_note AS label_note, a.label_source AS label_source
+FROM alerts a
+LEFT JOIN rules r ON r.project_id = a.project_id AND r.rule_id = a.rule_id
+LEFT JOIN (SELECT t.alert_id AS alert_id, GROUP_CONCAT(t.tag) AS tags
+           FROM alert_tags t GROUP BY t.alert_id) tg ON tg.alert_id = a.id
+"""
+}
+
+@derive(sql.Row)
+priv struct AlertJoinRow {
+    id: i64
+    project_id: i64
+    unique_id: str
+    rule_id: i64
+    severity: Option<str> = .None
+    msg: str
+    pl: Option<i64> = .None
+    attack_class: Option<str> = .None
+    uri: str
+    target: Option<str> = .None
+    matched_value: Option<str> = .None
+    full_value: Option<str> = .None
+    data: Option<str> = .None
+    tags: str
+    label: Option<str> = .None
+    label_note: Option<str> = .None
+    label_source: Option<str> = .None
+}
+
+fn alert_from_row(move r: AlertJoinRow) -> Alert {
+    let tags_list: Vec<str> = Vec.new<str>()
+    if !r.tags.is_empty() {
+        for t in r.tags.split(",") {
+            if !t.is_empty() {
+                tags_list.push(t.clone())
+            }
+        }
+    }
+    let pts: i64 = fpwb.parsers.severity_points(r.severity ?? "")
+    Alert {
+        id: r.id,
+        project_id: r.project_id,
+        unique_id: r.unique_id,
+        rule_id: r.rule_id,
+        severity: r.severity,
+        msg: r.msg,
+        pl: r.pl,
+        attack_class: r.attack_class,
+        uri: r.uri,
+        target: r.target,
+        matched_value: r.matched_value,
+        full_value: r.full_value,
+        data: r.data,
+        tags: r.tags.clone(),
+        tags_list,
+        label: r.label,
+        label_note: r.label_note,
+        label_source: r.label_source,
+        points: pts,
+    }
+}
+
+// ------------------------------------------------------------------ clock
+
+/// UTC now as "%Y-%m-%d %H:%M:%SZ" (Python's db._now()).
+pub fn now_str() -> str needs { std.sys.Clock } {
+    let ts: std.time.Timestamp = std.sys.Clock.wall()
+    let secs: i64 = fpwb.parsers.floor_div(ts.ns, 1_000_000_000i64)
+    let days: i64 = fpwb.parsers.floor_div(secs, 86400i64)
+    let rem: i64 = secs - days * 86400i64
+    let (y, m, d) = fpwb.parsers.civil_from_days(days)
+    let s: str = std.text.with_capacity(20)
+    s.push(fpwb.parsers.pad_i64(y, 4))
+    s.push("-")
+    s.push(fpwb.parsers.pad_i64(m, 2))
+    s.push("-")
+    s.push(fpwb.parsers.pad_i64(d, 2))
+    s.push(" ")
+    s.push(fpwb.parsers.pad_i64(fpwb.parsers.floor_div(rem, 3600i64), 2))
+    s.push(":")
+    s.push(fpwb.parsers.pad_i64(fpwb.parsers.floor_div(rem, 60i64) % 60i64, 2))
+    s.push(":")
+    s.push(fpwb.parsers.pad_i64(rem % 60i64, 2))
+    s.push("Z")
+    s
+}
+
+// ------------------------------------------------------------- migrations
+
+/// The known tables (PRAGMA arguments cannot be bound parameters, so the
+/// table names are enumerated at compile time).
+priv enum DbTable {
+    Projects
+    IngestStats
+    Alerts
+    Verdicts
+}
+
+fn table_columns(t: DbTable) -> Vec<ColInfoRow> needs { sql.Db } fails { sql.Error } {
+    match t {
+        .Projects => sql"PRAGMA table_info(projects)".query_as<ColInfoRow>()?,
+        .IngestStats => sql"PRAGMA table_info(ingest_stats)".query_as<ColInfoRow>()?,
+        .Alerts => sql"PRAGMA table_info(alerts)".query_as<ColInfoRow>()?,
+        .Verdicts => sql"PRAGMA table_info(verdicts)".query_as<ColInfoRow>()?,
+    }
+}
+
+/// Does the table have this column? (A missing table has no columns.)
+fn has_column(t: DbTable, col: str) -> bool needs { sql.Db } {
+    let cols = table_columns(t) catch { _ => return false }
+    for c in cols {
+        if c.name == col {
+            return true
+        }
+    }
+    false
+}
+
+/// Idempotent schema evolution for current-shape databases.
+///
+/// The legacy pre-3NF rebuild paths (verify_json blobs, CSV-tag alerts,
+/// NOT-NULL combo values) live in the Python tool — a database in that
+/// shape should be migrated by it once; this port targets the 3NF schema
+/// and only performs the additive, idempotent steps.
+pub fn init_db() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.exec_script(SCHEMA_SQL)?
+    // additive columns on older 3NF-era databases
+    if !has_column(.Verdicts, "deleted_at") {
+        let _ = sql"ALTER TABLE verdicts ADD COLUMN deleted_at TEXT".exec()?
+    }
+    if !has_column(.Alerts, "uri") {
+        let _ = sql"ALTER TABLE alerts ADD COLUMN uri TEXT".exec()?
+    }
+    if !has_column(.Alerts, "label_source") {
+        let _ = sql"ALTER TABLE alerts ADD COLUMN label_source TEXT".exec()?
+    }
+    if !has_column(.IngestStats, "app_host") {
+        let _ = sql"ALTER TABLE ingest_stats ADD COLUMN app_host TEXT".exec()?
+    }
+    if !has_column(.IngestStats, "filtered_requests") {
+        let _ = sql"ALTER TABLE ingest_stats ADD COLUMN filtered_requests INTEGER NOT NULL DEFAULT 0".exec()?
+    }
+    if !has_column(.IngestStats, "filtered_waf") {
+        let _ = sql"ALTER TABLE ingest_stats ADD COLUMN filtered_waf INTEGER NOT NULL DEFAULT 0".exec()?
+    }
+    if !has_column(.Projects, "format") {
+        let _ = sql"ALTER TABLE projects ADD COLUMN format TEXT".exec()?
+    }
+    // Empty match evidence means "not captured", just like NULL.
+    let _ = sql"UPDATE alerts SET matched_value=NULL WHERE matched_value=''".exec()?
+    let _ = sql"UPDATE alerts SET full_value=NULL WHERE full_value=''".exec()?
+    // Backfill the ingest format: app scope or join stats mean caddy logs.
+    let _ = sql"UPDATE projects SET format='caddy' WHERE format IS NULL AND id IN
+        (SELECT project_id FROM ingest_stats WHERE app_host IS NOT NULL
+         OR joined_by_uri != 0 OR joined_by_time != 0 OR unjoined != 0)".exec()?
+    let _ = sql"UPDATE projects SET format='netnea' WHERE format IS NULL".exec()?
+    // The known-good-IP fast path is withdrawn: its verdicts move to the
+    // Deleted-verdicts ledger (labels they applied stay operative).
+    let stamp: str = now_str()
+    let _ = sql"UPDATE verdicts SET deleted_at=COALESCE(deleted_at, $stamp)
+        WHERE kind='ip' AND deleted_at IS NULL".exec()?
+}
+
+// ---------------------------------------------------------------- inserts
+
+/// Create a project and store its ingest verification (atomic stats,
+/// mismatch sample) as the audit record of the ingest.
+pub fn create_project(name: str, verify: fpwb.parsers.VerificationSummary, mismatch_sample: Vec<str>, fmt: str) -> i64
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let stamp: str = now_str()
+    let title: str = if name.is_empty() { "Untitled project" } else { name }
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let row: IdRow = tx.returning_one<IdRow>(sql"INSERT INTO projects(name, created_at, format)
+            VALUES($title, $stamp, $fmt) RETURNING id AS id")?
+        let pid: i64 = row.id
+        let host: Option<str> = verify.app_host
+        tx.exec(sql"INSERT INTO ingest_stats(project_id, app_host, requests, alerts, checked,
+            mismatches, mass_requests, mass_alerts, independent_checked, joined_by_uri,
+            joined_by_time, unjoined, filtered_requests, filtered_waf)
+            VALUES($pid, $host, ${verify.requests}, ${verify.alerts}, ${verify.checked},
+            ${verify.mismatches}, ${verify.mass_requests}, ${verify.mass_alerts},
+            ${verify.independent_checked},
+            ${verify.join_stats.lookup("joined_by_uri") ?? 0},
+            ${verify.join_stats.lookup("joined_by_time") ?? 0},
+            ${verify.join_stats.lookup("unjoined") ?? 0},
+            ${verify.join_stats.lookup("filtered_requests") ?? 0},
+            ${verify.join_stats.lookup("filtered_waf") ?? 0})")?
+        for pos in 0..mismatch_sample.len() {
+            let uid: str = mismatch_sample[pos].clone()
+            let p: i64 = pos.to_i64()
+            tx.exec(sql"INSERT INTO ingest_mismatch_sample(project_id, position, uid)
+                VALUES($pid, $p, $uid)")?
+        }
+        pid
+    })?
+}
+
+/// Store the ingested evidence: requests, per-project rule facts,
+/// per-alert evidence rows, per-alert tags (child table).
+pub fn insert_dataset(project_id: i64, requests: Vec<fpwb.parsers.AccessRecord>, alerts: Vec<fpwb.parsers.AlertRecord>)
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for r in requests {
+            tx.exec(sql"INSERT OR IGNORE INTO requests(project_id,unique_id,client_ip,ts,method,uri,protocol,
+                status,referer,user_agent,content_type,score_in,score_out)
+                VALUES($project_id, ${r.unique_id}, ${r.client_ip}, ${r.ts}, ${r.method}, ${r.uri},
+                ${r.protocol}, ${r.status}, ${r.referer}, ${r.user_agent}, ${r.content_type},
+                ${r.score_in}, ${r.score_out})")?
+        }
+        for a in alerts {
+            tx.exec(sql"INSERT OR IGNORE INTO rules(project_id, rule_id, msg, pl, attack_class)
+                VALUES($project_id, ${a.rule_id}, ${a.msg}, ${a.pl}, ${a.attack_class})")?
+        }
+        for a in alerts {
+            let tagged: bool = !a.tags.is_empty()
+            if tagged {
+                let row: IdRow = tx.returning_one<IdRow>(sql"INSERT INTO alerts(project_id,unique_id,rule_id,severity,uri,target,
+                    matched_value,full_value,data) VALUES($project_id, ${a.unique_id}, ${a.rule_id},
+                    ${a.severity}, ${a.uri}, ${a.target}, ${a.matched_value}, ${a.full_value}, ${a.data})
+                    RETURNING id AS id")?
+                let aid: i64 = row.id
+                for t in a.tags {
+                    let tag: str = t.clone()
+                    tx.exec(sql"INSERT OR IGNORE INTO alert_tags(alert_id, tag) VALUES($aid, $tag)")?
+                }
+            } else {
+                tx.exec(sql"INSERT INTO alerts(project_id,unique_id,rule_id,severity,uri,target,
+                    matched_value,full_value,data) VALUES($project_id, ${a.unique_id}, ${a.rule_id},
+                    ${a.severity}, ${a.uri}, ${a.target}, ${a.matched_value}, ${a.full_value}, ${a.data})")?
+            }
+        }
+    })?
+}
+
+// --------------------------------------------------------------- fetchers
+
+/// Project rows with their dataset sizes, newest first.
+pub fn projects() -> Vec<ProjectRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT p.id AS id, p.name AS name, p.created_at AS created_at, p.format AS format,
+        (SELECT COUNT(*) FROM requests r WHERE r.project_id=p.id) AS n_requests,
+        (SELECT COUNT(*) FROM alerts a WHERE a.project_id=p.id) AS n_alerts
+        FROM projects p ORDER BY p.id DESC".query_as<ProjectRow>()?
+}
+
+/// Project row with its ingest verification record (audit snapshot).
+pub fn get_project(pid: i64) -> Option<ProjectRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, created_at, format FROM projects WHERE id=$pid".query_opt<ProjectRow>()?
+}
+
+/// Newest project with this exact name (the demo-load dedup looks here).
+pub fn find_project_by_name(name: str) -> Option<ProjectRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, created_at, format FROM projects WHERE name=$name ORDER BY id DESC LIMIT 1".query_opt<ProjectRow>()?
+}
+
+/// The ingest verification record: atomic stats plus the mismatch sample.
+pub fn ingest_stats(pid: i64) -> IngestStats needs { sql.Db } fails { sql.Error } {
+    match sql"SELECT project_id, requests, alerts, checked, mismatches, mass_requests, mass_alerts,
+        independent_checked, joined_by_uri, joined_by_time, unjoined, app_host,
+        filtered_requests, filtered_waf FROM ingest_stats WHERE project_id=$pid".query_opt<IngestStatsRow>()? {
+        .Some(row) => {
+            let sample_rows: Vec<UidRow> = sql"SELECT uid FROM ingest_mismatch_sample
+                WHERE project_id=$pid ORDER BY position".query_as<UidRow>()?
+            let sample: Vec<str> = collect_uids(sample_rows)
+            IngestStats {
+                requests: row.requests,
+                alerts: row.alerts,
+                checked: row.checked,
+                mismatches: row.mismatches,
+                mass_requests: row.mass_requests,
+                mass_alerts: row.mass_alerts,
+                independent_checked: row.independent_checked,
+                joined_by_uri: row.joined_by_uri,
+                joined_by_time: row.joined_by_time,
+                unjoined: row.unjoined,
+                app_host: row.app_host,
+                filtered_requests: row.filtered_requests,
+                filtered_waf: row.filtered_waf,
+                mismatch_uids_sample: sample,
+            }
+        }
+        .None => IngestStats.zero(),
+    }
+}
+
+fn collect_uids(rows: Vec<UidRow>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for r in rows {
+        out.push(r.uid.clone())
+    }
+    out
+}
+
+/// Delete a project and every row it owns.
+pub fn delete_project(pid: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        tx.exec(sql"DELETE FROM alert_tags WHERE alert_id IN
+            (SELECT id FROM alerts WHERE project_id=$pid)")?
+        tx.exec(sql"DELETE FROM alerts WHERE project_id=$pid")?
+        tx.exec(sql"DELETE FROM rules WHERE project_id=$pid")?
+        tx.exec(sql"DELETE FROM requests WHERE project_id=$pid")?
+        tx.exec(sql"DELETE FROM verdicts WHERE project_id=$pid")?
+        tx.exec(sql"DELETE FROM ingest_stats WHERE project_id=$pid")?
+        tx.exec(sql"DELETE FROM ingest_mismatch_sample WHERE project_id=$pid")?
+        let _ = tx.exec(sql"DELETE FROM projects WHERE id=$pid")?
+    })?
+}
+
+/// All request rows, ordered by descending incoming score then id.
+pub fn requests_iter(pid: i64) -> Vec<RequestRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, project_id, unique_id, client_ip, ts, method, uri, protocol, status,
+        referer, user_agent, content_type, score_in, score_out
+        FROM requests WHERE project_id=$pid ORDER BY score_in DESC, id ASC".query_as<RequestRow>()?
+}
+
+/// One request row.
+pub fn get_request(pid: i64, uid: str) -> Option<RequestRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, project_id, unique_id, client_ip, ts, method, uri, protocol, status,
+        referer, user_agent, content_type, score_in, score_out
+        FROM requests WHERE project_id=$pid AND unique_id=$uid".query_opt<RequestRow>()?
+}
+
+/// Label alerts and record their source; NULL source means explicit judgment.
+pub fn bulk_set_alert_label(pid: i64, alert_ids: Vec<i64>, label: Option<str>, note: Option<str>, source: Option<str>)
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for aid in alert_ids {
+            tx.exec(sql"UPDATE alerts SET label=$label, label_note=$note, label_source=$source
+                WHERE project_id=$pid AND id=$aid")?
+        }
+    })?
+}
+
+/// Label all alerts of one match group on a request (NULL-safe comparison).
+/// Returns the number of rows changed.
+pub fn label_alert_group(pid: i64, uid: str, rule_id: i64, target: str,
+                         matched_value: Option<str>, full_value: Option<str>,
+                         label: Option<str>, note: Option<str>) -> i64
+    needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE alerts SET label=$label, label_note=$note, label_source=NULL
+        WHERE project_id=$pid AND unique_id=$uid AND rule_id=$rule_id AND target=$target
+        AND matched_value IS $matched_value AND full_value IS $full_value".exec()?
+}
+
+/// alert id -> label, for all alerts of a project.
+pub fn alert_label_map(pid: i64) -> Map<i64, Option<str>> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<LabelRow> = sql"SELECT id, label FROM alerts WHERE project_id=$pid".query_as<LabelRow>()?
+    let out: Map<i64, Option<str>> = Map.new<i64, Option<str>>()
+    for r in rows {
+        out.insert(r.id, r.label.clone())
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct LabelRow {
+    id: i64
+    label: Option<str> = .None
+}
+
+/// All alert rows in the analysis shape. With `crs_only`, CRS alerts only
+/// (rule_id >= 900000): the analyst's own 900-series rules never mix into
+/// CRS analysis.
+pub fn alerts_iter(pid: i64, rule_id: Option<i64>, crs_only: bool) -> Vec<Alert>
+    needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<AlertJoinRow> = alerts_join(pid, rule_id, crs_only, .None)?
+    let out: Vec<Alert> = Vec.new<Alert>()
+    for i in 0..rows.len() {
+        out.push(alert_from_row(rows.get_cloned(i) ?? continue))
+    }
+    out
+}
+
+/// CRS alerts only.
+pub fn crs_alerts_iter(pid: i64, rule_id: Option<i64>) -> Vec<Alert> needs { sql.Db } fails { sql.Error } {
+    alerts_iter(pid, rule_id, true)?
+}
+
+/// Alerts of one request, ordered by rule then id. CRS only by default.
+pub fn request_alerts(pid: i64, uid: str, crs_only: bool) -> Vec<Alert>
+    needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<AlertJoinRow> = alerts_join(pid, .None, crs_only, .Some(uid.clone()))?
+    let out: Vec<Alert> = Vec.new<Alert>()
+    for i in 0..rows.len() {
+        out.push(alert_from_row(rows.get_cloned(i) ?? continue))
+    }
+    out
+}
+
+/// CRS alerts of one request.
+pub fn crs_request_alerts(pid: i64, uid: str) -> Vec<Alert> needs { sql.Db } fails { sql.Error } {
+    request_alerts(pid, uid, true)?
+}
+
+/// The joined alert select with its filters, composed from parts (the tag
+/// subquery no longer needs the project scope: alert ids are unique).
+fn alerts_join(pid: i64, rule_id: Option<i64>, crs_only: bool, uid: Option<str>)
+    -> Vec<AlertJoinRow> needs { sql.Db } fails { sql.Error } {
+    let parts: Vec<sql.Query> = Vec.new<sql.Query>()
+    parts.push(alert_select_q())
+    parts.push(sql" WHERE a.project_id=$pid")
+    if crs_only {
+        parts.push(sql" AND a.rule_id >= 900000")
+    }
+    match rule_id {
+        .Some(rid) => parts.push(sql" AND a.rule_id=$rid"),
+        .None => { }
+    }
+    match uid {
+        .Some(u) => {
+            parts.push(sql" AND a.unique_id=$u")
+            parts.push(sql" ORDER BY a.rule_id, a.id")
+        }
+        .None => parts.push(sql" ORDER BY a.id"),
+    }
+    let q: sql.Query = sql.join_queries(parts.view_of(), "")
+    q.query_as<AlertJoinRow>()?
+}
+
+/// rule_id -> the project's snapshot of the rule facts (msg, pl, class).
+pub fn rule_facts(pid: i64) -> Map<i64, RuleRow> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<RuleRow> = sql"SELECT project_id, rule_id, msg, pl, attack_class
+        FROM rules WHERE project_id=$pid".query_as<RuleRow>()?
+    let out: Map<i64, RuleRow> = Map.new<i64, RuleRow>()
+    for r in rows {
+        out.insert(r.rule_id, r.clone())
+    }
+    out
+}
+
+// --------------------------------------------------------------- verdicts
+
+/// Record a generalizable verdict pattern (payload / param / combo).
+///
+/// A verdict on a payload means "this exact content is benign (or an
+/// attack)" — it relates to every alert the payload triggers, under any
+/// rule. Last judgment wins for a given pattern.
+pub fn add_verdict(pid: i64, kind: str, value: str, label: str, note: Option<str>) -> i64
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let (uri, target) = combo_parts(kind, value)
+    let val: Option<str> = if kind == "combo" { .None } else { .Some(value.clone()) }
+    // the pattern match binds empty strings, never NULL (Python: `x or ""`)
+    let mval: str = val ?? ""
+    let muri: str = uri ?? ""
+    let mtarget: str = target ?? ""
+    let stamp: str = now_str()
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        tx.exec(sql"DELETE FROM verdicts WHERE project_id=$pid AND kind=$kind
+            AND COALESCE(value,'')=$mval AND COALESCE(uri,'')=$muri AND COALESCE(target,'')=$mtarget")?
+        let row: IdRow = tx.returning_one<IdRow>(sql"INSERT INTO verdicts(project_id,kind,value,uri,target,label,note,created_at)
+            VALUES($pid, $kind, $val, $uri, $target, $label, $note, $stamp) RETURNING id AS id")?
+        row.id
+    })?
+}
+
+/// Combo patterns are stored atomically: 'uri<TAB>target' -> (uri, target).
+fn combo_parts(kind: str, value: str) -> (Option<str>, Option<str>) {
+    if kind == "combo" {
+        let v: str = value.clone()
+        if v.contains("\t") {
+            let cut: u64 = v.find("\t") ?? v.len()
+            return (.Some(v[..cut].clone()), .Some(v[cut + 1..v.len()].clone()))
+        }
+        return (.Some(v), .Some(""))
+    }
+    (.None, .None)
+}
+
+/// One verdict pattern in the analysis shape: combos re-join their
+/// uri/target into the "uri<TAB>target" value.
+pub struct Verdict {
+    id: i64
+    project_id: i64
+    kind: str
+    /// payload string | ip | "uri<TAB>target" for combos
+    value: Option<str> = .None
+    uri: Option<str> = .None
+    target: Option<str> = .None
+    label: str
+    note: Option<str> = .None
+    created_at: str
+    deleted_at: Option<str> = .None
+}
+
+fn verdict_from_row(move r: VerdictRow) -> Verdict {
+    let value: Option<str> = if r.kind == "combo" {
+        .Some("${r.uri ?? ""}\t${r.target ?? ""}")
+    } else {
+        r.value
+    }
+    Verdict {
+        id: r.id,
+        project_id: r.project_id,
+        kind: r.kind,
+        value,
+        uri: r.uri,
+        target: r.target,
+        label: r.label,
+        note: r.note,
+        created_at: r.created_at,
+        deleted_at: r.deleted_at,
+    }
+}
+
+fn verdict_rows(pid: i64, deleted: bool) -> Vec<Verdict> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<VerdictRow> = if deleted {
+        sql"SELECT id, project_id, kind, value, uri, target, label, note, created_at, deleted_at
+            FROM verdicts WHERE project_id=$pid AND deleted_at IS NOT NULL
+            ORDER BY deleted_at DESC, id DESC".query_as<VerdictRow>()?
+    } else {
+        sql"SELECT id, project_id, kind, value, uri, target, label, note, created_at, deleted_at
+            FROM verdicts WHERE project_id=$pid AND deleted_at IS NULL
+            ORDER BY id DESC".query_as<VerdictRow>()?
+    }
+    let out: Vec<Verdict> = Vec.new<Verdict>()
+    for i in 0..rows.len() {
+        out.push(verdict_from_row(rows.get_cloned(i) ?? continue))
+    }
+    out
+}
+
+/// Live verdict patterns only (withdrawn ones are tombstones).
+pub fn verdicts(pid: i64) -> Vec<Verdict> needs { sql.Db } fails { sql.Error } {
+    verdict_rows(pid, false)?
+}
+
+/// Withdrawn verdict patterns: the recorded judgment and its reason, kept
+/// so labels they left behind are never orphaned.
+pub fn deleted_verdicts(pid: i64) -> Vec<Verdict> needs { sql.Db } fails { sql.Error } {
+    verdict_rows(pid, true)?
+}
+
+/// Withdraw a verdict pattern (tombstone, not a shred): the labels it
+/// applied stay operative, and the reason stays queryable.
+pub fn delete_verdict(pid: i64, vid: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let stamp: str = now_str()
+    let _ = sql"UPDATE verdicts SET deleted_at=$stamp WHERE project_id=$pid AND id=$vid".exec()?
+}
+
+/// Undo a pattern action: withdraw the labels this verdict applied.
+///
+/// Only alerts OWNED by this verdict (label_source = verdict:<id>) are
+/// cleared — explicit judgments (NULL source) and other patterns' labels
+/// are untouched, so undo can never erase a judgment it did not make.
+pub fn clear_verdict_labels(pid: i64, vid: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let source: str = "verdict:${vid}"
+    sql"UPDATE alerts SET label=NULL, label_note=NULL, label_source=NULL
+        WHERE project_id=$pid AND label_source=$source".exec()?
+}
+
+// ----------------------------------------------------------------- search
+
+/// A quick-jump (Ctrl+K) search hit.
+pub struct SearchHit {
+    /// rule_id / unique_id / value depending on the group
+    key: str
+    /// msg / uri / "" depending on the group
+    text: str
+    /// score_in for request hits
+    score: Option<i64> = .None
+}
+
+@derive(sql.Row)
+priv struct RuleHitRow {
+    rule_id: i64
+    msg: Option<str> = .None
+}
+
+@derive(sql.Row)
+priv struct ReqHitRow {
+    unique_id: str
+    uri: Option<str> = .None
+    score_in: Option<i64> = .None
+}
+
+@derive(sql.Row)
+priv struct ValHitRow {
+    v: Option<str> = .None
+}
+
+/// Quick-jump search across rules, requests, and payload values.
+///
+/// Substring match, LIKE wildcards in the query escaped.
+pub fn search_project(pid: i64, q: str, limit: i64) -> (Vec<SearchHit>, Vec<SearchHit>, Vec<SearchHit>)
+    needs { sql.Db } fails { sql.Error } {
+    let like: str = like_escape(q)
+    let lim: i64 = limit
+    let rule_rows: Vec<RuleHitRow> = sql"SELECT rule_id, msg FROM rules WHERE project_id=$pid AND
+        (CAST(rule_id AS TEXT) LIKE $like ESCAPE '\\' OR msg LIKE $like ESCAPE '\\')
+        ORDER BY rule_id LIMIT $lim".query_as<RuleHitRow>()?
+    let rules: Vec<SearchHit> = Vec.new<SearchHit>()
+    for r in rule_rows {
+        rules.push(SearchHit { key: "${r.rule_id}", text: r.msg.clone() ?? "", score: .None })
+    }
+    let req_rows: Vec<ReqHitRow> = sql"SELECT unique_id, uri, score_in FROM requests WHERE project_id=$pid AND
+        (unique_id LIKE $like ESCAPE '\\' OR uri LIKE $like ESCAPE '\\')
+        ORDER BY score_in DESC, id ASC LIMIT $lim".query_as<ReqHitRow>()?
+    let reqs: Vec<SearchHit> = Vec.new<SearchHit>()
+    for r in req_rows {
+        reqs.push(SearchHit { key: r.unique_id.clone(), text: r.uri.clone() ?? "", score: r.score_in })
+    }
+    let val_rows: Vec<ValHitRow> = sql"SELECT v FROM (
+          SELECT full_value AS v FROM alerts WHERE project_id=$pid AND full_value LIKE $like ESCAPE '\\'
+          UNION SELECT matched_value AS v FROM alerts WHERE project_id=$pid AND matched_value LIKE $like ESCAPE '\\'
+        ) WHERE v IS NOT NULL AND v <> '' LIMIT $lim".query_as<ValHitRow>()?
+    let vals: Vec<SearchHit> = Vec.new<SearchHit>()
+    for r in val_rows {
+        vals.push(SearchHit { key: r.v.clone() ?? "", text: "", score: .None })
+    }
+    (rules, reqs, vals)
+}
+
+/// "%q%" with LIKE wildcards escaped (Python's escaping).
+fn like_escape(q: str) -> str {
+    let bytes: Vec<u8> = Vec.new<u8>()
+    for i in 0..q.len() {
+        let b: u8 = q.byte(i)
+        if b == 92u8 || b == 37u8 || b == 95u8 {
+            bytes.push_byte(92u8)
+        }
+        bytes.push_byte(b)
+    }
+    let all: Vec<u8> = Vec.with_capacity<u8>(bytes.len() + 2)
+    all.push_byte(37u8)
+    for i in 0..bytes.len() {
+        all.push_byte(bytes[i])
+    }
+    all.push_byte(37u8)
+    std.text.from_utf8(all) catch { _ => q.clone() }
+}

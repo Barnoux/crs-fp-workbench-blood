@@ -112,7 +112,7 @@ fn caddy_ts(epoch: f64) -> Option<str> {
 }
 
 /// Floor division (Python `//` semantics for our positive divisors).
-fn floor_div(a: i64, b: i64) -> i64 {
+pub fn floor_div(a: i64, b: i64) -> i64 {
     let q: i64 = a / b
     if (a % b != 0i64) && ((a < 0i64) != (b < 0i64)) {
         q - 1
@@ -122,7 +122,7 @@ fn floor_div(a: i64, b: i64) -> i64 {
 }
 
 /// Howard Hinnant's civil_from_days: days since 1970-01-01 -> (y, m, d).
-fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+pub fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
     let z: i64 = z_in + 719468i64
     let era: i64 = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
     let doe: i64 = z - era * 146097i64
@@ -137,7 +137,7 @@ fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
 }
 
 /// Zero-pad an integer to `width` digits (Python "%0Nd").
-fn pad_i64(n: i64, width: u64) -> str {
+pub fn pad_i64(n: i64, width: u64) -> str {
     let digits: Vec<str> = Vec.new<str>()
     let v0: i64 = if n < 0i64 { -n } else { n }
     loop (v: i64 = v0) {

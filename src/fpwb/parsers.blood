@@ -593,6 +593,8 @@ pub struct VerificationSummary {
     mass_alerts: i64
     independent_checked: i64
     join_stats: Map<str, i64>
+    /// caddy: the one app this ingest covers (Python: added by the caller)
+    app_host: Option<str> = .None
 }
 
 pub fn IngestResult.verification_summary(res: IngestResult) -> VerificationSummary {
