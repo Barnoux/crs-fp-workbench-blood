@@ -8,3 +8,4 @@ workbench.db*
 target/
 .staging/
 .ux-review/
+crs-fp-workbench.db*

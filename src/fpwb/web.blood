@@ -953,6 +953,7 @@ fn worklist_rank_key(c: fpwb.analysis.Cluster) -> (i64, i64, i64) {
 fn handle_worklist(req: http.Request, pid: i64) -> http.Response
     needs { sql.Db } fails { sql.Error } {
     let lens: str = qp(req, "lens")
+    let lens: str = if lens == "" { "rules" } else { lens }
     if lens != "rules" && lens != "endpoints" {
         // a mistyped/bookmarked lens falls back to the default queue
         return http.Response.status(302u16).with_added_header("Location", "/p/${pid}")

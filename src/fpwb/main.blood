@@ -1,9 +1,40 @@
 namespace fpwb
 
-/// Entry point: serves the workbench on the loopback interface.
-pub fn main() fails { std.sys.IoError } {
+/// Entry point: open the workbench database (file-backed SQLite, in the
+/// working directory), run the migrations, and serve the web app on the
+/// loopback interface — the same surface the test suite drives through
+/// http.Call.Loopback. Run from the repository root so the static assets
+/// (app/static/) and the demo logs (demo/) resolve.
+pub fn main() -> u8 {
     provide { std.sys.Host } {
-        std.sys.Stdio.write_out("crs-fp-workbench: scaffold\n")?
+        let code: u8 = try {
+            provide { sql.sqlite.Open("crs-fp-workbench.db", .{}) } {
+                fpwb.db.init_db()?
+                provide { fpwb.web.WebApp } {
+                    std.sys.Stdio.eprintln("crs-fp-workbench: http://127.0.0.1:8000")
+                    std.sys.Stdio.eprintln("(Ctrl+C to stop; the database is crs-fp-workbench.db in this directory)")
+                    try {
+                        http.serve(8000)?
+                        0u8
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Stdio.eprintln("error: failed to serve HTTP on port 8000")
+                            1u8
+                        }
+                        err => {
+                            std.sys.Stdio.eprintln("error: ${std.text.show(err)}")
+                            1u8
+                        }
+                    }
+                }
+            }
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("error: ${std.text.show(err)}")
+                2u8
+            }
+        }
+        code
     }
 }
 

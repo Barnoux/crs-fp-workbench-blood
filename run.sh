@@ -1,2 +1,8 @@
 #!/bin/sh
-exec "$(dirname "$0")/.venv/bin/uvicorn" app.main:app --host 127.0.0.1 --port 8000 --reload "$@"
+# CRS FP Workbench (Blood): check, then serve on http://127.0.0.1:8000.
+# Run from the repository root (static assets and demo logs resolve
+# relative to the working directory).
+set -e
+command -v blood >/dev/null 2>&1 || { echo "Error: blood not on PATH." >&2; exit 1; }
+blood check
+exec blood run

@@ -1,18 +1,13 @@
 @echo off
-rem Windows equivalent of run.sh: launch the workbench with the project venv.
+rem CRS FP Workbench (Blood): check, then serve on http://127.0.0.1:8000.
+rem Run from the repository root (static assets and demo logs resolve
+rem relative to the working directory).
 setlocal
-set "ROOT=%~dp0"
-set "VENV_PYTHON=%ROOT%.venv\Scripts\python.exe"
-
-if not exist "%VENV_PYTHON%" (
-    echo Error: virtualenv not found at %ROOT%.venv
-    echo Create it first:
-    echo   python -m venv .venv
-    echo   .venv\Scripts\pip install -r requirements.txt
+where blood.exe >nul 2>nul
+if errorlevel 1 (
+    echo Error: blood.exe not on PATH. Install the Blood toolchain first.
     exit /b 1
 )
-
-rem Run from the project root so app.main resolves, even when double-clicked.
-pushd "%ROOT%"
-"%VENV_PYTHON%" -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload %*
-popd
+blood check
+if errorlevel 1 exit /b 1
+blood run

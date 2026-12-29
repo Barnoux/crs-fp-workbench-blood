@@ -120,6 +120,11 @@ test "worklist serves both lenses with the demo numbers" {
         let r1: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local.test/projects/demo"))?
         let loc: str = r1.header("location") ?? ""
         assert loc.starts_with("/p/")
+        // no lens at all: the default rules queue renders (200), never a
+        // redirect loop
+        let wr0: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}"))?
+        assert wr0.status == 200u16
+        assert body_text(wr0).contains("By rule")
         // the rules lens: the queue table, ranked owed-judgment first
         let wr: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}?lens=rules"))?
         assert wr.status == 200u16
