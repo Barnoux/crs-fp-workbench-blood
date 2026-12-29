@@ -396,3 +396,38 @@ test "signature siblings share the exact (rule, uri, target, value)" {
         assert none.len() == 0u64
     }
 }
+
+@timeout(ms: 120000)
+test "hotspots rank blind spots first with reference numbers" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let hs = hotspots(pid, 5)?
+        assert hs.len() == 123u64
+        let first = hs[0]
+        assert first.uri == "/drupal/sites/default/files/css/{id}"
+        assert first.target == "REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca"
+        assert first.alerts == 1091u64
+        assert first.mass == 5455i64
+        assert first.reqs == 1091u64
+        assert first.blocked == 1091u64
+        assert first.blocked_unrev == 1091u64
+        assert first.n_unrev == 1091u64
+        // the top_values surface the matching payload
+        assert first.top_values.len() > 0u64
+        assert first.top_values[0].0 == "0x034"
+        assert first.top_values[0].1 == 1091i64
+        assert first.rules.len() > 0u64
+        assert first.rules[0].0 == 942450
+        assert first.labels.len() > 0u64
+        // third row: the heavy quickedit tuple
+        let third = hs[2]
+        assert third.uri == "/drupal/index.php/quickedit/metadata"
+        assert third.target == "ARGS_NAMES:fields[]"
+        assert third.alerts == 6650u64
+        // the demo carries no custom (900-series) rules
+        let crs = custom_rules(pid, 5)?
+        assert crs.len() == 0u64
+        let gaps = coverage_gaps(pid)?
+        assert gaps.len() == 0u64
+    }
+}
