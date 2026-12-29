@@ -427,3 +427,140 @@ test "cluster pages serve the hunt and pattern verdicts record" {
         }
     }
 }
+
+@timeout(ms: 180000)
+test "explore serves the views; correlate pivots; coverage and search serve" {
+    provide { std.sys.Host, sql.sqlite.Memory, WebApp, http.Call.Loopback } {
+        fpwb.db.init_db()?
+        let r1: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local.test/projects/demo"))?
+        let loc: str = r1.header("location") ?? ""
+        // explore: the default pivot view
+        let ex: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/explore"))?
+        assert ex.status == 200u16
+        let t: str = body_text(ex)
+        assert t.contains("<h1>Explore")
+        assert t.contains("Group by")
+        assert t.contains("score mass")
+        assert t.contains("data-pv-kind=")
+        // the requests view: score filter + pagination copy
+        let vrq: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/explore?view=requests&score=ge:171"))?
+        assert vrq.status == 200u16
+        let vt: str = body_text(vrq)
+        assert vt.contains("<h2>Requests")
+        assert vt.contains("matching")
+        assert vt.contains("href=\"${loc}/req/")
+        // an invalid score filter re-renders with guidance, not a 500
+        let bq: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/explore?view=requests&score=bogus"))?
+        assert bq.status == 200u16
+        assert body_text(bq).contains("Invalid score filter")
+        // unknown view / dimension fall back with an inline notice
+        let uv: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/explore?view=bogus"))?
+        assert body_text(uv).contains("Unknown explore view")
+        let ud: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/explore?view=pivot&dim=bogus"))?
+        assert body_text(ud).contains("Unknown pivot dimension")
+        // the other views render their cards
+        let ov: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/explore?view=outliers"))?
+        assert body_text(ov).contains("Outliers")
+        let dv: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/explore?view=duplicates"))?
+        assert body_text(dv).contains("Parameter pollution")
+        let iv: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/explore?view=ips"))?
+        assert body_text(iv).contains("Source IPs")
+        // correlate: by client IP (the demo is all 127.0.0.1)
+        let cr: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/correlate?kind=ip&value=127.0.0.1"))?
+        assert cr.status == 200u16
+        let ct: str = body_text(cr)
+        assert ct.contains("Correlate:")
+        assert ct.contains("Matched requests")
+        assert ct.contains("Alerts on those requests")
+        // no value to correlate: the 400 guidance page
+        let cn: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/correlate?kind=value"))?
+        assert cn.status == 400u16
+        assert body_text(cn).contains("Nothing to correlate")
+        // old bookmarks redirect
+        let hr: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/hunt?view=outliers"))?
+        assert hr.status == 302u16
+        let hl: str = hr.header("location") ?? ""
+        assert hl.starts_with("/p/")
+        assert hl.ends_with("/explore?view=outliers")
+        let hs: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/hotspots"))?
+        assert hs.status == 302u16
+        assert (hs.header("location") ?? "").contains("?lens=endpoints")
+        let cu: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/custom-rules"))?
+        assert cu.status == 302u16
+        assert (cu.header("location") ?? "").contains("/coverage")
+        // coverage renders the rules and the gaps
+        let cv: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/coverage"))?
+        assert cv.status == 200u16
+        assert body_text(cv).contains("<h1>Coverage")
+        // quick search: JSON with rules; short queries answer empty
+        let sr: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/search?q=942100"))?
+        assert sr.status == 200u16
+        let st: str = body_text(sr)
+        assert st.contains("rules")
+        assert st.contains("942100")
+        let sn: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/search?q=9"))?
+        assert body_text(sn).contains("rules")
+        assert body_text(sn).contains("requests")
+        // unknown project
+        let miss: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test/p/99/explore"))?
+        assert miss.status == 404u16
+        assert body_text(miss).contains("Unknown project 99")
+    }
+}
+
+@timeout(ms: 180000)
+test "project-scoped payload verdicts record from the pivot flow" {
+    provide { std.sys.Host, sql.sqlite.Memory, WebApp, http.Call.Loopback } {
+        fpwb.db.init_db()?
+        let r1: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local.test/projects/demo"))?
+        let loc: str = r1.header("location") ?? ""
+        let enc_v: str = url_enc("union select from users")
+        // the pivot card on the explore pivot for a real demo payload
+        let pcq: http.ClientRequest = http.ClientRequest.get("http://local.test${loc}/explore?view=pivot&dim=value&q=${enc_v}")
+        let pc: http.ClientResponse = http.Call.execute(pcq)?
+        assert pc.status == 200u16
+        assert body_text(pc).contains("no judgment on this exact value yet")
+        // POST the verdict: 303 back to judgments with the undo receipt
+        let body: str = "value=union select from users&label=false-positive&note=benign scanner noise"
+        let pq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/label-value")
+            .with_bytes_body(std.bytes.of_str(body))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let pr: http.ClientResponse = http.Call.execute(pq)?
+        assert pr.status == 303u16
+        let pl: str = pr.header("location") ?? ""
+        assert pl.contains("/judgments")
+        assert pl.contains("fpwb_undo")
+        // the verdict pattern is live and pattern-owned alerts carry the label
+        let vq: http.ClientRequest = http.ClientRequest.get("http://local.test${loc}/explore?view=pivot&dim=value&q=${enc_v}")
+        let vr: http.ClientResponse = http.Call.execute(vq)?
+        let vt: str = body_text(vr)
+        assert vt.contains("this exact value already carries a judgment")
+        // a re-POST without a note: the justification is required
+        let nq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/label-value")
+            .with_bytes_body(std.bytes.of_str("value=union select from users&label=true-positive&note="))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let nr: http.ClientResponse = http.Call.execute(nq)?
+        assert nr.status == 400u16
+        assert body_text(nr).contains("justification is required")
+        // unknown verdicts are refused
+        let uq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/label-value")
+            .with_bytes_body(std.bytes.of_str("value=x&label=suspicious&note=y"))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let ur: http.ClientResponse = http.Call.execute(uq)?
+        assert ur.status == 400u16
+        assert body_text(ur).contains("Unknown verdict")
+        // missing label choice / missing value
+        let mq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/label-value")
+            .with_bytes_body(std.bytes.of_str("value=x&label="))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let mr: http.ClientResponse = http.Call.execute(mq)?
+        assert mr.status == 400u16
+        assert body_text(mr).contains("Choose a verdict first")
+        let xq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/label-value")
+            .with_bytes_body(std.bytes.of_str("value=&label=false-positive&note=y"))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let xr: http.ClientResponse = http.Call.execute(xq)?
+        assert xr.status == 400u16
+        assert body_text(xr).contains("Missing value")
+    }
+}

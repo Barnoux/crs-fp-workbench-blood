@@ -815,11 +815,11 @@ pub fn clear_verdict_labels(pid: i64, vid: i64) -> i64 needs { sql.Db } fails { 
 /// A quick-jump (Ctrl+K) search hit.
 pub struct SearchHit {
     /// rule_id / unique_id / value depending on the group
-    key: str
+    pub key: str
     /// msg / uri / "" depending on the group
-    text: str
+    pub text: str
     /// score_in for request hits
-    score: Option<i64> = .None
+    pub score: Option<i64> = .None
 }
 
 @derive(sql.Row)
