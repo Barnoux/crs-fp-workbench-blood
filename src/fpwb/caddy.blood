@@ -1,0 +1,925 @@
+/// Caddy/Coraza log ingestion (Blood port of the caddy half of app/parsers.py).
+///
+/// Caddy JSON logs: one JSON object per line. Relevant loggers:
+///   http.log.access[.name] -> "handled request" entries (the access log)
+///   http.handlers.waf       -> Coraza alerts and structured "WAF rule
+///                              violation detected" entries (blocked
+///                              transactions) carrying the hostname + unique_id
+/// Coraza deduplicates multiple matches of one rule into a single line with
+/// [data_match_N] pairs — these are expanded back into one alert per match.
+namespace fpwb.parsers
+
+// ------------------------------------------------------------ json helpers
+
+/// Object member lookup on a decoded JSON value.
+fn jfield(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// A string member, cloned.
+fn jstr(v: std.json.Value, key: str) -> Option<str> {
+    match jfield(v, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+/// A number member parsed as f64 (the JSON number keeps its exact text).
+fn jf64(v: std.json.Value, key: str) -> Option<f64> {
+    match jfield(v, key) {
+        .Some(.Number { value }) => .Some(std.num.parse_f64(value.text) catch { _ => return .None }),
+        _ => .None,
+    }
+}
+
+/// An integer member (status codes).
+fn ji64(v: std.json.Value, key: str) -> Option<i64> {
+    match jfield(v, key) {
+        .Some(.Number { value }) => .Some(std.num.parse_i64(value.text) catch { _ => return .None }),
+        _ => .None,
+    }
+}
+
+/// A header value: Caddy logs headers as a list of strings; the lookup is
+/// case-insensitive (exact name first, then lowercased).
+fn jhdr(v: std.json.Value, name: str) -> Option<str> {
+    let hdrs = jfield(v, "headers") ?? return .None
+    match jfield(hdrs, name) {
+        .Some(.Str { value }) => return .Some(value.clone()),
+        .Some(.List { items }) => {
+            if items.len() > 0u64 {
+                match items[0] {
+                    .Str { value } => return .Some(value.clone()),
+                    _ => return .None,
+                }
+            }
+            return .None
+        }
+        _ => { }
+    }
+    let lower: str = std.text.ascii_lower_str(name)
+    match jfield(hdrs, lower) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        .Some(.List { items }) => {
+            if items.len() > 0u64 {
+                match items[0] {
+                    .Str { value } => .Some(value.clone()),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+// ------------------------------------------------------------- timestamps
+
+/// Unix epoch seconds -> "YYYY-MM-DD HH:MM:SS" (UTC, Python's
+/// datetime.fromtimestamp(...).strftime("%Y-%m-%d %H:%M:%S")).
+fn caddy_ts(epoch: f64) -> Option<str> {
+    if epoch == 0.0 {
+        return .None
+    }
+    let secs: i64 = epoch.floor().to_i64()
+    let days: i64 = floor_div(secs, 86400i64)
+    let rem: i64 = secs - days * 86400i64
+    let (y, m, d) = civil_from_days(days)
+    let s: str = std.text.with_capacity(20)
+    s.push(pad_i64(y, 4))
+    s.push("-")
+    s.push(pad_i64(m, 2))
+    s.push("-")
+    s.push(pad_i64(d, 2))
+    s.push(" ")
+    s.push(pad_i64(floor_div(rem, 3600i64), 2))
+    s.push(":")
+    s.push(pad_i64(floor_div(rem, 60i64) % 60i64, 2))
+    s.push(":")
+    s.push(pad_i64(rem % 60i64, 2))
+    .Some(s)
+}
+
+/// Floor division (Python `//` semantics for our positive divisors).
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    if (a % b != 0i64) && ((a < 0i64) != (b < 0i64)) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+/// Howard Hinnant's civil_from_days: days since 1970-01-01 -> (y, m, d).
+fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z: i64 = z_in + 719468i64
+    let era: i64 = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y: i64 = if m <= 2i64 { y0 + 1i64 } else { y0 }
+    (y, m, d)
+}
+
+/// Zero-pad an integer to `width` digits (Python "%0Nd").
+fn pad_i64(n: i64, width: u64) -> str {
+    let digits: Vec<str> = Vec.new<str>()
+    let v0: i64 = if n < 0i64 { -n } else { n }
+    loop (v: i64 = v0) {
+        digits.push("${(v % 10i64).to_u64()}")
+        let next: i64 = v / 10i64
+        if next == 0i64 {
+            break
+        }
+        continue(next)
+    }
+    let s: str = std.text.with_capacity(width + 2)
+    if n < 0i64 {
+        s.push("-")
+    }
+    let want: u64 = if n < 0i64 { width + 1 } else { width }
+    let have: u64 = digits.len()
+    for _ in have..want {
+        s.push("0")
+    }
+    let i: i64 = digits.len().to_i64() - 1
+    while i >= 0i64 {
+        s.push(digits[i.to_u64()])
+        i = i - 1
+    }
+    s
+}
+
+// ---------------------------------------------------------- caddy entries
+
+/// One Caddy access entry (the request window).
+priv struct CaddyAccess {
+    /// completion time (caddy logs at the end)
+    ts: f64
+    duration: f64
+    /// app identity (hostname, port stripped)
+    host: Option<str>
+    /// unique_id empty until the join assigns it
+    rec: AccessRecord
+}
+
+/// One Coraza alert line: [key "value"] pairs (repeated keys keep the last)
+/// plus all [tag "x"] values.
+priv struct CaddyAlert {
+    ts: f64
+    client: str
+    fields: Map<str, str>
+    tags: Vec<str>
+    /// "Warning" / "Access denied"
+    level: str
+}
+
+priv enum CaddyEntry {
+    Access { access: CaddyAccess }
+    Waf { alert: CaddyAlert }
+    Violation { uid: str, host: Option<str> }
+}
+
+pub const CORAZA_PAIR_PATTERN: str = r#"\[(\w+) "((?:[^"\\]|\\.)*)"\]"#
+
+pub const CORAZA_CLIENT_PATTERN: str = r#"^\[client "([^"]*)"\] Coraza: ([A-Za-z ]+?)\. "#
+
+pub const SCORES_PATTERN: str = r#"Inbound Scores: blocking=(\d+), detection=(\d+).*?Outbound Scores: blocking=(\d+), detection=(\d+)"#
+
+/// App identity: the hostname without port — Caddy logs host:port.
+fn app_host(host: Option<str>) -> Option<str> {
+    let h: str = match host {
+        .Some(v) => v.clone(),
+        .None => return .None,
+    }
+    if !h.contains(":") {
+        return .Some(h)
+    }
+    // last ':' in the string
+    let cut: u64 = rfind_byte(h, 58u8) ?? return .Some(h)
+    let port: str = h[cut + 1..h.len()]
+    let digits: bool = !port.is_empty()
+    for i in 0..port.len() {
+        let b: u8 = port.byte(i)
+        if b < 48u8 || b > 57u8 {
+            digits = false
+        }
+    }
+    if digits {
+        .Some(h[..cut].clone())
+    } else {
+        .Some(h)
+    }
+}
+
+/// Index of the last occurrence of byte `c`, or .None.
+fn rfind_byte(s: str, c: u8) -> Option<u64> {
+    let n: u64 = s.len()
+    loop (i: u64 = n) {
+        if i == 0u64 {
+            break .None
+        }
+        let j: u64 = i - 1
+        if s.byte(j) == c {
+            break .Some(j)
+        }
+        continue(j)
+    }
+}
+
+fn caddy_access_entry(d: std.json.Value) -> CaddyAccess {
+    let req: std.json.Value = jfield(d, "request") ?? std.json.Value.Null
+    let ts: f64 = jf64(d, "ts") ?? 0.0
+    let duration: f64 = jf64(d, "duration") ?? 0.0
+    CaddyAccess {
+        ts,
+        duration,
+        host: app_host(jstr(req, "host")),
+        rec: AccessRecord {
+            unique_id: "",
+            client_ip: jstr(req, "client_ip"),
+            ts: caddy_ts(ts),
+            method: jstr(req, "method"),
+            uri: jstr(req, "uri"),
+            protocol: jstr(req, "proto"),
+            status: ji64(d, "status"),
+            referer: jhdr(req, "Referer"),
+            user_agent: jhdr(req, "User-Agent"),
+            content_type: jhdr(req, "Content-Type"),
+            score_in: .None,
+            score_out: .None,
+        },
+    }
+}
+
+fn caddy_waf_entry(pair: regex.Matcher, client_re: regex.Matcher, d: std.json.Value) -> Option<CaddyAlert> {
+    let text: str = jstr(d, "msg") ?? ""
+    let fields: Map<str, str> = Map.new<str, str>()
+    let tags: Vec<str> = Vec.new<str>()
+    let spans = regex.find_all(pair, text)
+    for i in 0..spans.len() {
+        let span = spans[i]
+        // [key "value"] — key then the quoted value
+        let inner: str = text[span.lo + 1..span.hi - 1]
+        let q: u64 = inner.find("\"") ?? continue
+        let k: str = inner[..q].trim()
+        let v: str = inner[q + 1..inner.len() - 1]
+        if k == "tag" {
+            tags.push(v.clone())
+        } else {
+            fields.insert(k.clone(), v.clone())
+        }
+    }
+    let client: str = match client_re.captures(text) {
+        .Some(caps) => group_str(caps, text, 1u64) ?? "",
+        .None => "",
+    }
+    let level: str = match client_re.captures(text) {
+        .Some(caps) => group_str(caps, text, 2u64) ?? "",
+        .None => "",
+    }
+    if (fields.lookup("unique_id") ?? "").is_empty() || (fields.lookup("id") ?? "").is_empty() {
+        return .None
+    }
+    .Some(CaddyAlert {
+        ts: jf64(d, "ts") ?? 0.0,
+        client,
+        fields,
+        tags,
+        level,
+    })
+}
+
+/// One Caddy JSON log line -> access entry, WAF entry, violation, or .None
+/// for lines that are not ours (or not JSON).
+fn parse_caddy_line(pair: regex.Matcher, client_re: regex.Matcher, line: str) -> Option<CaddyEntry> {
+    if !line.starts_with("{") {
+        return .None
+    }
+    let d = std.json.decode<std.json.Value>(line) catch { _ => return .None }
+    let lg: str = jstr(d, "logger") ?? ""
+    if lg == "http.log.access" || lg.starts_with("http.log.access.") {
+        return .Some(.Access { access: caddy_access_entry(d) })
+    }
+    if lg != "http.handlers.waf" {
+        return .None
+    }
+    let msg: str = jstr(d, "msg") ?? ""
+    let uid: str = jstr(d, "unique_id") ?? ""
+    if msg == "WAF rule violation detected" && !uid.is_empty() {
+        return .Some(.Violation { uid: uid, host: app_host(jstr(d, "hostname")) })
+    }
+    match caddy_waf_entry(pair, client_re, d) {
+        .Some(alert) => .Some(.Waf { alert }),
+        .None => .None,
+    }
+}
+
+/// Parse all lines -> (access entries, WAF entries, uid -> app host of
+/// blocked transactions, skipped JSON lines).
+fn caddy_entries(pair: regex.Matcher, client_re: regex.Matcher, texts: Vec<str>) -> (Vec<CaddyAccess>, Vec<CaddyAlert>, Map<str, Option<str>>, i64) {
+    let accesses: Vec<CaddyAccess> = Vec.new<CaddyAccess>()
+    let waf: Vec<CaddyAlert> = Vec.new<CaddyAlert>()
+    let violations: Map<str, Option<str>> = Map.new<str, Option<str>>()
+    let skipped: i64 = 0
+    for text in texts {
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue
+            }
+            match parse_caddy_line(pair, client_re, line) {
+                .Some(.Access { access }) => accesses.push(access),
+                .Some(.Waf { alert }) => waf.push(alert),
+                .Some(.Violation { uid, host }) => violations.insert(uid, host),
+                .None => {
+                    if line.trim().starts_with("{") {
+                        skipped = skipped + 1
+                    }
+                }
+            }
+        }
+    }
+    (accesses, waf, violations, skipped)
+}
+
+/// True when the text looks like a Caddy JSON log: every Caddy log line is
+/// JSON with a "logger" field; netnea Apache logs never are. The first
+/// JSON-parseable `{` line decides (rotation noise tolerated up to 50).
+pub fn is_caddy_log(text: str) -> bool {
+    let seen: i64 = 0
+    for line in text.lines() {
+        if !line.starts_with("{") {
+            continue
+        }
+        seen = seen + 1
+        if seen > 50i64 {
+            return false
+        }
+        let d = std.json.decode<std.json.Value>(line) catch { _ => continue }
+        match d {
+            .Object { keys, .. } => {
+                for i in 0..keys.len() {
+                    if keys[i] == "logger" {
+                        return true
+                    }
+                }
+                return false
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// One Coraza log line -> one AlertRecord per match.
+///
+/// Coraza deduplicates multiple matches of a rule into a single line with
+/// [data_match_N] pairs, and every match contributes to the anomaly score.
+/// The 980170/949110 meta rules are evaluation artefacts, not alerts.
+fn expand_coraza_alert(ctx: AlertCtx, move ca: CaddyAlert) -> Vec<AlertRecord> {
+    let out: Vec<AlertRecord> = Vec.new<AlertRecord>()
+    let rid: i64 = std.num.parse_i64(ca.fields.lookup("id") ?? "") ?? return out
+    if rid == CORRELATION_RULE || rid == BLOCKING_RULE {
+        return out
+    }
+    let datas: Vec<str> = Vec.new<str>()
+    datas.push(ca.fields.lookup("data") ?? "")
+    loop (n: u64 = 1) {
+        let key: str = "data_match_${n}"
+        match ca.fields.lookup(key) {
+            .Some(d) => datas.push(d),
+            .None => break,
+        }
+        continue(n + 1)
+    }
+    let meta = tag_metadata(ca.tags)
+    let uri: str = ca.fields.lookup("uri") ?? ""
+    for data in datas {
+        let (target, matched_value, full_value) = match_evidence(ctx, data, uri, "")
+        out.push(AlertRecord {
+            unique_id: ca.fields.lookup("unique_id") ?? "",
+            rule_id: rid,
+            msg: ca.fields.lookup("msg") ?? "",
+            severity: ca.fields.lookup("severity") ?? "",
+            uri: uri.clone(),
+            target,
+            matched_value,
+            full_value,
+            data: data.clone(),
+            tags: ca.tags.clone(),
+            pl: meta.0.clone(),
+            attack_class: meta.1.clone(),
+        })
+    }
+    out
+}
+
+// ------------------------------------------------------------ the join
+
+/// A request window: (start, end, client, access index, uri).
+priv struct Window {
+    start: f64
+    end: f64
+    client: str
+    idx: u64
+    uri: str
+}
+
+fn window_order(a: Window, b: Window) -> std.Ordering {
+    match a.start.cmp(b.start) {
+        .Equal => match a.end.cmp(b.end) {
+            .Equal => match a.client.cmp(b.client) {
+                .Equal => match a.idx.cmp(b.idx) {
+                    .Equal => a.uri.cmp(b.uri)
+                    o => o,
+                }
+                o => o,
+            }
+            o => o,
+        }
+        o => o,
+    }
+}
+
+/// Indices of unclaimed request windows (from this client) containing `t`.
+fn window_candidates(windows: Vec<Window>, ends: Vec<f64>, t: f64, client: str, claimed: Set<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    // bisect_left over the sorted `ends`
+    let lo: u64 = 0
+    let hi: u64 = ends.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        if ends[mid] < t {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let from: u64 = if lo >= 4u64 { lo - 4 } else { 0 }
+    let to: u64 = std.num.min(ends.len(), lo + 5)
+    for j in from..to {
+        let w = windows[j]
+        if w.client == client && w.start <= t && t <= w.end && !claimed.contains(w.idx) {
+            out.push(j)
+        }
+    }
+    out
+}
+
+/// (window index, uri_matched) for the alert's request, or (.None, false).
+///
+/// HTTP/2 concurrent requests overlap, so several windows can contain one
+/// alert timestamp. The alert itself carries the [uri] it fired on: a
+/// window whose request URI matches is the alert's request. Among
+/// URI-matching candidates prefer the tightest fit (soonest end); a pure
+/// time fit is only a fallback when the URI matches no window.
+fn claim_window(windows: Vec<Window>, ends: Vec<f64>, t: f64, client: str, claimed: Set<u64>, uris: Set<str>) -> (Option<u64>, bool) {
+    let best_uri: Option<u64> = .None
+    let best_fit: Option<u64> = .None
+    for j in window_candidates(windows, ends, t, client, claimed) {
+        let w = windows[j]
+        if uris.contains(w.uri) {
+            match best_uri {
+                .None => best_uri = .Some(j),
+                .Some(cur) => if w.end < windows[cur].end {
+                    best_uri = .Some(j)
+                },
+            }
+        } else {
+            match best_fit {
+                .None => best_fit = .Some(j),
+                .Some(cur) => if w.end < windows[cur].end {
+                    best_fit = .Some(j)
+                },
+            }
+        }
+    }
+    if best_uri is .Some(_) {
+        return (best_uri, true)
+    }
+    (best_fit, false)
+}
+
+/// Join each WAF transaction to a request: URI + time window + client IP.
+///
+/// Each window is claimed at most once (greedy, transactions in time
+/// order). No fallback on a missed join: a mis-joined alert corrupts the
+/// score verification. Unjoined transactions become synthesized requests.
+/// Returns (uid -> access index, join stats).
+fn join_transactions(accesses: Vec<CaddyAccess>, by_uid: Map<str, Vec<CaddyAlert>>) -> (Map<str, u64>, Map<str, i64>) {
+    let windows: Vec<Window> = Vec.new<Window>()
+    for i in 0..accesses.len() {
+        let a: CaddyAccess = accesses[i].clone()
+        windows.push(Window {
+            start: a.ts - a.duration,
+            end: a.ts,
+            client: a.rec.client_ip ?? "",
+            idx: i,
+            uri: a.rec.uri ?? "",
+        })
+    }
+    windows.sort_by { a, b => window_order(a, b) }
+    let ends: Vec<f64> = Vec.with_capacity<f64>(windows.len())
+    for i in 0..windows.len() {
+        ends.push(windows[i].end)
+    }
+    let claimed: Set<u64> = Set.new<u64>()
+    let uid_to_idx: Map<str, u64> = Map.new<str, u64>()
+    let stats: Map<str, i64> = Map.new<str, i64>()
+    stats.insert("joined_by_uri", 0)
+    stats.insert("joined_by_time", 0)
+    stats.insert("unjoined", 0)
+
+    // transactions in time order (by their earliest alert)
+    let order: Vec<(f64, str)> = Vec.new<(f64, str)>()
+    by_uid.for_each { uid, cas =>
+        let first: f64 = 0.0
+        for i in 0..cas.len() {
+            let ts: f64 = cas[i].ts
+            if i == 0u64 || ts < first {
+                first = ts
+            }
+        }
+        order.push((first, uid.clone()))
+    }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+
+    for item in order {
+        let uid: str = item.1.clone()
+        let cas = by_uid.lookup(uid) ?? continue
+        let t: f64 = cas[0].ts
+        let uris: Set<str> = Set.new<str>()
+        for i in 0..cas.len() {
+            let u: str = cas[i].fields.lookup("uri") ?? ""
+            if !u.is_empty() {
+                let _ = uris.insert(u)
+            }
+        }
+        let (best, uri_matched) = claim_window(windows, ends, t, cas[0].client, claimed, uris)
+        match best {
+            .Some(j) => {
+                uid_to_idx.insert(uid, windows[j].idx)
+                let _ = claimed.insert(windows[j].idx)
+                if uri_matched {
+                    stats.insert("joined_by_uri", (stats.lookup("joined_by_uri") ?? 0) + 1)
+                } else {
+                    stats.insert("joined_by_time", (stats.lookup("joined_by_time") ?? 0) + 1)
+                }
+            }
+            .None => stats.insert("unjoined", (stats.lookup("unjoined") ?? 0) + 1),
+        }
+    }
+    (uid_to_idx, stats)
+}
+
+// -------------------------------------------------- expansion and grouping
+
+/// Expand WAF entries -> (alerts, uid -> (inbound, outbound) from 980170).
+fn caddy_alerts(ctx: AlertCtx, by_uid: Map<str, Vec<CaddyAlert>>) -> (Vec<AlertRecord>, Map<str, (i64, i64)>) {
+    let alerts: Vec<AlertRecord> = Vec.new<AlertRecord>()
+    let corr_by_uid: Map<str, (i64, i64)> = Map.new<str, (i64, i64)>()
+    let scores_re = regex.Matcher.compile(SCORES_PATTERN, regex.CompileOptions {}) catch { _ => return (alerts, corr_by_uid) }
+    for (uid, cas_view) in move by_uid.entries() {
+        let cas: Vec<CaddyAlert> = cas_view.clone()
+        for i in 0..cas.len() {
+            let ca: CaddyAlert = cas.get_cloned(i) ?? continue
+            let rid: i64 = std.num.parse_i64(ca.fields.lookup("id") ?? "") ?? 0
+            if rid == CORRELATION_RULE {
+                let msg: str = ca.fields.lookup("msg") ?? ""
+                match scores_re.captures(msg) {
+                    .Some(caps) => {
+                        let g2: str = group_str(caps, msg, 2u64) ?? "0"
+                        let g4: str = group_str(caps, msg, 4u64) ?? "0"
+                        corr_by_uid.insert(uid.clone(), (std.num.parse_i64(g2) ?? 0, std.num.parse_i64(g4) ?? 0))
+                    }
+                    .None => { }
+                }
+                continue
+            }
+            for alert in expand_coraza_alert(ctx, move ca) {
+                alerts.push(alert.clone())
+            }
+        }
+    }
+    (alerts, corr_by_uid)
+}
+
+/// Transactions that joined the same request share one request uid — all
+/// their alerts belong to that one request, under one id (the group's
+/// first uid, sorted). Returns (idx -> uids, alert uid -> request uid,
+/// request uid -> scores).
+fn group_transactions(uid_to_idx: Map<str, u64>, corr_by_uid: Map<str, (i64, i64)>) -> (Map<u64, Vec<str>>, Map<str, str>, Map<str, (i64, i64)>) {
+    let idx_to_uids: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>()
+    uid_to_idx.for_each { uid, idx =>
+        match idx_to_uids.lookup(idx) {
+            .Some(list) => {
+                let copy: Vec<str> = list.clone()
+                copy.push(uid.clone())
+                idx_to_uids.insert(idx, copy)
+            }
+            .None => {
+                let list: Vec<str> = Vec.new<str>()
+                list.push(uid.clone())
+                idx_to_uids.insert(idx, list)
+            }
+        }
+    }
+    // sort each group's uids (the head is the group's request uid)
+    let sorted_idx_to_uids: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>()
+    idx_to_uids.for_each { idx, uids =>
+        let copy: Vec<str> = uids.clone()
+        copy.sort()
+        sorted_idx_to_uids.insert(idx, copy)
+    }
+    let idx_to_uids = sorted_idx_to_uids
+    let group_uid_of: Map<str, str> = Map.new<str, str>()
+    idx_to_uids.for_each { _, uids =>
+        if uids.len() > 0u64 {
+            let head: str = uids[0].clone()
+            for i in 0..uids.len() {
+                group_uid_of.insert(uids[i].clone(), head.clone())
+            }
+        }
+    }
+    let corr_of_request: Map<str, (i64, i64)> = Map.new<str, (i64, i64)>()
+    group_uid_of.for_each { u, group_uid =>
+        match corr_by_uid.lookup(u) {
+            .Some(sc) => if !corr_of_request.contains(group_uid) {
+                corr_of_request.insert(group_uid.clone(), sc)
+            },
+            .None => { }
+        }
+    }
+    corr_by_uid.for_each { u, sc =>
+        if !corr_of_request.contains(u) {
+            corr_of_request.insert(u.clone(), sc)
+        }
+    }
+    (idx_to_uids, group_uid_of, corr_of_request)
+}
+
+/// Attach scores to a request record: the 980170 correlation report when
+/// present (the independent score), else the alert reconstruction.
+/// Returns (independently_scored, reconstruction_mismatch).
+fn assign_scores(mut rec: AccessRecord, uid: str, points_by_uid: Map<str, i64>, corr: Map<str, (i64, i64)>) -> (bool, bool) {
+    let reconstructed: i64 = points_by_uid.lookup(uid) ?? 0
+    match corr.lookup(uid) {
+        .Some(sc) => {
+            rec.score_in = .Some(sc.0)
+            rec.score_out = .Some(sc.1)
+            (true, reconstructed != sc.0)
+        }
+        .None => {
+            rec.score_in = .Some(reconstructed)
+            rec.score_out = .Some(0)
+            (false, false)
+        }
+    }
+}
+
+/// Requests from the access entries, under the uid of their joined group.
+fn joined_requests(accesses: Vec<CaddyAccess>, idx_to_uids: Map<u64, Vec<str>>, corr_of_request: Map<str, (i64, i64)>, points_by_uid: Map<str, i64>) -> (Vec<AccessRecord>, Set<str>, i64, Vec<str>) {
+    let requests: Vec<AccessRecord> = Vec.new<AccessRecord>()
+    let seen_uids: Set<str> = Set.new<str>()
+    let verified: i64 = 0
+    let mismatch_uids: Vec<str> = Vec.new<str>()
+    for i in 0..accesses.len() {
+        let a: CaddyAccess = accesses[i].clone()
+        let uids = idx_to_uids.lookup(i) ?? Vec.new<str>()
+        let uid: str = if uids.len() > 0u64 { uids[0].clone() } else { "cdy-${pad_i64(i.to_i64(), 6)}" }
+        let rec: AccessRecord = a.rec
+        rec.unique_id = uid.clone()
+        let (scored, mismatch) = assign_scores(mut rec, uid, points_by_uid, corr_of_request)
+        if scored {
+            verified = verified + 1
+        }
+        if mismatch {
+            mismatch_uids.push(uid.clone())
+        }
+        requests.push(rec)
+        for j in 0..uids.len() {
+            let _ = seen_uids.insert(uids[j].clone())
+        }
+    }
+    (requests, seen_uids, verified, mismatch_uids)
+}
+
+/// Transactions whose WAF entry fell outside every request window: kept
+/// as synthesized requests so no alert is silently dropped.
+fn synthesized_requests(by_uid: Map<str, Vec<CaddyAlert>>, seen_uids: Set<str>, corr_by_uid: Map<str, (i64, i64)>, points_by_uid: Map<str, i64>) -> (Vec<AccessRecord>, i64, Vec<str>) {
+    let requests: Vec<AccessRecord> = Vec.new<AccessRecord>()
+    let verified: i64 = 0
+    let extra_mismatches: Vec<str> = Vec.new<str>()
+    let order: Vec<str> = Vec.new<str>()
+    by_uid.for_each { uid, _ => order.push(uid.clone()) }
+    order.sort()
+    for uid in order {
+        if seen_uids.contains(uid) {
+            continue
+        }
+        let cas = by_uid.lookup(uid) ?? continue
+        let ca = cas[0]
+        let rec: AccessRecord = AccessRecord {
+            unique_id: uid.clone(),
+            client_ip: .Some(ca.client.clone()),
+            ts: caddy_ts(ca.ts),
+            uri: ca.fields.lookup("uri"),
+            score_in: .None,
+            score_out: .None,
+        }
+        let (scored, mismatch) = assign_scores(mut rec, uid, points_by_uid, corr_by_uid)
+        if scored {
+            verified = verified + 1
+        }
+        if mismatch {
+            extra_mismatches.push(uid.clone())
+        }
+        requests.push(rec)
+    }
+    (requests, verified, extra_mismatches)
+}
+
+/// WAF transactions that belong to another app than `host`.
+///
+/// Attribution, strongest signal first: the "WAF rule violation detected"
+/// entry (unique_id -> hostname) for blocked transactions; then the
+/// time-window join over ALL apps' access entries. Transactions with no
+/// attribution stay (unattributable does not mean other-app).
+fn other_app_uids(accesses: Vec<CaddyAccess>, by_uid: Map<str, Vec<CaddyAlert>>, violation_host: Map<str, Option<str>>, host: str) -> Set<str> {
+    let other: Set<str> = Set.new<str>()
+    violation_host.for_each { uid, h =>
+        match h {
+            .Some(hh) => {
+                if hh != host && by_uid.contains(uid) {
+                    let _ = other.insert(uid.clone())
+                }
+            }
+            .None => { }
+        }
+    }
+    let any_other: bool = false
+    for i in 0..accesses.len() {
+        if (accesses[i].host ?? "") != host {
+            any_other = true
+        }
+    }
+    if any_other {
+        let (uid_to_idx, _) = join_transactions(accesses, by_uid)
+        uid_to_idx.for_each { uid, idx =>
+            if (accesses[idx].host ?? "") != host {
+                let _ = other.insert(uid.clone())
+            }
+        }
+    }
+    other
+}
+
+// ----------------------------------------------------------- orchestration
+
+/// Ingest one or more Caddy JSON logs (access + WAF entries interleaved).
+///
+/// Each WAF transaction (unique_id) is joined to its request by the
+/// alert's own URI plus the time window + client IP; the join method is
+/// measured (URI-joined / time / unjoined). `host` scopes the project to
+/// one app: other apps' access entries are excluded and their WAF
+/// transactions are attributed away; unattributable transactions stay as
+/// synthesized requests.
+pub fn ingest_caddy(texts: Vec<str>, host: Option<str>) -> IngestResult {
+    let pair = regex.Matcher.compile(CORAZA_PAIR_PATTERN, regex.CompileOptions {}) catch { _ => return IngestResult {} }
+    let client_re = regex.Matcher.compile(CORAZA_CLIENT_PATTERN, regex.CompileOptions {}) catch { _ => return IngestResult {} }
+    let ctx = alert_ctx() catch { _ => return IngestResult {} }
+    let (accesses, waf, violation_host, skipped) = caddy_entries(pair, client_re, texts.clone())
+
+    let by_uid: Map<str, Vec<CaddyAlert>> = Map.new<str, Vec<CaddyAlert>>()
+    for ca in move waf {
+        let uid: str = ca.fields.lookup("unique_id") ?? ""
+        match by_uid.lookup(uid) {
+            .Some(list) => {
+                let copy: Vec<CaddyAlert> = list.clone()
+                copy.push(ca)
+                by_uid.insert(uid, copy)
+            }
+            .None => {
+                let list: Vec<CaddyAlert> = Vec.new<CaddyAlert>()
+                list.push(ca)
+                by_uid.insert(uid, list)
+            }
+        }
+    }
+
+    let join_stats: Map<str, i64> = Map.new<str, i64>()
+    let accesses: Vec<CaddyAccess> = accesses
+    let by_uid = by_uid
+    match host {
+        .Some(h) => {
+            let kept: Vec<CaddyAccess> = Vec.new<CaddyAccess>()
+            for i in 0..accesses.len() {
+                if accesses[i].host == .Some(h.clone()) {
+                    kept.push(accesses[i].clone())
+                }
+            }
+            join_stats.insert("filtered_requests", (accesses.len() - kept.len()).to_i64())
+            let other = other_app_uids(accesses, by_uid, violation_host, h)
+            join_stats.insert("filtered_waf", other.len().to_i64())
+            let scoped: Map<str, Vec<CaddyAlert>> = Map.new<str, Vec<CaddyAlert>>()
+            by_uid.for_each { uid, cas =>
+                if !other.contains(uid) {
+                    scoped.insert(uid.clone(), cas.clone())
+                }
+            }
+            by_uid = scoped
+            accesses = kept
+        }
+        .None => { }
+    }
+
+    let (alerts, corr_by_uid) = caddy_alerts(ctx, by_uid)
+    let (uid_to_idx, stats) = join_transactions(accesses, by_uid)
+    // join stats first, host-scoping stats appended (Python dict order)
+    let full_stats: Map<str, i64> = Map.new<str, i64>()
+    stats.for_each { k, v => full_stats.insert(k.clone(), v) }
+    join_stats.for_each { k, v => full_stats.insert(k.clone(), v) }
+    let (idx_to_uids, group_uid_of, corr_of_request) = group_transactions(uid_to_idx, corr_by_uid)
+
+    for alert in mut alerts {
+        match group_uid_of.lookup(alert.unique_id) {
+            .Some(g) => alert.unique_id = g.clone(),
+            .None => { }
+        }
+    }
+
+    let points_by_uid: Map<str, i64> = alert_points_by_uid(alerts)
+    let (requests, seen_uids, verified, mismatch_uids) = joined_requests(accesses, idx_to_uids, corr_of_request, points_by_uid)
+    let (syn, syn_verified, syn_mismatches) = synthesized_requests(by_uid, seen_uids.clone(), corr_by_uid, points_by_uid)
+    for r in syn {
+        requests.push(r.clone())
+    }
+    verified = verified + syn_verified
+    for m in syn_mismatches {
+        mismatch_uids.push(m.clone())
+    }
+
+    IngestResult {
+        requests,
+        alerts,
+        skipped_access: skipped,
+        skipped_error: 0,
+        mismatch_uids,
+        verified_requests: verified,
+        join_stats: full_stats,
+    }
+}
+
+/// Apps present in the logs: [(app host, requests)], busiest first.
+pub fn caddy_apps(texts: Vec<str>) -> Vec<(str, i64)> {
+    let pair = regex.Matcher.compile(CORAZA_PAIR_PATTERN, regex.CompileOptions {}) catch { _ => return Vec.new<(str, i64)>() }
+    let client_re = regex.Matcher.compile(CORAZA_CLIENT_PATTERN, regex.CompileOptions {}) catch { _ => return Vec.new<(str, i64)>() }
+    let (accesses, _, _, _) = caddy_entries(pair, client_re, texts)
+    let counts: Map<str, i64> = Map.new<str, i64>()
+    for i in 0..accesses.len() {
+        match accesses[i].host {
+            .Some(h) => {
+                let old: i64 = counts.lookup(h) ?? 0
+                counts.insert(h.clone(), old + 1)
+            }
+            .None => { }
+        }
+    }
+    let out: Vec<(str, i64)> = Vec.new<(str, i64)>()
+    counts.for_each { h, n => out.push((h.clone(), n)) }
+    out.sort_by { a, b => b.1.cmp(a.1) }
+    out
+}
+
+/// Ingest a log pair, dispatching on format: a Caddy JSON log (one or both
+/// arguments; entries interleaved) or a netnea Apache pair.
+pub fn ingest(access_text: str, error_text: str, host: Option<str>) -> IngestResult {
+    let texts: Vec<str> = Vec.new<str>()
+    if !access_text.trim().is_empty() {
+        texts.push(access_text.clone())
+    }
+    if !error_text.trim().is_empty() {
+        texts.push(error_text.clone())
+    }
+    for i in 0..texts.len() {
+        if is_caddy_log(texts[i]) {
+            return ingest_caddy(texts.clone(), host)
+        }
+    }
+    ingest_netnea(access_text, error_text)
+}
