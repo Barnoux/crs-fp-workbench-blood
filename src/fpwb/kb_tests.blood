@@ -1,0 +1,224 @@
+/// kb tests — ported from tests/test_tag_exposure.py (the facts helper),
+/// tests/test_analyst_features.py (curated + fallback questions), and the
+/// drift contract of tests/test_kb_generation.py (curated knowledge must
+/// name rules the generated layer still contains, must not point at
+/// retired rules, and its PL claims must match the generated facts).
+namespace fpwb.kb
+
+// ---------------------------------------------------------------- helpers
+
+fn is_digit_ch(ch: str) -> bool {
+    ch.len() == 1u64 && ch >= "0" && ch <= "9"
+}
+
+/// Every 9xxxxx rule id mentioned in `text`, with the Python
+/// (?<!\d)(9\d{5})(?!\d) boundary check done on the match spans (the
+/// standard engine has no lookaround; boundaries are cheaper anyway).
+fn collect_mentions(text: str) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new<i64>()
+    let m = regex.Matcher.compile(r#"(9\d{5})"#, regex.CompileOptions {}) catch { _ => return out }
+    let spans = regex.find_all(m, text)
+    for i in 0..spans.len() {
+        let span = spans[i]
+        let ok_before: bool = span.lo == 0u64 || !is_digit_ch(text[span.lo - 1..span.lo])
+        let ok_after: bool = span.hi >= text.len() || !is_digit_ch(text[span.hi..span.hi + 1])
+        if ok_before && ok_after {
+            let rid = std.num.parse_i64(text[span.lo..span.hi]) catch { _ => return out }
+            out.push(rid)
+        }
+    }
+    out
+}
+
+/// All prose strings of the curated layer (the Python _strings walker
+/// over the CURATED dict, flattened per entry).
+fn curated_strings() -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for pair in curated().entries() {
+        match pair.1.detects { .Some(v) => out.push(v.clone()), .None => {}, }
+        match pair.1.fp_class { .Some(v) => out.push(v.clone()), .None => {}, }
+        match pair.1.known_fp { .Some(v) => out.push(v.clone()), .None => {}, }
+        match pair.1.sibling_note { .Some(v) => out.push(v.clone()), .None => {}, }
+        match pair.1.dependency_note { .Some(v) => out.push(v.clone()), .None => {}, }
+        match pair.1.questions {
+            .Some(v) => { for q in v { out.push(q.clone()) } },
+            .None => {},
+        }
+        match pair.1.refs {
+            .Some(v) => { for r in v { out.push(r.clone()) } },
+            .None => {},
+        }
+    }
+    out
+}
+
+/// (rule_id, claimed PL) pairs the curated prose asserts, via the three
+/// Python claim patterns; cross-checked against generated facts.
+fn pl_claims() -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = Vec.new<(i64, i64)>()
+    let pats: Vec<str> = Vec.new<str>()
+    pats.push(r#"(9\d{5})\s*\(PL(\d)"#)
+    pats.push(r#"(9\d{5})\s+is the PL(\d)"#)
+    pats.push(r#"(9\d{5})\s+at PL(\d)"#)
+    let texts = curated_strings()
+    for pi in 0..pats.len() {
+        let m = regex.Matcher.compile(pats[pi], regex.CompileOptions {}) catch { _ => return out }
+        for ti in 0..texts.len() {
+            let caps_all = m.captures_all(texts[ti])
+            for ci in 0..caps_all.len() {
+                let caps = caps_all[ci]
+                let rid_span = caps.group(1) ?? continue
+                let pl_span = caps.group(2) ?? continue
+                let rid = std.num.parse_i64(texts[ti][rid_span.0..rid_span.1]) catch { _ => continue }
+                let pl = std.num.parse_i64(texts[ti][pl_span.0..pl_span.1]) catch { _ => continue }
+                out.push((rid, pl))
+            }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ tests
+
+test "rules_with_tag answers from existing KB facts" {
+    // OWASP_CRS is every generated rule; an attack-* tag matches the
+    // rule's attack class; other tags are honestly unknown (None),
+    // never guessed — counting them wrong would understate the exposure.
+    let all = fpwb.kb.rules_with_tag("OWASP_CRS")
+    assert all is .Some(_)
+    let all_set: Set<i64> = all ?? return
+    assert all_set.contains(942100)
+    assert all_set.contains(920273)
+    assert all_set.len() == fpwb.kb_generated.RULES.len()
+
+    let sqli = fpwb.kb.rules_with_tag("attack-sqli")
+    let sqli_set: Set<i64> = sqli ?? return
+    assert sqli_set.contains(942100)
+    assert !sqli_set.contains(920273)      // attack-protocol, not sqli
+
+    assert fpwb.kb.rules_with_tag("paranoia-level-1") == .None
+    assert fpwb.kb.rules_with_tag("language-php") == .None
+}
+
+test "phase comes from the generated layer; unknown stays reachable" {
+    assert fpwb.kb.phase(942100) == .Some(2)
+    assert fpwb.kb.phase(921180) == .Some(2)
+    assert fpwb.kb.phase(999999) == .None
+}
+
+test "entry merges curated questions over the playbook fallback" {
+    // curated entries carry their own investigation checklist
+    let e = fpwb.kb.entry(942432, .None)
+    assert e.questions.len() >= 3u64
+    let has_args_names = false
+    for q in e.questions {
+        if q.contains("ARGS_NAMES") {
+            has_args_names = true
+        }
+    }
+    assert has_args_names
+
+    // rules without curated questions get the generic playbook fallback
+    let gen_only = fpwb.kb.entry(901001, .None)
+    assert gen_only.questions == default_questions()
+    assert gen_only.detects == "Detection per the CRS rule source: ${gen_only.name}."
+
+    // even unknown/custom rules get the fallback via the stub
+    let stub_e = fpwb.kb.entry(99999999, .None)
+    assert stub_e.questions == default_questions()
+    assert stub_e.name == "Rule 99999999"
+}
+
+test "entry overlays curated judgment field by field" {
+    let e = fpwb.kb.entry(920273, .None)
+    assert e.detects.contains("Bytes outside a very strict whitelist")
+    assert e.fp_class == "structural"
+    assert e.sibling_note.contains("920270-920275")
+    assert e.refs.len() == 1u64
+    assert e.questions.len() == 4u64
+
+    // a curated empty refs list replaces the default refs (presence,
+    // not truthiness — exactly like Python's dict.update)
+    let e431 = fpwb.kb.entry(942431, .None)
+    assert e431.refs.len() == 0u64
+
+    // curated dependency notes travel with the entry (921180 reads
+    // 921170's counters)
+    let e180 = fpwb.kb.entry(921180, .None)
+    assert e180.dependency_note is .Some(_)
+
+    // the 9411xx curated siblings override the generated family
+    let e120 = fpwb.kb.entry(941120, .None)
+    assert e120.siblings.contains(941100)
+    assert e120.siblings.contains(941140)
+}
+
+test "stub names unknown rules from alert metadata" {
+    let meta = fpwb.kb.AlertMeta {
+        msg: .Some("local custom rule"),
+        pl: .Some(2),
+        attack_class: .Some("attack-rce"),
+    }
+    let e = fpwb.kb.entry(899001, .Some(meta))
+    assert e.name == "local custom rule"
+    assert e.pl == .Some(2)
+    assert (e.attack_class ?? "") == "attack-rce"
+    assert e.severity == .None
+    assert e.phase == .None
+    assert e.fp_class == "unknown"
+    assert e.detects == "No built-in knowledge for this rule. Check the CRS documentation."
+    assert e.refs.len() == 1u64
+}
+
+test "feeders name rules the generated layer knows" {
+    let rules = fpwb.kb_generated.rules_map()
+    for pair in feeders().entries() {
+        assert rules.contains(pair.0)
+        for d in pair.1 {
+            assert rules.contains(d)
+        }
+    }
+    // the one known chain: 921170 counts, 921180 fires
+    let deps = feeders().lookup(921170) ?? return
+    assert deps.len() == 1u64
+    assert deps[0] == 921180
+}
+
+test "curated entries cover live CRS rules (drift)" {
+    let rules = fpwb.kb_generated.rules_map()
+    for pair in curated().entries() {
+        assert rules.contains(pair.0)
+    }
+}
+
+test "curated knowledge references only live rules" {
+    let rules = fpwb.kb_generated.rules_map()
+    for pair in curated().entries() {
+        match pair.1.siblings {
+            .Some(v) => { for s in v { assert rules.contains(s) } },
+            .None => {},
+        }
+    }
+    let texts = curated_strings()
+    let mentions: Vec<i64> = Vec.new<i64>()
+    for ti in 0..texts.len() {
+        let found = collect_mentions(texts[ti])
+        for fi in 0..found.len() {
+            mentions.push(found[fi])
+        }
+    }
+    for mi in 0..mentions.len() {
+        assert rules.contains(mentions[mi])
+    }
+}
+
+test "curated PL claims match generated facts" {
+    let claims = pl_claims()
+    for ci in 0..claims.len() {
+        let claim = claims[ci]
+        let fact = fpwb.kb_generated.get(claim.0) ?? continue
+        assert fact.pl == .Some(claim.1)
+    }
+    // the claims exist at all (the prose really does pin PLs)
+    assert claims.len() > 0u64
+}
