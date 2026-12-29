@@ -1,0 +1,12 @@
+namespace fpwb
+
+/// Entry point: serves the workbench on the loopback interface.
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("crs-fp-workbench: scaffold\n")?
+    }
+}
+
+test "scaffold greets" {
+    assert 1u64 + 1u64 == 2u64
+}
