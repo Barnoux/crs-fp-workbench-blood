@@ -322,3 +322,108 @@ test "request detail serves evidence and signature labeling works" {
         assert at.contains("badge l-tp")
     }
 }
+
+@timeout(ms: 180000)
+test "cluster pages serve the hunt and pattern verdicts record" {
+    provide { std.sys.Host, sql.sqlite.Memory, WebApp, http.Call.Loopback } {
+        fpwb.db.init_db()?
+        let r1: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local.test/projects/demo"))?
+        let loc: str = r1.header("location") ?? ""
+        // old bookmark: the by-rule ranking is the worklist lens
+        let cr: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/clusters?x=1"))?
+        assert cr.status == 302u16
+        assert cr.header("location") == .Some("/p/1?lens=rules&x=1".clone())
+        // the demo's heaviest cluster
+        let dr: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/cluster/942431"))?
+        assert dr.status == 200u16
+        let d: str = body_text(dr)
+        assert d.contains("cluster-content")
+        assert d.contains("Cluster 942431")
+        assert d.contains("Payload hunt")
+        assert d.contains("Sub-splits")
+        assert d.contains("Summary")
+        assert d.contains("Rule knowledge")
+        // unknown cluster
+        let miss: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/cluster/999999"))?
+        assert miss.status == 404u16
+        assert body_text(miss).contains("No alerts for rule 999999")
+        if fpwb.analysis.cluster_detail(1, 942431, .None)? is .Some(dd) {
+            // a payload verdict: FP with a note records a pattern
+            assert dd.payloads.len() > 0u64
+            if dd.payloads.get_cloned(0) is .Some(p0) {
+            let pvq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/cluster/942431/label-value")
+                .with_bytes_body(std.bytes.of_str("value=${url_enc(p0.value.clone())}&label=false-positive&note=legit use"))
+                .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            let pv: http.ClientResponse = http.Call.execute(pvq)?
+            assert pv.status == 303u16
+            // the pattern verdict shows on the re-rendered page
+            let dr2: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/cluster/942431"))?
+            assert body_text(dr2).contains("pattern: FP")
+            // it is in the live verdict ledger
+            let found_payload: bool = false
+            for v in fpwb.db.verdicts(1)? {
+                if v.kind == "payload" {
+                    found_payload = true
+                }
+            }
+            assert found_payload == true
+            // missing justification is rejected
+            let njq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/cluster/942431/label-value")
+                .with_bytes_body(std.bytes.of_str("value=${url_enc(p0.value.clone())}&label=true-positive&note="))
+                .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            let nj: http.ClientResponse = http.Call.execute(njq)?
+            assert nj.status == 400u16
+            assert body_text(nj).contains("A justification is required")
+            // the preview answers htmx with the blast radius and the scope ladder
+            let prq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/cluster/942431/label-value")
+                .with_bytes_body(std.bytes.of_str("value=${url_enc(p0.value.clone())}&label=true-positive&note=x&preview=true"))
+                .with_header("Content-Type", "application/x-www-form-urlencoded")
+                .with_header("HX-Request", "true")?
+            let pr: http.ClientResponse = http.Call.execute(prq)?
+            assert pr.status == 200u16
+            let pt: str = body_text(pr)
+            assert pt.contains("preview-note")
+            assert pt.contains("Would label")
+            assert pt.contains("this rule only")
+            }
+            // a combo verdict: TP, then a clear that withdraws the pattern
+            assert dd.combos.len() > 0u64
+            if dd.combos.get_cloned(0) is .Some(cb0) {
+                let enc_u: str = url_enc(cb0.uri.clone())
+                let enc_t: str = url_enc(cb0.target.clone())
+                let cor: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/cluster/942431/combo?uri=${enc_u}&target=${enc_t}"))?
+                assert cor.status == 200u16
+                assert body_text(cor).contains("combo drill-down")
+                // unknown combo
+                let badc: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/cluster/942431/combo?uri=nope&target=nope"))?
+                assert badc.status == 404u16
+                assert body_text(badc).contains("No alerts for this combo")
+                let cbq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/cluster/942431/label-combo")
+                    .with_bytes_body(std.bytes.of_str("uri=${enc_u}&target=${enc_t}&label=true-positive&note=real attack"))
+                    .with_header("Content-Type", "application/x-www-form-urlencoded")?
+                let cb: http.ClientResponse = http.Call.execute(cbq)?
+                assert cb.status == 303u16
+                // a NEW pattern hands the undo receipt to the redirect
+                let undo_loc: str = cb.header("location") ?? ""
+                assert undo_loc.starts_with("/p/1/cluster/942431?fpwb_undo=")
+                // htmx gets the swapped partial with the undo header
+                let chq: http.ClientRequest = http.ClientRequest.post("http://local.test${loc}/cluster/942431/label-combo")
+                    .with_bytes_body(std.bytes.of_str("uri=${enc_u}&target=${enc_t}&label=none"))
+                    .with_header("Content-Type", "application/x-www-form-urlencoded")
+                    .with_header("HX-Request", "true")?
+                let ch: http.ClientResponse = http.Call.execute(chq)?
+                assert ch.status == 200u16
+                assert body_text(ch).contains("cluster-content")
+                assert ch.header("X-FPWB-Undo") is .None
+                // the clear withdrew the combo pattern from the live ledger
+                let found_combo: bool = false
+                for v in fpwb.db.verdicts(1)? {
+                    if v.kind == "combo" {
+                        found_combo = true
+                    }
+                }
+                assert found_combo == false
+            }
+        }
+    }
+}

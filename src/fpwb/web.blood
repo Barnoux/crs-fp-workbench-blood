@@ -566,6 +566,12 @@ pub fn routes() -> Vec<http.Endpoint> {
         http.get_route("/p/{pid}/req/{uid}"),
         http.post_route("/p/{pid}/req/{uid}/label"),
         http.post_route("/p/{pid}/req/{uid}/label-group"),
+        http.get_route("/p/{pid}/clusters"),
+        http.get_route("/p/{pid}/cluster/{rid}"),
+        http.get_route("/p/{pid}/cluster/{rid}/combo"),
+        http.post_route("/p/{pid}/cluster/{rid}/label-combo"),
+        http.post_route("/p/{pid}/cluster/{rid}/label-value"),
+        http.post_route("/p/{pid}/cluster/{rid}/label-param-echoes"),
     ]
 }
 
@@ -627,6 +633,47 @@ fn dispatch(req: http.Request) -> http.Response
             }
             let uid: str = req.param(1u64) ?? ""
             try { handle_label_group(req, pid, uid)? } catch { _ => internal_error() }
+        }
+        12u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? {
+                return error_page(404u16, "Unknown project.", .None, "", "/", "Back to the project list", "error")
+            }
+            handle_clusters_redirect(req, pid)
+        }
+        13u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? {
+                return error_page(404u16, "Unknown project.", .None, "", "/", "Back to the project list", "error")
+            }
+            let rid: i64 = id_param(req, 1u64) ?? 0
+            try { handle_cluster_detail(req, pid, rid)? } catch { _ => internal_error() }
+        }
+        14u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? {
+                return error_page(404u16, "Unknown project.", .None, "", "/", "Back to the project list", "error")
+            }
+            let rid: i64 = id_param(req, 1u64) ?? 0
+            try { handle_combo_alerts(req, pid, rid)? } catch { _ => internal_error() }
+        }
+        15u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? {
+                return error_page(404u16, "Unknown project.", .None, "", "/", "Back to the project list", "error")
+            }
+            let rid: i64 = id_param(req, 1u64) ?? 0
+            try { handle_label_combo(req, pid, rid)? } catch { _ => internal_error() }
+        }
+        16u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? {
+                return error_page(404u16, "Unknown project.", .None, "", "/", "Back to the project list", "error")
+            }
+            let rid: i64 = id_param(req, 1u64) ?? 0
+            try { handle_label_value(req, pid, rid)? } catch { _ => internal_error() }
+        }
+        17u32 => {
+            let pid: i64 = id_param(req, 0u64) ?? {
+                return error_page(404u16, "Unknown project.", .None, "", "/", "Back to the project list", "error")
+            }
+            let rid: i64 = id_param(req, 1u64) ?? 0
+            try { handle_label_param_echoes(req, pid, rid)? } catch { _ => internal_error() }
         }
         _ => http.Response.status(404u16),
     }
@@ -2947,4 +2994,1328 @@ fn handle_label_group(req: http.Request, pid: i64, uid: str) -> http.Response
         }
     }
     request_respond(req, pid, uid, rule_id, target, sig_value)?
+}
+
+// ------------------------------------------------------------- clusters
+
+/// A just-applied NEW verdict pattern, offered for undo (Python's undo
+/// handoff: htmx carries it in X-FPWB-Undo, redirects as one-time
+/// query params).
+pub struct UndoInfo {
+    pub vid: i64
+    pub n: u64
+    pub desc: str
+    pub open: u64 = 0
+    pub zero: bool = false
+}
+
+/// Header format: vid;n;urlencoded-desc;open[;z] (Python _undo_header).
+fn undo_header(u: UndoInfo) -> str {
+    let h: str = "${u.vid};${u.n};${url_enc(u.desc.clone())};${u.open}"
+    if u.zero {
+        return "${h};z"
+    }
+    h
+}
+
+/// Redirect back to the referrer; a just-applied verdict pattern
+/// travels as one-time query params (Python _redirect_back's undo).
+fn redirect_back_undo(req: http.Request, fallback: str,
+                      undo: Option<UndoInfo>) -> http.Response {
+    let ref: str = req.header("referer") ?? fallback
+    if undo is .Some(u) {
+        let sep: str = if ref.contains("?") { "&" } else { "?" }
+        let enc_desc: str = url_enc(u.desc.clone())
+        let zpart: str = if u.zero { "&fpwb_zero=1" } else { "" }
+        return redirect("${ref}${sep}fpwb_undo=${u.vid}&fpwb_n=${u.n}&fpwb_desc=${enc_desc}&fpwb_open=${u.open}${zpart}")
+    }
+    redirect(ref)
+}
+
+/// The live verdict pattern of one kind/value (Python _live_verdict).
+fn live_verdict(pid: i64, kind: str, value: str) -> Option<fpwb.db.Verdict>
+    needs { sql.Db } fails { sql.Error } {
+    for v in fpwb.db.verdicts(pid)? {
+        if v.kind == kind {
+            let vv: Option<str> = v.value.clone()
+            if (vv ?? "") == value {
+                return .Some(v.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Open alerts — broad labeling fills open judgments, never erases one
+/// (Python _unreviewed).
+fn unreviewed_alerts(alerts: Vec<fpwb.db.Alert>) -> Vec<fpwb.db.Alert> {
+    let out: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
+    for a in alerts {
+        if a.label is .None {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+/// Alerts owned by this pattern action, plus open alerts to fill
+/// (Python _broad_action_alerts). Explicit judgments have a NULL
+/// label_source and are never selected by a pattern re-judgment.
+fn broad_action_alerts(alerts: Vec<fpwb.db.Alert>, lab: Option<str>,
+                       previous: Option<fpwb.db.Verdict>) -> Vec<fpwb.db.Alert> {
+    if previous is .Some(pv) {
+        let psource: str = "verdict:${pv.id}"
+        let out: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
+        for a in alerts {
+            let src: str = a.label_source ?? ""
+            if lab is .Some(_) {
+                if a.label is .None {
+                    out.push(a.clone())
+                } else {
+                    if src == psource {
+                        out.push(a.clone())
+                    }
+                }
+            } else {
+                if src == psource {
+                    out.push(a.clone())
+                }
+            }
+        }
+        return out
+    }
+    if lab is .Some(_) {
+        return unreviewed_alerts(alerts)
+    }
+    Vec.new<fpwb.db.Alert>()
+}
+
+/// Which alerts a combo verdict touches (Python _combo_alerts_to_label):
+/// a row covering one literal URI is explicit; rows covering several
+/// literal URIs and propagated actions are broad.
+fn combo_alerts_to_label(pid: i64, rid: i64, uri: str, target: str,
+                         pattern: str, lab: Option<str>, apply_matches: bool,
+                         previous: Option<fpwb.db.Verdict>) -> Vec<fpwb.db.Alert>
+    needs { sql.Db } fails { sql.Error } {
+    if apply_matches {
+        let alerts: Vec<fpwb.db.Alert> =
+            fpwb.analysis.alerts_for_pattern(pid, "combo".clone(), pattern.clone(), .None)?
+        return broad_action_alerts(alerts, lab, previous)
+    }
+    let alerts: Vec<fpwb.db.Alert> =
+        fpwb.analysis.alerts_for_combo(pid, rid, uri.clone(), target.clone())?
+    let uris: Set<str> = Set.new<str>()
+    for a in alerts {
+        uris.insert(a.uri.clone())
+    }
+    if uris.len() <= 1u64 {
+        return alerts
+    }
+    broad_action_alerts(alerts, lab, previous)
+}
+
+/// Which alerts a payload/param verdict touches (Python
+/// _value_alerts_to_label): the cluster's alerts, or with
+/// apply_matches the open and previously owned occurrences under ANY
+/// rule.
+fn value_alerts_to_label(pid: i64, rid: i64, value: str, kind: str,
+                         lab: Option<str>, apply_matches: bool,
+                         previous: Option<fpwb.db.Verdict>) -> Vec<fpwb.db.Alert>
+    needs { sql.Db } fails { sql.Error } {
+    if apply_matches {
+        let alerts: Vec<fpwb.db.Alert> =
+            fpwb.analysis.alerts_for_pattern(pid, kind.clone(), value.clone(), .None)?
+        return broad_action_alerts(alerts, lab, previous)
+    }
+    if kind == "param" {
+        let wanted1: str = "ARGS:${value}"
+        let wanted2: str = "ARGS_NAMES:${value}"
+        let out: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
+        for a in fpwb.db.alerts_iter(pid, .Some(rid), true)? {
+            let at: str = a.target ?? ""
+            if at == wanted1 || at == wanted2 {
+                out.push(a.clone())
+            }
+        }
+        return out
+    }
+    fpwb.analysis.alerts_for_value(pid, rid, value)?
+}
+
+/// Everything the cluster page renders (Python _cluster_ctx) — shared
+/// by the full page and the htmx partial.
+pub struct ClusterCtx {
+    pub rid: i64
+    pub detail: fpwb.analysis.ClusterDetail
+    pub kb_e: fpwb.kb.Entry
+    pub summary: Vec<str>
+    pub group_rules: Vec<i64>
+    pub rule_msgs: Map<i64, str>
+    pub show: str
+}
+
+/// The cluster context, or .None when the rule has no alerts
+/// (Python _cluster_ctx).
+fn cluster_ctx(pid: i64, rid: i64, show_in: str) -> Option<ClusterCtx>
+    needs { sql.Db } fails { sql.Error } {
+    let detail: Option<fpwb.analysis.ClusterDetail> =
+        fpwb.analysis.cluster_detail(pid, rid, .None)?
+    if detail is .Some(d0) {
+        if d0.n == 0u64 {
+            return .None
+        }
+        let d: fpwb.analysis.ClusterDetail = d0.clone()
+        let kb_e: fpwb.kb.Entry = fpwb.kb.entry(rid, .None)
+        // rules of the same attack class firing on the same (endpoint, param)
+        let same_sig: Set<i64> = Set.new<i64>()
+        let cls: str = d.attack_class ?? ""
+        for a in fpwb.db.alerts_iter(pid, .None, true)? {
+            let ac: Option<str> = a.attack_class.clone()
+            if ac is .Some(acv) {
+                if acv == cls && a.rule_id != rid {
+                    let upat: str = fpwb.analysis.uri_pattern(.Some(a.uri.clone()))
+                    let tg: str = a.target.clone() ?? ""
+                    let key: (str, str) = (upat, tg)
+                    if d.combo_keys.contains(key.clone()) {
+                        same_sig.insert(a.rule_id)
+                    }
+                }
+            }
+        }
+        let group_rules: Vec<i64> = Vec.new<i64>()
+        for r in same_sig.items_view() {
+            group_rules.push(r)
+        }
+        group_rules.sort()
+        // rule messages for tooltip titles on bare rule-ID lists
+        let rule_msgs: Map<i64, str> = Map.new<i64, str>()
+        let facts: Map<i64, fpwb.db.RuleRow> = fpwb.db.rule_facts(pid)?
+        for pair in facts.entries() {
+            let rr: fpwb.db.RuleRow = pair.1.clone()
+            let msg: str = rr.msg ?? ""
+            rule_msgs.insert(pair.0.clone(), msg)
+        }
+        let show: str = if show_in == "payloads" || show_in == "combos" || show_in == "all" {
+            show_in.clone()
+        } else {
+            ""
+        }
+        let summary: Vec<str> = fpwb.analysis.cluster_summary(d.clone(), kb_e.clone())
+        return .Some(ClusterCtx {
+            rid: rid,
+            detail: d,
+            kb_e: kb_e,
+            summary: summary,
+            group_rules: group_rules,
+            rule_msgs: rule_msgs,
+            show: show,
+        })
+    }
+    .None
+}
+
+/// The preview blast radius with the scope ladder (Python
+/// _preview_response's ladder): one row per rung the form can produce.
+fn preview_response_ladder(req: http.Request, alerts: Vec<fpwb.db.Alert>,
+                           lab: Option<str>, pid: Option<i64>,
+                           ladder: Vec<(str, u64, str)>) -> http.Response {
+    let verb: str = if lab is .None { "clear" } else { "label" }
+    let n: i64 = alerts.len().to_i64()
+    let uids: Set<str> = Set.new<str>()
+    let rules: Set<i64> = Set.new<i64>()
+    let unrev: i64 = 0
+    for a in alerts {
+        uids.insert(a.unique_id.clone())
+        rules.insert(a.rule_id)
+        if a.label is .None {
+            unrev += 1
+        }
+    }
+    let c0: str = fpwb.analysis.pc(n, "alert", .None)
+    let c1: str = fpwb.analysis.pc(uids.len().to_i64(), "request", .None)
+    let c2: str = fpwb.analysis.pc(rules.len().to_i64(), "rule", .None)
+    let tail: str = "${fpwb.analysis.comma_i64(unrev)} currently unreviewed, ${fpwb.analysis.comma_i64(n - unrev)} already judged."
+    let rung_parts: Vec<str> = Vec.new<str>()
+    for r in ladder {
+        let t: str = r.0.clone()
+        let cnt: str = fpwb.analysis.comma_i64(r.1.to_i64())
+        let h: str = r.2.clone()
+        rung_parts.push("${t} (<b>${cnt}</b>${h})")
+    }
+    let rung_plain: Vec<str> = Vec.new<str>()
+    for r in ladder {
+        let t: str = r.0.clone()
+        let cnt: str = fpwb.analysis.comma_i64(r.1.to_i64())
+        let h: str = r.2.clone()
+        rung_plain.push("${t} (${cnt}${h})")
+    }
+    if is_htmx(req) {
+        let rungs: str = if rung_parts.len() > 0u64 {
+            "<br>${std.text.join(rung_parts, " · ")}"
+        } else {
+            ""
+        }
+        let b: html.Buffer = html.Buffer.with_capacity(256)
+        b.raw_trusted("<p class=\"ok preview-note\">Would ")
+        b.text(verb)
+        b.raw_trusted(" <b>")
+        b.text(c0)
+        b.raw_trusted("</b> across <b>")
+        b.text(c1)
+        b.raw_trusted("</b> and <b>")
+        b.text(c2)
+        b.raw_trusted("</b> — ")
+        b.text(tail)
+        b.raw_trusted(rungs)
+        b.raw_trusted("</p>")
+        return http.Response.html(200u16, html.Html.raw_trusted(b.to_str()))
+    }
+    let rungs: str = if rung_plain.len() > 0u64 {
+        " ${std.text.join(rung_plain, " · ")}"
+    } else {
+        ""
+    }
+    let back: str = if pid is .Some(p) { "/p/${p}" } else { "/" }
+    let back: str = req.header("referer") ?? back
+    error_page(200u16, "Would ${verb} ${c0} across ${c1} and ${c2} — ${tail}${rungs}",
+        pid, "", back, "Back to the form", "ok")
+}
+
+/// The shared apply tail of a single pattern verdict (Python
+/// _apply_pattern): justification first, record the verdict and its
+/// source, label the selection, withdraw the previous pattern on
+/// clear, and offer undo only for a NEW pattern — stamped with a
+/// zero-match warning when the pattern matches nothing.
+fn apply_pattern(req: http.Request, pid: i64, rid: i64, kind: str,
+                 value: str, lab: Option<str>, note: str,
+                 previous: Option<fpwb.db.Verdict>,
+                 selection: Vec<fpwb.db.Alert>, desc: str, show: str) -> http.Response
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if lab is .Some(_) {
+        if note.trim() == "" {
+            return action_error(req, "A justification is required for pattern and broad verdicts — it is the audit trail for every alert this action labels.", 400u16, .Some(pid))
+        }
+    }
+    let note_v: Option<str> = if note == "" { .None } else { .Some(note.clone()) }
+    let source: Option<str> = .None
+    let vid: i64 = 0
+    if lab is .Some(l) {
+        vid = fpwb.db.add_verdict(pid, kind.clone(), value.clone(), l.clone(), note_v.clone())?
+        source = .Some("verdict:${vid}")
+    }
+    let ids: Vec<i64> = Vec.new<i64>()
+    for a in selection {
+        ids.push(a.id)
+    }
+    fpwb.db.bulk_set_alert_label(pid, ids, lab, note_v, source)?
+    if lab is .None {
+        if previous is .Some(pv) {
+            fpwb.db.delete_verdict(pid, pv.id)?
+        }
+    }
+    if lab is .Some(_) && previous is .None && vid > 0 {
+        let scope: Vec<fpwb.db.Alert> =
+            fpwb.analysis.alerts_for_pattern(pid, kind.clone(), value.clone(), .None)?
+        let open_n: u64 = 0
+        for a in scope {
+            let l2: Option<str> = a.label.clone()
+            if l2 is .Some(lv) {
+                if lv == "false-positive" || lv == "true-positive" {
+                    continue
+                }
+            }
+            open_n += 1u64
+        }
+        let u: UndoInfo = UndoInfo {
+            vid: vid,
+            n: selection.len(),
+            desc: desc.clone(),
+            open: open_n,
+            zero: scope.len() == 0u64,
+        }
+        return cluster_respond(req, pid, rid, show.clone(), .Some(u))?
+    }
+    cluster_respond(req, pid, rid, show.clone(), .None)?
+}
+
+/// The chevron icon (mirrors app/templates/_icons.html).
+fn icon_chev(mut c: html.Buffer) {
+    c.raw_trusted("<svg class=\"ic\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"m6 9 6 6 6-6\"/></svg>")
+}
+
+/// The cluster page's content (partials/cluster_content.html) — the
+/// htmx swap target re-renders it with nav_oob=true.
+fn push_cluster_content(mut c: html.Buffer, pid: i64, ctx: ClusterCtx,
+                        ls: fpwb.analysis.LabelSummary, nav_oob: bool) {
+    if nav_oob {
+        push_nav_labels(mut c, ls, true)
+    }
+    let rid: i64 = ctx.rid
+    let d: fpwb.analysis.ClusterDetail = ctx.detail.clone()
+    let show_payloads: bool = ctx.show == "payloads" || ctx.show == "all"
+    let show_combos: bool = ctx.show == "combos" || ctx.show == "all"
+    c.raw_trusted("<div id=\"cluster-content\"><h1>Cluster ")
+    c.text("${rid}")
+    c.raw_trusted(": ")
+    c.text(d.msg.clone())
+    c.raw_trusted("</h1><p class=\"backlink\"><a href=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("?lens=rules\">")
+    icon_back(mut c)
+    c.raw_trusted(" Back to worklist</a></p><p class=\"small\"><b>Keyboard:</b> with focus anywhere in a payload or sub-split row (a focused select keeps its own keys), <b>F</b> / <b>T</b> open its Label… form with the verdict preselected — type the justification and press Enter to apply · <b>C</b> selects clear · <b>↑↓</b> move between rows · <b>Esc</b> closes the form. Pattern verdicts require the justification, so the keys assist the form instead of replacing it.</p><div class=\"card summary\"><h2>Summary</h2><ul>")
+    for s in ctx.summary.clone() {
+        c.raw_trusted("<li>")
+        c.text(s)
+        c.raw_trusted("</li>")
+    }
+    c.raw_trusted("</ul></div><div class=\"grid\"><div class=\"card\"><h2>Facts</h2><dl class=\"kv\"><dt>Alerts</dt><dd><b>")
+    c.text(fpwb.analysis.comma_i64(d.n.to_i64()))
+    c.raw_trusted("</b> (")
+    c.text(opt_str(d.severity))
+    c.raw_trusted(", ")
+    c.text(fpwb.analysis.comma_i64(d.mass))
+    c.raw_trusted(" score points)")
+    if d.n_duplicate_alerts > 0u64 {
+        c.raw_trusted("<br><span class=\"small\">")
+        c.text(fpwb.analysis.comma_i64(d.n_unique_matches.to_i64()))
+        c.raw_trusted(" unique (request, target) matches — ")
+        c.text(fpwb.analysis.comma_i64(d.n_duplicate_alerts.to_i64()))
+        c.raw_trusted(" alerts come from parameters submitted several times per request</span>")
+    }
+    c.raw_trusted("</dd><dt>Affected requests</dt><dd>")
+    c.text(fpwb.analysis.comma_i64(d.reqs.to_i64()))
+    c.raw_trusted("</dd><dt>Diagnosed</dt><dd>")
+    if d.n_fp > 0u64 {
+        c.raw_trusted("<b>")
+        c.text(fpwb.analysis.comma_i64(d.n_fp.to_i64()))
+        c.raw_trusted("</b> of ")
+        c.text(fpwb.analysis.comma_i64(d.n.to_i64()))
+        c.raw_trusted(" alerts labeled false-positive (")
+        c.text(fpwb.analysis.comma_i64(d.mass_fp))
+        c.raw_trusted(" of ")
+        c.text(fpwb.analysis.comma_i64(d.mass))
+        c.raw_trusted(" score points)")
+    } else {
+        c.raw_trusted("no FP labels yet — ")
+        c.text(fpwb.analysis.comma_i64(d.n_unreviewed.to_i64()))
+        c.raw_trusted(" of ")
+        c.text(fpwb.analysis.comma_i64(d.n.to_i64()))
+        c.raw_trusted(" alerts still await judgment")
+    }
+    if d.n_tp > 0u64 {
+        c.raw_trusted("<br>")
+        c.text(fpwb.analysis.comma_i64(d.n_tp.to_i64()))
+        c.raw_trusted(" TP")
+    }
+    c.raw_trusted("</dd><dt>Paranoia level</dt><dd><span class=\"badge pl\">PL")
+    c.text(opt_int(d.pl))
+    c.raw_trusted("</span></dd><dt>Attack class</dt><dd class=\"mono\">")
+    c.text(opt_str(d.attack_class))
+    c.raw_trusted("</dd><dt>URIs</dt><dd>")
+    c.text(fpwb.analysis.comma_i64(d.uris.len().to_i64()))
+    c.raw_trusted(" distinct literal → <b>")
+    c.text(fpwb.analysis.comma_i64(d.combos.len().to_i64()))
+    c.raw_trusted("</b> pattern rows below <span class=\"small\">(query strings stripped, id segments → {id})</span></dd><dt>Targets</dt><dd>")
+    c.text(fpwb.analysis.comma_i64(d.targets.len().to_i64()))
+    c.raw_trusted(" distinct</dd>")
+    if ctx.group_rules.len() > 0u64 {
+        c.raw_trusted("<dt>Rule group</dt><dd>same param also hit by rules ")
+        loop (i: u64 = 0) {
+            if i >= ctx.group_rules.len() {
+                break
+            }
+            let gr: i64 = ctx.group_rules.get_cloned(i) ?? 0
+            c.raw_trusted("<a href=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/cluster/")
+            c.text("${gr}")
+            c.raw_trusted("\" title=\"")
+            c.text(ctx.rule_msgs.lookup(gr) ?? "")
+            c.raw_trusted("\">")
+            c.text("${gr}")
+            c.raw_trusted("</a>")
+            if i + 1u64 < ctx.group_rules.len() {
+                c.raw_trusted(", ")
+            }
+            continue(i + 1u64)
+        }
+        c.raw_trusted("</dd>")
+    }
+    c.raw_trusted("</dl></div><div class=\"card\"><h2>Rule knowledge</h2><dl class=\"kv\"><dt>Detects</dt><dd>")
+    c.text(ctx.kb_e.detects.clone())
+    c.raw_trusted("</dd><dt>FP class</dt><dd>")
+    c.text(ctx.kb_e.fp_class.clone())
+    c.raw_trusted("</dd><dt>Known FPs</dt><dd>")
+    c.text(ctx.kb_e.known_fp.clone())
+    c.raw_trusted("</dd>")
+    if ctx.kb_e.sibling_note != "" {
+        c.raw_trusted("<dt>Siblings</dt><dd>")
+        c.text(ctx.kb_e.sibling_note.clone())
+        c.raw_trusted("</dd>")
+    }
+    if ctx.kb_e.dependency_note is .Some(dn) {
+        c.raw_trusted("<dt>Depends on</dt><dd class=\"warn\">")
+        c.text(dn.clone())
+        c.raw_trusted("</dd>")
+    }
+    if ctx.kb_e.questions.len() > 0u64 {
+        c.raw_trusted("<dt>Questions to ask</dt><dd><ol class=\"questions\">")
+        for q in ctx.kb_e.questions.clone() {
+            c.raw_trusted("<li>")
+            c.text(q)
+            c.raw_trusted("</li>")
+        }
+        c.raw_trusted("</ol></dd>")
+    }
+    if ctx.kb_e.refs.len() > 0u64 {
+        c.raw_trusted("<dt>Refs</dt><dd>")
+        loop (i: u64 = 0) {
+            if i >= ctx.kb_e.refs.len() {
+                break
+            }
+            let u: str = ctx.kb_e.refs.get_cloned(i) ?? ""
+            c.raw_trusted("<a href=\"")
+            c.text(u)
+            c.raw_trusted("\">")
+            c.text(u)
+            c.raw_trusted("</a>")
+            if i + 1u64 < ctx.kb_e.refs.len() {
+                c.raw_trusted(" ")
+            }
+            continue(i + 1u64)
+        }
+        c.raw_trusted("</dd>")
+    }
+    c.raw_trusted("</dl></div></div>")
+    c.raw_trusted("<div class=\"card\"><h2>Payload hunt — distinct values</h2>")
+    if d.payloads.len() > 0u64 {
+        c.raw_trusted("<p class=\"small\">Label per value when one payload is a legitimate use and another is a probe — constant values across thousands of alerts ⇒ structural FP; genuine attack strings ⇒ content FP, judgment required. A value that <i>is</i> a parameter name is the ARGS_NAMES echo — the rule flagging the name itself — and the Label… form's <b>whole parameter</b> option extends the verdict to that parameter's values as well.</p>")
+        // parameter-name echoes: the batch form's scope
+        let param_names: Vec<str> = Vec.new<str>()
+        for p in d.payloads {
+            if p.is_param {
+                param_names.push(p.value.clone())
+            }
+        }
+        if param_names.len() > 1u64 {
+            c.raw_trusted("<details class=\"rowlabel\"><summary>Label all ")
+            c.text("${param_names.len()}")
+            c.raw_trusted(" parameter-name echoes…</summary><form class=\"inline\" method=\"post\" action=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/cluster/")
+            c.text("${rid}")
+            c.raw_trusted("/label-param-echoes\" hx-post=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/cluster/")
+            c.text("${rid}")
+            c.raw_trusted("/label-param-echoes\" hx-target=\"#cluster-content\" hx-swap=\"outerHTML\" hx-disabled-elt=\"find button\"><input type=\"hidden\" name=\"show\" value=\"")
+            c.text(ctx.show.clone())
+            c.raw_trusted("\"><select name=\"label\" aria-label=\"Verdict\"><option value=\"\" selected>verdict…</option><option value=\"false-positive\">FP</option><option value=\"true-positive\">TP</option><option value=\"none\">clear</option></select><input type=\"text\" name=\"note\" aria-label=\"Justification\" style=\"width:230px\" placeholder=\"justification (required for FP/TP) — this rule's KB FP class: ")
+            c.text(ctx.kb_e.fp_class.clone())
+            c.raw_trusted("\"><button type=\"submit\">apply</button><button type=\"submit\" name=\"preview\" value=\"true\" class=\"btn-ghost\" hx-post=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/cluster/")
+            c.text("${rid}")
+            c.raw_trusted("/label-param-echoes\" hx-target=\"next .preview-result\" hx-swap=\"innerHTML\" hx-disabled-elt=\"closest button\" title=\"Show what this batch would touch before applying it\">preview</button><div class=\"preview-result\" role=\"status\"></div></form><p class=\"small\">Each echo (")
+            c.text(trunc(std.text.join(param_names.clone(), ", "), 90u64))
+            c.raw_trusted(") gets a parameter-scoped verdict — the name and its values — filling open matches under any rule; explicit judgments are preserved. Withdraw any of them from its row form or the ledger.</p></details>")
+        }
+        c.raw_trusted("<div class=\"table-scroll\"><table><thead><tr><th>Value</th><th class=\"num\">Alerts</th><th class=\"num\">Requests</th><th class=\"num\">% of cluster</th><th>Labels (this rule)</th><th>Parameter</th><th>Also under rules</th><th>Sample</th><th>Judgment</th></tr></thead><tbody>")
+        let plim: u64 = if show_payloads {
+            d.payloads.len()
+        } else {
+            if d.payloads.len() < 15u64 { d.payloads.len() } else { 15u64 }
+        }
+        let n_d: i64 = d.n.to_i64()
+        loop (pi: u64 = 0) {
+            if pi >= plim {
+                break
+            }
+            if d.payloads.get_cloned(pi) is .Some(pv0) {
+                let p: fpwb.analysis.PayloadRow = pv0.clone()
+                let n_fp: u64 = label_count(p.labels.clone(), "false-positive")
+                let n_tp: u64 = label_count(p.labels.clone(), "true-positive")
+                let n_un: u64 = label_count(p.labels.clone(), "unreviewed")
+                c.raw_trusted("<tr data-kb-row data-kb-open=\"")
+                if n_un > 0u64 {
+                    c.raw_trusted("1")
+                } else {
+                    c.raw_trusted("0")
+                }
+                c.raw_trusted("\" tabindex=\"0\"><td class=\"mono value-cell\"><span data-pv-kind=\"value\" data-pv-value=\"")
+                c.text(p.value.clone())
+                c.raw_trusted("\" title=\"Click for the pivot menu (explore / correlate / copy)\">")
+                c.text(trunc(p.value.clone(), 160u64))
+                c.raw_trusted("</span></td><td class=\"num\">")
+                c.text(fpwb.analysis.comma_i64(p.count.to_i64()))
+                c.raw_trusted("</td><td class=\"num\">")
+                c.text(fpwb.analysis.comma_i64(p.reqs.to_i64()))
+                c.raw_trusted("</td><td class=\"num\">")
+                c.text(pct_str(p.count.to_i64(), n_d))
+                c.raw_trusted("%</td><td>")
+                if n_fp > 0u64 {
+                    c.raw_trusted("<span class=\"badge l-fp\">FP ")
+                    c.text(fpwb.analysis.comma_i64(n_fp.to_i64()))
+                    c.raw_trusted("</span> ")
+                }
+                if n_tp > 0u64 {
+                    c.raw_trusted("<span class=\"badge l-tp\">TP ")
+                    c.text(fpwb.analysis.comma_i64(n_tp.to_i64()))
+                    c.raw_trusted("</span> ")
+                }
+                if n_un > 0u64 {
+                    c.raw_trusted("<span class=\"badge l-unrev\">unrev ")
+                    c.text(fpwb.analysis.comma_i64(n_un.to_i64()))
+                    c.raw_trusted("</span>")
+                }
+                c.raw_trusted("</td><td class=\"small\">")
+                if p.body_params.len() > 0u64 {
+                    c.raw_trusted("<span title=\"REQUEST_BODY target — parameter verdicts (ARGS:/ARGS_NAMES: scope) do not reach body alerts; the endpoint's sub-split combo row is the scope that covers them\">request body — parameters inside:</span> <span class=\"mono\">")
+                    c.text(std.text.join(p.body_params.clone(), ", "))
+                    c.raw_trusted("</span>")
+                } else {
+                    if p.tx_param is .Some(tp) {
+                        c.raw_trusted("pollution counter for parameter <span class=\"mono\">")
+                        c.text(tp.clone())
+                        c.raw_trusted("</span>")
+                    } else {
+                        if p.is_param {
+                            c.raw_trusted("the parameter name itself")
+                        } else {
+                            if p.params.len() > 0u64 {
+                                c.raw_trusted("carried by <span class=\"mono\">")
+                                c.text(std.text.join(p.params.clone(), ", "))
+                                c.raw_trusted("</span>")
+                            } else {
+                                c.raw_trusted("<i>no parameter evidence</i>")
+                            }
+                        }
+                    }
+                }
+                c.raw_trusted("</td><td class=\"small\">")
+                if p.x_rules.len() > 0u64 {
+                    c.text(fpwb.analysis.comma_i64(p.x_reqs.to_i64()))
+                    c.raw_trusted(" requests: <span class=\"mono\">")
+                    let xids: Vec<str> = Vec.new<str>()
+                    for xr in p.x_rules.clone() {
+                        xids.push("${xr}")
+                    }
+                    c.text(std.text.join(xids, ", "))
+                    c.raw_trusted("</span>")
+                } else {
+                    c.raw_trusted("<i>this rule only</i>")
+                }
+                c.raw_trusted("</td><td class=\"mono small\">")
+                loop (si: u64 = 0) {
+                    if si >= p.samples.len() {
+                        break
+                    }
+                    let samp: str = p.samples.get_cloned(si) ?? ""
+                    c.raw_trusted("<a href=\"/p/")
+                    c.text("${pid}")
+                    c.raw_trusted("/req/")
+                    c.text(samp)
+                    c.raw_trusted("\" title=\"Inspect a request where this rule fired with this payload\">")
+                    c.text(samp)
+                    c.raw_trusted("</a>")
+                    if si + 1u64 < p.samples.len() {
+                        c.raw_trusted(", ")
+                    }
+                    continue(si + 1u64)
+                }
+                if p.reqs > p.samples.len() {
+                    c.raw_trusted(" <span class=\"small\">+")
+                    c.text(fpwb.analysis.comma_i64((p.reqs - p.samples.len()).to_i64()))
+                    c.raw_trusted(" more</span>")
+                }
+                c.raw_trusted("</td><td>")
+                if p.verdict is .Some(vd) {
+                    c.raw_trusted("<div class=\"vl-line\"><span class=\"badge ")
+                    if vd.label == "false-positive" {
+                        c.raw_trusted("l-fp")
+                    } else {
+                        if vd.label == "true-positive" {
+                            c.raw_trusted("l-tp")
+                        } else {
+                            c.raw_trusted("l-unrev")
+                        }
+                    }
+                    c.raw_trusted("\">pattern: ")
+                    c.text(verdict_text(vd.label))
+                    c.raw_trusted("</span></div>")
+                    if vd.note is .Some(nt) {
+                        c.raw_trusted("<div class=\"vl-line\"><span class=\"small\">")
+                        c.text(nt.clone())
+                        c.raw_trusted("</span></div>")
+                    }
+                    if p.verdict_open > 0u64 {
+                        c.raw_trusted("<div class=\"vl-line\"><span class=\"small\">")
+                        c.text(fpwb.analysis.comma_i64(p.verdict_open.to_i64()))
+                        c.raw_trusted(" open alerts remain across all rules</span><form class=\"fill-actions\" method=\"post\" action=\"/p/")
+                        c.text("${pid}")
+                        c.raw_trusted("/judgments/")
+                        c.text("${vd.id}")
+                        c.raw_trusted("/fill\" hx-post=\"/p/")
+                        c.text("${pid}")
+                        c.raw_trusted("/judgments/")
+                        c.text("${vd.id}")
+                        c.raw_trusted("/fill\" hx-target=\"#cluster-content\" hx-swap=\"outerHTML\" hx-disabled-elt=\"find button\"><button type=\"submit\" class=\"btn-sm\" title=\"Confirm every open match of this pattern with its verdict — unreviewed matches only, explicit judgments are never touched, idempotent\">fill</button></form></div>")
+                    }
+                }
+                if p.tx_param is .Some(tpn) && p.tx_param_verdict is .Some(tv) && p.verdict is .None {
+                    c.raw_trusted("<div class=\"vl-line\"><form class=\"inline\" method=\"post\" action=\"/p/")
+                    c.text("${pid}")
+                    c.raw_trusted("/cluster/")
+                    c.text("${rid}")
+                    c.raw_trusted("/label-value\" hx-post=\"/p/")
+                    c.text("${pid}")
+                    c.raw_trusted("/cluster/")
+                    c.text("${rid}")
+                    c.raw_trusted("/label-value\" hx-target=\"#cluster-content\" hx-swap=\"outerHTML\" hx-disabled-elt=\"find button\"><input type=\"hidden\" name=\"value\" value=\"")
+                    c.text(p.value.clone())
+                    c.raw_trusted("\"><input type=\"hidden\" name=\"show\" value=\"")
+                    c.text(ctx.show.clone())
+                    c.raw_trusted("\"><input type=\"hidden\" name=\"label\" value=\"")
+                    c.text(tv.label.clone())
+                    c.raw_trusted("\"><input type=\"hidden\" name=\"note\" value=\"")
+                    let tv_note: str = tv.note ?? ""
+                    c.text(tv_note)
+                    c.raw_trusted("\"><input type=\"hidden\" name=\"apply_matches\" value=\"true\"><button type=\"submit\" class=\"btn-sm\" title=\"Apply your parameter verdict on ")
+                    c.text(tpn.clone())
+                    c.raw_trusted(" to this counter — the alert is that parameter's repetition; fills open matches under any rule, explicit judgments preserved\">same as ")
+                    c.text(tpn.clone())
+                    c.raw_trusted(": ")
+                    c.text(verdict_text(tv.label))
+                    c.raw_trusted("</button></form></div>")
+                }
+                c.raw_trusted("<div class=\"vl-line\"><details class=\"rowlabel\"><summary>Label…</summary><form class=\"inline\" method=\"post\" action=\"/p/")
+                c.text("${pid}")
+                c.raw_trusted("/cluster/")
+                c.text("${rid}")
+                c.raw_trusted("/label-value\" hx-post=\"/p/")
+                c.text("${pid}")
+                c.raw_trusted("/cluster/")
+                c.text("${rid}")
+                c.raw_trusted("/label-value\" hx-target=\"#cluster-content\" hx-swap=\"outerHTML\" hx-disabled-elt=\"find button\"><input type=\"hidden\" name=\"value\" value=\"")
+                c.text(p.value.clone())
+                c.raw_trusted("\"><input type=\"hidden\" name=\"show\" value=\"")
+                c.text(ctx.show.clone())
+                c.raw_trusted("\"><select name=\"label\" aria-label=\"Verdict\"><option value=\"\" selected>verdict…</option><option value=\"false-positive\">FP</option><option value=\"true-positive\">TP</option><option value=\"none\">clear</option></select><input type=\"text\" name=\"note\" aria-label=\"Justification\" placeholder=\"justification (required for FP/TP) — this rule's KB FP class: ")
+                c.text(ctx.kb_e.fp_class.clone())
+                c.raw_trusted("\" style=\"width:170px\"><label class=\"small\" title=\"Fill open matches under ANY rule; re-judgment and clear affect only alerts owned by this pattern, preserving explicit judgments\"><input type=\"checkbox\" name=\"apply_matches\" value=\"true\"> all occurrences</label>")
+                if p.is_param {
+                    c.raw_trusted("<label class=\"small\" title=\"Scope the verdict to the whole parameter: ARGS:")
+                    c.text(p.value.clone())
+                    c.raw_trusted(" + ARGS_NAMES:")
+                    c.text(p.value.clone())
+                    c.raw_trusted(" — the name echo AND the value alerts\"><input type=\"checkbox\" name=\"as_param\" value=\"true\"> whole parameter — its values too, not just the name</label>")
+                }
+                c.raw_trusted("<button type=\"submit\">apply</button><button type=\"submit\" name=\"preview\" value=\"true\" class=\"btn-ghost\" hx-post=\"/p/")
+                c.text("${pid}")
+                c.raw_trusted("/cluster/")
+                c.text("${rid}")
+                c.raw_trusted("/label-value\" hx-target=\"next .preview-result\" hx-swap=\"innerHTML\" hx-disabled-elt=\"closest button\" title=\"Show what this action would touch before applying it\">preview</button><div class=\"preview-result\" role=\"status\"></div></form></details></div></td></tr>")
+            }
+            continue(pi + 1u64)
+        }
+        c.raw_trusted("</tbody></table></div>")
+        if d.payloads.len() > 15u64 {
+            if show_payloads {
+                c.raw_trusted("<p class=\"small\">showing all ")
+                c.text(fpwb.analysis.comma_i64(d.payloads.len().to_i64()))
+                c.raw_trusted(" values</p>")
+            } else {
+                c.raw_trusted("<p class=\"small\">+ ")
+                c.text(fpwb.analysis.comma_i64((d.payloads.len() - 15u64).to_i64()))
+                c.raw_trusted(" more values not shown — <a href=\"/p/")
+                c.text("${pid}")
+                c.raw_trusted("/cluster/")
+                c.text("${rid}")
+                c.raw_trusted("?show=payloads\">show all ")
+                c.text(fpwb.analysis.comma_i64(d.payloads.len().to_i64()))
+                c.raw_trusted("</a></p>")
+            }
+        }
+    } else {
+        c.raw_trusted("<p class=\"small\">No values in alert evidence.</p>")
+    }
+    c.raw_trusted("</div>")
+    c.raw_trusted("<div class=\"card\"><h2>Sub-splits — (URI, target) combos</h2><p class=\"small\">URIs are grouped by endpoint pattern: query strings are stripped and unique id / token path segments collapse to <span class=\"mono\">{id}</span> — so <span class=\"mono\">/api/ciphers/&lt;uuid&gt;</span> is one row, not one per request. A pattern row shows how many literal URIs it covers (hover for examples). A new pattern label fills only <b>unreviewed</b> alerts. Re-judging or clearing a pattern affects only alerts owned by that pattern; explicit individual judgments are preserved, even when they carry the same label. Clearing also withdraws the pattern into the Deleted-verdicts ledger, so nothing hides in the <span class=\"mono\">{id}</span>. Click any URI to drill into the row: every alert with its literal URI and payload.</p><div class=\"table-scroll\"><table><thead><tr><th>URI</th><th>Target</th><th class=\"num\">Alerts</th><th class=\"num\">Requests</th><th>Label breakdown</th><th>Same combo elsewhere</th><th>Judgment</th></tr></thead><tbody>")
+    let clim: u64 = if show_combos {
+        d.combos.len()
+    } else {
+        if d.combos.len() < 20u64 { d.combos.len() } else { 20u64 }
+    }
+    loop (ci: u64 = 0) {
+        if ci >= clim {
+            break
+        }
+        if d.combos.get_cloned(ci) is .Some(cv0) {
+            let cb: fpwb.analysis.ComboRow = cv0.clone()
+            let n_fp: u64 = label_count(cb.labels.clone(), "false-positive")
+            let n_tp: u64 = label_count(cb.labels.clone(), "true-positive")
+            let n_un: u64 = label_count(cb.labels.clone(), "unreviewed")
+            let enc_uri: str = url_enc(cb.uri.clone())
+            let enc_target: str = url_enc(cb.target.clone())
+            c.raw_trusted("<tr data-kb-row data-kb-open=\"")
+            if n_un > 0u64 || cb.labels.len() == 0u64 {
+                c.raw_trusted("1")
+            } else {
+                c.raw_trusted("0")
+            }
+            c.raw_trusted("\" tabindex=\"0\"><td class=\"mono value-cell\"><a href=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/cluster/")
+            c.text("${rid}")
+            c.raw_trusted("/combo?uri=${enc_uri}&amp;target=${enc_target}\" data-pv-kind=\"combo\" data-pv-value=\"")
+            c.text(cb.uri.clone())
+            c.raw_trusted("\" data-pv-target=\"")
+            c.text(cb.target.clone())
+            c.raw_trusted("\" data-pv-href=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/cluster/")
+            c.text("${rid}")
+            c.raw_trusted("/combo?uri=${enc_uri}&amp;target=${enc_target}\" data-pv-label=\"Drill into this (endpoint, target) combo\" title=\"See every alert and payload behind this row — click for the pivot menu\">")
+            c.text(cb.uri.clone())
+            c.raw_trusted("</a>")
+            if cb.n_uris > 1u64 {
+                c.raw_trusted("<details class=\"dropdown uridrop\"><summary class=\"badge cls\" title=\"")
+                c.text("${cb.n_uris}")
+                c.raw_trusted(" literal URIs collapsed into this pattern row\">")
+                c.text("${cb.n_uris}")
+                c.raw_trusted(" URIs ")
+                icon_chev(mut c)
+                c.raw_trusted("</summary><div class=\"menu\">")
+                loop (ui: u64 = 0) {
+                    if ui >= cb.uri_list.len() {
+                        break
+                    }
+                    let u: str = cb.uri_list.get_cloned(ui) ?? ""
+                    let enc_u: str = url_enc(u.clone())
+                    c.raw_trusted("<a class=\"mono\" href=\"/p/")
+                    c.text("${pid}")
+                    c.raw_trusted("/cluster/")
+                    c.text("${rid}")
+                    c.raw_trusted("/combo?uri=${enc_u}&amp;target=${enc_target}\" data-pv-kind=\"uri\" data-pv-value=\"")
+                    c.text(u)
+                    c.raw_trusted("\" data-pv-href=\"/p/")
+                    c.text("${pid}")
+                    c.raw_trusted("/cluster/")
+                    c.text("${rid}")
+                    c.raw_trusted("/combo?uri=${enc_u}&amp;target=${enc_target}\" data-pv-label=\"Drill into this literal URI\" title=\"Drill into this literal URI — click for the pivot menu\">")
+                    c.text(trunc(u, 100u64))
+                    c.raw_trusted("</a>")
+                    continue(ui + 1u64)
+                }
+                if cb.n_uris > cb.uri_list.len() {
+                    c.raw_trusted("<span class=\"small\" style=\"padding:4px 10px\">… ")
+                    c.text("${cb.n_uris - cb.uri_list.len()}")
+                    c.raw_trusted(" more</span>")
+                }
+                c.raw_trusted("</div></details>")
+            }
+            c.raw_trusted("</td><td class=\"mono\">")
+            if cb.target != "" {
+                c.raw_trusted("<span data-pv-kind=\"target\" data-pv-value=\"")
+                c.text(cb.target.clone())
+                c.raw_trusted("\" title=\"Click for the pivot menu (explore / correlate)\">")
+                c.text(cb.target.clone())
+                c.raw_trusted("</span>")
+            } else {
+                c.raw_trusted("<i title=\"The rule matched without inspecting a specific variable (chain/anomaly rule) — the verdict covers the whole request for this rule\">(no variable)</i>")
+            }
+            c.raw_trusted("</td><td class=\"num\">")
+            c.text(fpwb.analysis.comma_i64(cb.count.to_i64()))
+            c.raw_trusted("</td><td class=\"num\">")
+            c.text(fpwb.analysis.comma_i64(cb.reqs.to_i64()))
+            c.raw_trusted("</td><td>")
+            if n_fp > 0u64 {
+                c.raw_trusted("<span class=\"badge l-fp\">FP ")
+                c.text(fpwb.analysis.comma_i64(n_fp.to_i64()))
+                c.raw_trusted("</span> ")
+            }
+            if n_tp > 0u64 {
+                c.raw_trusted("<span class=\"badge l-tp\">TP ")
+                c.text(fpwb.analysis.comma_i64(n_tp.to_i64()))
+                c.raw_trusted("</span> ")
+            }
+            if n_un > 0u64 || cb.labels.len() == 0u64 {
+                c.raw_trusted("<span class=\"badge l-unrev\">unrev ")
+                let un_shown: u64 = if n_un > 0u64 { n_un } else { cb.count }
+                c.text(fpwb.analysis.comma_i64(un_shown.to_i64()))
+                c.raw_trusted("</span>")
+            }
+            c.raw_trusted("</td><td class=\"small\">")
+            if cb.x_rules.len() > 0u64 {
+                c.raw_trusted("also fires on ")
+                c.text(fpwb.analysis.comma_i64(cb.x_reqs.to_i64()))
+                c.raw_trusted(" requests via rules ")
+                let xids: Vec<str> = Vec.new<str>()
+                for xr in cb.x_rules.clone() {
+                    xids.push("${xr}")
+                }
+                c.text(std.text.join(xids, ", "))
+            } else {
+                c.raw_trusted("<i>this rule only</i>")
+            }
+            c.raw_trusted("</td><td>")
+            if cb.verdict is .Some(vd) {
+                c.raw_trusted("<div class=\"vl-line\"><span class=\"badge ")
+                if vd.label == "false-positive" {
+                    c.raw_trusted("l-fp")
+                } else {
+                    if vd.label == "true-positive" {
+                        c.raw_trusted("l-tp")
+                    } else {
+                        c.raw_trusted("l-unrev")
+                    }
+                }
+                c.raw_trusted("\">pattern: ")
+                c.text(verdict_text(vd.label))
+                c.raw_trusted("</span></div>")
+                if vd.note is .Some(nt) {
+                    c.raw_trusted("<div class=\"vl-line\"><span class=\"small\">")
+                    c.text(nt.clone())
+                    c.raw_trusted("</span></div>")
+                }
+                if cb.verdict_open > 0u64 {
+                    c.raw_trusted("<div class=\"vl-line\"><span class=\"small\">")
+                    c.text(fpwb.analysis.comma_i64(cb.verdict_open.to_i64()))
+                    c.raw_trusted(" open alerts remain across all rules</span><form class=\"fill-actions\" method=\"post\" action=\"/p/")
+                    c.text("${pid}")
+                    c.raw_trusted("/judgments/")
+                    c.text("${vd.id}")
+                    c.raw_trusted("/fill\" hx-post=\"/p/")
+                    c.text("${pid}")
+                    c.raw_trusted("/judgments/")
+                    c.text("${vd.id}")
+                    c.raw_trusted("/fill\" hx-target=\"#cluster-content\" hx-swap=\"outerHTML\" hx-disabled-elt=\"find button\"><button type=\"submit\" class=\"btn-sm\" title=\"Confirm every open match of this pattern with its verdict — unreviewed matches only, explicit judgments are never touched, idempotent\">fill</button></form></div>")
+                }
+            }
+            if cb.target == "REQUEST_BODY" && cb.covered_body_params.len() > 0u64 && (n_un > 0u64 || cb.labels.len() == 0u64) {
+                let n_cov: u64 = cb.covered_body_params.len()
+                c.raw_trusted("<div class=\"vl-line\"><span class=\"small\">your param verdict")
+                if n_cov > 1u64 {
+                    c.raw_trusted("s")
+                }
+                c.raw_trusted(" on <span class=\"mono\">")
+                c.text(std.text.join(cb.covered_body_params.clone(), ", "))
+                c.raw_trusted("</span> ")
+                if n_cov > 1u64 {
+                    c.raw_trusted("don't")
+                } else {
+                    c.raw_trusted("doesn't")
+                }
+                c.raw_trusted(" reach body alerts — label this combo to cover them</span></div>")
+            }
+            c.raw_trusted("<div class=\"vl-line\"><details class=\"rowlabel\"><summary>Label…</summary><form class=\"inline\" method=\"post\" action=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/cluster/")
+            c.text("${rid}")
+            c.raw_trusted("/label-combo\" hx-post=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/cluster/")
+            c.text("${rid}")
+            c.raw_trusted("/label-combo\" hx-target=\"#cluster-content\" hx-swap=\"outerHTML\" hx-disabled-elt=\"find button\"><input type=\"hidden\" name=\"uri\" value=\"")
+            c.text(cb.uri.clone())
+            c.raw_trusted("\"><input type=\"hidden\" name=\"target\" value=\"")
+            c.text(cb.target.clone())
+            c.raw_trusted("\"><input type=\"hidden\" name=\"show\" value=\"")
+            c.text(ctx.show.clone())
+            c.raw_trusted("\"><select name=\"label\" aria-label=\"Verdict\"><option value=\"\" selected>verdict…</option><option value=\"false-positive\">FP</option><option value=\"true-positive\">TP</option><option value=\"none\">clear</option></select><input type=\"text\" name=\"note\" aria-label=\"Justification\" placeholder=\"justification (required for FP/TP) — this rule's KB FP class: ")
+            c.text(ctx.kb_e.fp_class.clone())
+            c.raw_trusted("\" style=\"width:170px\"><label class=\"small\" title=\"Fill open matches under ANY rule; re-judgment and clear affect only alerts owned by this pattern, preserving explicit judgments\"><input type=\"checkbox\" name=\"apply_matches\" value=\"true\"> all occurrences</label><button type=\"submit\">apply</button><button type=\"submit\" name=\"preview\" value=\"true\" class=\"btn-ghost\" hx-post=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/cluster/")
+            c.text("${rid}")
+            c.raw_trusted("/label-combo\" hx-target=\"next .preview-result\" hx-swap=\"innerHTML\" hx-disabled-elt=\"closest button\" title=\"Show what this action would touch before applying it\">preview</button><div class=\"preview-result\" role=\"status\"></div></form></details></div></td></tr>")
+        }
+        continue(ci + 1u64)
+    }
+    c.raw_trusted("</tbody></table></div>")
+    if d.combos.len() > 20u64 {
+        if show_combos {
+            c.raw_trusted("<p class=\"small\">showing all ")
+            c.text(fpwb.analysis.comma_i64(d.combos.len().to_i64()))
+            c.raw_trusted(" combos — the pattern grouping above already collapses unique-id URIs; use the pivot explorer to go deeper</p>")
+        } else {
+            c.raw_trusted("<p class=\"small\">+ ")
+            c.text(fpwb.analysis.comma_i64((d.combos.len() - 20u64).to_i64()))
+            c.raw_trusted(" more combos not shown — the pattern grouping above already collapses unique-id URIs; <a href=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/cluster/")
+            c.text("${rid}")
+            c.raw_trusted("?show=combos\">show all ")
+            c.text(fpwb.analysis.comma_i64(d.combos.len().to_i64()))
+            c.raw_trusted("</a> or use the pivot explorer to go deeper.</p>")
+        }
+    }
+    c.raw_trusted("</div></div>")
+}
+
+/// After a labeling action on a cluster: htmx gets the re-rendered
+/// partial (in-place swap, undo in the X-FPWB-Undo header); plain
+/// POSTs redirect back (Python _cluster_respond).
+fn cluster_respond(req: http.Request, pid: i64, rid: i64, show: str,
+                   undo: Option<UndoInfo>) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    if is_htmx(req) {
+        let cctx: Option<ClusterCtx> = cluster_ctx(pid, rid, show.clone())?
+        if cctx is .Some(cc) {
+            let ls: fpwb.analysis.LabelSummary = fpwb.analysis.label_summary(pid)?
+            let buf: html.Buffer = html.Buffer.with_capacity(16384)
+            push_cluster_content(mut buf, pid, cc, ls, true)
+            let page_s: str = buf.to_str()
+            if undo is .Some(u) {
+                return http.Response.html(200u16, html.Html.raw_trusted(page_s))
+                    .with_added_header("X-FPWB-Undo", undo_header(u))
+            }
+            return http.Response.html(200u16, html.Html.raw_trusted(page_s))
+        }
+        return http.Response.text(404u16, "No alerts for this rule".clone())
+    }
+    redirect_back_undo(req, "/p/${pid}/cluster/${rid}", undo)
+}
+
+/// Old bookmark: the by-rule ranking is the Worklist's by-rule lens.
+fn handle_clusters_redirect(req: http.Request, pid: i64) -> http.Response {
+    let q: str = std.bytes.to_str(req.query()) ?? ""
+    let target: str = if q == "" {
+        "/p/${pid}?lens=rules"
+    } else {
+        "/p/${pid}?lens=rules&${q}"
+    }
+    http.Response.status(302u16).with_added_header("Location", target)
+}
+
+/// One rule's cluster page: the payload hunt and the sub-splits.
+fn handle_cluster_detail(req: http.Request, pid: i64, rid: i64) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    let show: str = qp(req, "show")
+    let cctx: Option<ClusterCtx> = cluster_ctx(pid, rid, show.clone())?
+    if cctx is .Some(cc) {
+        let ls: fpwb.analysis.LabelSummary = fpwb.analysis.label_summary(pid)?
+        let buf: html.Buffer = html.Buffer.with_capacity(16384)
+        push_cluster_content(mut buf, pid, cc, ls.clone(), false)
+        let project: Option<fpwb.db.ProjectRow> = fpwb.db.get_project(pid)?
+        let p: fpwb.db.ProjectRow = project ?? fpwb.db.ProjectRow {
+            id: 0, name: "", created_at: "", format: .None }
+        return html_ok("Cluster ${rid} — ${p.name}", .Some(pid), p.name.clone(),
+            "worklist", .Some(ls), buf.to_str())
+    }
+    error_page(404u16, "No alerts for rule ${rid} in project ${pid}.",
+        .Some(pid), "", "/p/${pid}", "Back to the worklist", "error")
+}
+
+/// Drill-down into one (URI, target) sub-split row: every alert
+/// behind it (Python combo_alerts).
+fn handle_combo_alerts(req: http.Request, pid: i64, rid: i64) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    let uri: str = qp(req, "uri")
+    let target: str = qp(req, "target")
+    let alerts: Vec<fpwb.db.Alert> =
+        fpwb.analysis.alerts_for_combo(pid, rid, uri.clone(), target.clone())?
+    if alerts.len() == 0u64 {
+        return error_page(404u16,
+            "No alerts for this combo (rule ${rid}, “${uri}” × “${target}”).",
+            .Some(pid), "", "/p/${pid}/cluster/${rid}",
+            "Back to cluster ${rid}", "error")
+    }
+    // sorted by (uri, unique_id)
+    let keyed: Vec<((str, str), fpwb.db.Alert)> = Vec.new<((str, str), fpwb.db.Alert)>()
+    for a in alerts {
+        keyed.push(((a.uri.clone(), a.unique_id.clone()), a.clone()))
+    }
+    keyed.sort_by { x, y =>
+        if x.0.0 < y.0.0 {
+            std.Ordering.Less
+        } else {
+            if x.0.0 > y.0.0 {
+                std.Ordering.Greater
+            } else {
+                if x.0.1 < y.0.1 {
+                    std.Ordering.Less
+                } else {
+                    if x.0.1 > y.0.1 {
+                        std.Ordering.Greater
+                    } else {
+                        std.Ordering.Equal
+                    }
+                }
+            }
+        }
+    }
+    let sorted: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
+    for kv in keyed {
+        sorted.push(kv.1.clone())
+    }
+    let uids: Set<str> = Set.new<str>()
+    for a in sorted {
+        uids.insert(a.unique_id.clone())
+    }
+    let ls: fpwb.analysis.LabelSummary = fpwb.analysis.label_summary(pid)?
+    let c: html.Buffer = html.Buffer.with_capacity(8192)
+    c.raw_trusted("<h1>Cluster ")
+    c.text("${rid}")
+    c.raw_trusted(" — combo drill-down</h1><p class=\"backlink\"><a href=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("/cluster/")
+    c.text("${rid}")
+    c.raw_trusted("\">")
+    icon_back(mut c)
+    c.raw_trusted(" back to cluster ")
+    c.text("${rid}")
+    c.raw_trusted("</a></p><div class=\"card\"><h2 class=\"mono\">")
+    c.text(uri.clone())
+    c.raw_trusted(" × ")
+    c.text(target.clone())
+    c.raw_trusted("</h2><p class=\"small\">")
+    c.text(fpwb.analysis.pc(sorted.len().to_i64(), "alert", .None))
+    c.raw_trusted(" on ")
+    c.text(fpwb.analysis.pc(uids.len().to_i64(), "request", .None))
+    if uri.contains("{") {
+        c.raw_trusted(" — pattern row: the literal URIs below are what the <span class=\"mono\">{id}</span> collapse grouped together. Inspect any payload before judging the whole group.")
+    }
+    c.raw_trusted("</p><div class=\"table-scroll\"><table><thead><tr><th>Request</th><th>URI (literal)</th><th>Match in context</th><th>Label</th></tr></thead><tbody>")
+    for a in sorted {
+        c.raw_trusted("<tr><td class=\"mono\"><a href=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/req/")
+        c.text(a.unique_id.clone())
+        c.raw_trusted("\">")
+        c.text(a.unique_id.clone())
+        c.raw_trusted("</a></td><td class=\"mono\">")
+        c.text(a.uri.clone())
+        c.raw_trusted("</td><td class=\"mono\">")
+        let fv: Option<str> = a.full_value.clone()
+        let mv: Option<str> = a.matched_value.clone()
+        if fv is .Some(fvs) && mv is .Some(mvs) && mvs.len() > 0u64 && fvs.contains(mvs.clone()) {
+            push_highlight(mut c, fvs, mvs)
+        } else {
+            if fv is .Some(fvs2) {
+                c.text(fvs2)
+            } else {
+                if mv is .Some(mvs2) {
+                    c.raw_trusted("matched: <mark>")
+                    c.text(mvs2)
+                    c.raw_trusted("</mark>")
+                } else {
+                    c.raw_trusted("<i>no payload captured</i>")
+                }
+            }
+        }
+        c.raw_trusted("</td><td>")
+        let al: Option<str> = a.label.clone()
+        if al is .Some(als) {
+            c.raw_trusted("<span class=\"badge ")
+            if als == "false-positive" {
+                c.raw_trusted("l-fp")
+            } else {
+                if als == "true-positive" {
+                    c.raw_trusted("l-tp")
+                } else {
+                    c.raw_trusted("l-unrev")
+                }
+            }
+            c.raw_trusted("\">")
+            c.text(verdict_text(als))
+            c.raw_trusted("</span>")
+        } else {
+            c.raw_trusted("<span class=\"badge l-unrev\">unreviewed</span>")
+        }
+        c.raw_trusted("</td></tr>")
+    }
+    c.raw_trusted("</tbody></table></div></div>")
+    let project: Option<fpwb.db.ProjectRow> = fpwb.db.get_project(pid)?
+    let p: fpwb.db.ProjectRow = project ?? fpwb.db.ProjectRow {
+        id: 0, name: "", created_at: "", format: .None }
+    html_ok("Combo ${uri} — cluster ${rid} — ${p.name}", .Some(pid),
+        p.name.clone(), "worklist", .Some(ls), c.to_str())
+}
+
+/// Fine-grained labeling: label the alerts of one (URI, target)
+/// sub-split (Python cluster_label_combo).
+fn handle_label_combo(req: http.Request, pid: i64, rid: i64) -> http.Response
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let pairs: Vec<(str, str)> = form_of(req)
+    let uri: str = q1(pairs.clone(), "uri")
+    let target: str = q1(pairs.clone(), "target")
+    let label: str = q1(pairs.clone(), "label")
+    let note: str = q1(pairs.clone(), "note")
+    let apply_matches: bool = q1(pairs.clone(), "apply_matches") == "true"
+    let show: str = q1(pairs.clone(), "show")
+    let preview: bool = q1(pairs.clone(), "preview") == "true"
+    if label == "" {
+        return action_error(req, "Choose a verdict first — false positive, true positive, or clear.", 400u16, .Some(pid))
+    }
+    if fpwb.db.alerts_iter(pid, .Some(rid), true)?.len() == 0u64 {
+        return action_error(req, "No alerts for this rule", 404u16, .Some(pid))
+    }
+    let lab: Option<str> = if label == "unreviewed" || label == "none" {
+        .None
+    } else {
+        .Some(label.clone())
+    }
+    if lab is .Some(l) {
+        if l != "false-positive" && l != "true-positive" {
+            return action_error(req, "Unknown verdict: ${label}", 400u16, .Some(pid))
+        }
+    }
+    let pattern: str = "${uri}\t${target}"
+    let previous: Option<fpwb.db.Verdict> = live_verdict(pid, "combo".clone(), pattern.clone())?
+    if preview {
+        let alerts: Vec<fpwb.db.Alert> = combo_alerts_to_label(
+            pid, rid, uri.clone(), target.clone(), pattern.clone(), lab.clone(),
+            apply_matches, previous.clone())?
+        return preview_response(req, alerts, lab, .Some(pid))
+    }
+    let selection: Vec<fpwb.db.Alert> = combo_alerts_to_label(
+        pid, rid, uri.clone(), target.clone(), pattern.clone(), lab.clone(),
+        apply_matches, previous.clone())?
+    let desc: str = "${uri} ${target}".trim()
+    apply_pattern(req, pid, rid, "combo".clone(), pattern, lab, note,
+        previous, selection, desc, show)?
+}
+
+/// Fine-grained labeling: label the alerts carrying one payload value,
+/// content or whole-parameter scope (Python cluster_label_value).
+fn handle_label_value(req: http.Request, pid: i64, rid: i64) -> http.Response
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let pairs: Vec<(str, str)> = form_of(req)
+    let value: str = q1(pairs.clone(), "value")
+    let label: str = q1(pairs.clone(), "label")
+    let note: str = q1(pairs.clone(), "note")
+    let apply_matches: bool = q1(pairs.clone(), "apply_matches") == "true"
+    let as_param: bool = q1(pairs.clone(), "as_param") == "true"
+    let show: str = q1(pairs.clone(), "show")
+    let preview: bool = q1(pairs.clone(), "preview") == "true"
+    if label == "" {
+        return action_error(req, "Choose a verdict first — false positive, true positive, or clear.", 400u16, .Some(pid))
+    }
+    if fpwb.db.alerts_iter(pid, .Some(rid), true)?.len() == 0u64 {
+        return action_error(req, "No alerts for this rule", 404u16, .Some(pid))
+    }
+    let lab: Option<str> = if label == "unreviewed" || label == "none" {
+        .None
+    } else {
+        .Some(label.clone())
+    }
+    if lab is .Some(l) {
+        if l != "false-positive" && l != "true-positive" {
+            return action_error(req, "Unknown verdict: ${label}", 400u16, .Some(pid))
+        }
+    }
+    let kind: str = if as_param { "param" } else { "payload" }
+    let previous: Option<fpwb.db.Verdict> = live_verdict(pid, kind.clone(), value.clone())?
+    if preview {
+        let alerts: Vec<fpwb.db.Alert> = value_alerts_to_label(
+            pid, rid, value.clone(), kind.clone(), lab.clone(),
+            apply_matches, previous.clone())?
+        // the scope ladder: every rung the form can produce
+        let here: u64 = fpwb.analysis.alerts_for_value(pid, rid, value.clone())?.len()
+        let pm_payload: fpwb.analysis.PatternMatches =
+            fpwb.analysis.pattern_matches(pid, "payload".clone(), value.clone(), .None)?
+        let ladder: Vec<(str, u64, str)> = Vec.new<(str, u64, str)>()
+        ladder.push(("this rule only (${rid})", here, ""))
+        ladder.push(("this value on all rules", pm_payload.alerts, " — check &ldquo;all occurrences&rdquo;"))
+        let pm_param: fpwb.analysis.PatternMatches =
+            fpwb.analysis.pattern_matches(pid, "param".clone(), value.clone(), .None)?
+        if pm_param.alerts > 0u64 {
+            ladder.push(("the whole parameter &lsquo;${value}&rsquo;", pm_param.alerts, " — check &ldquo;whole parameter&rdquo;"))
+        }
+        return preview_response_ladder(req, alerts, lab, .Some(pid), ladder)
+    }
+    let selection: Vec<fpwb.db.Alert> = value_alerts_to_label(
+        pid, rid, value.clone(), kind.clone(), lab.clone(),
+        apply_matches, previous.clone())?
+    apply_pattern(req, pid, rid, kind, value, lab, note, previous, selection,
+        value.clone(), show)?
+}
+
+/// Bulk fine-grained labeling: every parameter-name echo in this
+/// cluster gets the same PARAMETER-scoped verdict (Python
+/// cluster_label_param_echoes). No undo toast: the batch replaces N
+/// patterns, and the re-rendered rows are the immediate feedback.
+fn handle_label_param_echoes(req: http.Request, pid: i64, rid: i64) -> http.Response
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let pairs: Vec<(str, str)> = form_of(req)
+    let label: str = q1(pairs.clone(), "label")
+    let note: str = q1(pairs.clone(), "note")
+    let show: str = q1(pairs.clone(), "show")
+    let preview: bool = q1(pairs.clone(), "preview") == "true"
+    if label == "" {
+        return action_error(req, "Choose a verdict first — false positive, true positive, or clear.", 400u16, .Some(pid))
+    }
+    if fpwb.db.alerts_iter(pid, .Some(rid), true)?.len() == 0u64 {
+        return action_error(req, "No alerts for this rule", 404u16, .Some(pid))
+    }
+    let lab: Option<str> = if label == "unreviewed" || label == "none" {
+        .None
+    } else {
+        .Some(label.clone())
+    }
+    if lab is .Some(l) {
+        if l != "false-positive" && l != "true-positive" {
+            return action_error(req, "Unknown verdict: ${label}", 400u16, .Some(pid))
+        }
+    }
+    let detail: Option<fpwb.analysis.ClusterDetail> =
+        fpwb.analysis.cluster_detail(pid, rid, .None)?
+    let names: Vec<str> = Vec.new<str>()
+    if detail is .Some(d0) {
+        for p in d0.payloads {
+            if p.is_param {
+                names.push(p.value.clone())
+            }
+        }
+    }
+    if names.len() == 0u64 {
+        return action_error(req, "No parameter-name echoes in this cluster", 400u16, .Some(pid))
+    }
+    if lab is .Some(_) {
+        if note.trim() == "" {
+            return action_error(req, "A justification is required for pattern and broad verdicts — it is the audit trail for every alert this action labels.", 400u16, .Some(pid))
+        }
+    }
+    let note_v: Option<str> = if note == "" { .None } else { .Some(note) }
+    if preview {
+        // the blast radius of the whole batch, deduped by alert id
+        let seen: Map<i64, fpwb.db.Alert> = Map.new<i64, fpwb.db.Alert>()
+        for name in names {
+            let previous: Option<fpwb.db.Verdict> = live_verdict(pid, "param".clone(), name.clone())?
+            let matched: Vec<fpwb.db.Alert> =
+                fpwb.analysis.alerts_for_pattern(pid, "param".clone(), name.clone(), .None)?
+            let sel: Vec<fpwb.db.Alert> = broad_action_alerts(matched, lab.clone(), previous)
+            for a in sel {
+                seen.insert(a.id, a.clone())
+            }
+        }
+        let batch: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
+        for pair in seen.entries() {
+            batch.push(pair.1.clone())
+        }
+        return preview_response(req, batch, lab, .Some(pid))
+    }
+    for name in names {
+        let previous: Option<fpwb.db.Verdict> = live_verdict(pid, "param".clone(), name.clone())?
+        let source: Option<str> = .None
+        if lab is .Some(l) {
+            let vid: i64 = fpwb.db.add_verdict(pid, "param".clone(), name.clone(), l.clone(), note_v.clone())?
+            source = .Some("verdict:${vid}")
+        }
+        let matched: Vec<fpwb.db.Alert> =
+            fpwb.analysis.alerts_for_pattern(pid, "param".clone(), name.clone(), .None)?
+        let alerts: Vec<fpwb.db.Alert> = broad_action_alerts(matched, lab.clone(), previous.clone())
+        let ids: Vec<i64> = Vec.new<i64>()
+        for a in alerts {
+            ids.push(a.id)
+        }
+        fpwb.db.bulk_set_alert_label(pid, ids, lab.clone(), note_v.clone(), source.clone())?
+        if lab is .None {
+            if previous is .Some(pv) {
+                fpwb.db.delete_verdict(pid, pv.id)?
+            }
+        }
+    }
+    cluster_respond(req, pid, rid, show, .None)?
 }
