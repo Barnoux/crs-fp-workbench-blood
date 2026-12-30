@@ -5,4 +5,5 @@
 set -e
 command -v blood >/dev/null 2>&1 || { echo "Error: blood not on PATH." >&2; exit 1; }
 blood check
-exec blood run
+# --release: the debug build serves every page 1.3-1.6x slower (tools/perf_pages.sh).
+exec blood run --release

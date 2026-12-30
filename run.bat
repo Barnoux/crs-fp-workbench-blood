@@ -10,4 +10,5 @@ if errorlevel 1 (
 )
 blood check
 if errorlevel 1 exit /b 1
-blood run
+rem --release: the debug build serves every page 1.3-1.6x slower (tools/perf_pages.ps1).
+blood run --release
