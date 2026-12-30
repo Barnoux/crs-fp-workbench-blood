@@ -961,3 +961,74 @@ test "the bulk alert load decodes each row once" {
         assert allocs < 500_000u64
     }
 }
+
+// The coverage analyses judge the analyst's own (900-series) rules against
+// the CRS evidence. A project without such rules gives them nothing to
+// judge: both are empty, and neither folds the 28,313 CRS alerts to learn
+// that. The budget is heap allocations for both, over evidence already
+// loaded.
+
+@timeout(ms: 120000)
+test "coverage analyses skip the CRS evidence when no custom rule fired" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let ev = fpwb.db.evidence(pid)?
+        let rules0 = custom_rules_in(ev, 5)
+        let gaps0 = coverage_gaps_in(ev)
+        assert rules0.len() == 0u64
+        assert gaps0.len() == 0u64
+        let allocs0: u64 = std.perf.heap_allocs()
+        let rules = custom_rules_in(ev, 5)
+        let gaps = coverage_gaps_in(ev)
+        let allocs: u64 = std.perf.heap_allocs() - allocs0
+        dbg(allocs)
+        assert rules.len() == 0u64
+        assert gaps.len() == 0u64
+        assert allocs < 20_000u64
+    }
+}
+
+// The coverage analyses' reference numbers, on a project with one custom
+// rule: rule 899001 fires on u1 and u3 at /site/login; CRS rule 942100
+// fires on u1 (labeled true positive) and u2 at the same endpoint, on
+// ARGS:keys. Every request is blocked at threshold 5 (one critical alert).
+
+@timeout(ms: 120000)
+test "coverage analyses pin the custom-rule reference numbers" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_blank("coverage-pin")?
+        carrier(pid, "u1", 942100, "ARGS:keys", "k", "union select", "/site/login", "attack-sqli")?
+        carrier(pid, "u2", 942100, "ARGS:keys", "k", "union select", "/site/login", "attack-sqli")?
+        carrier(pid, "u3", 899001, "ARGS:own", "a", "b", "/site/login", "attack-protocol")?
+        carrier(pid, "u1", 899001, "ARGS:own", "a", "b", "/site/login", "attack-protocol")?
+        // u1's CRS alert is a judged attack
+        let u1: Vec<fpwb.db.Alert> = fpwb.db.request_alerts(pid, "u1", true)?
+        let ids: Vec<i64> = Vec.new<i64>()
+        for a in u1 {
+            ids.push(a.id)
+        }
+        fpwb.db.bulk_set_alert_label(pid, ids, .Some(TP), .None, .None)?
+        let ev = fpwb.db.evidence(pid)?
+        let rules = custom_rules_in(ev, 5)
+        assert rules.len() == 1u64
+        let r = rules[0]
+        assert r.rule_id == 899001i64
+        assert r.alerts == 2u64 && r.reqs == 2u64
+        assert r.tp_alerts == 1u64 && r.tp_reqs == 1u64
+        assert r.blocked_reqs == 0u64
+        assert r.verdict == "red"
+        assert r.endpoints.len() == 1u64
+        let e = r.endpoints[0]
+        assert e.endpoint == "/site/login"
+        assert e.alerts == 2u64 && e.crs_alerts == 2u64 && e.crs_reqs == 2u64
+        let gaps = coverage_gaps_in(ev)
+        assert gaps.len() == 1u64
+        let g = gaps[0]
+        assert g.endpoint == "/site/login"
+        assert g.alerts == 2u64 && g.mass == 10i64 && g.mass_fp == 0i64
+        assert g.covered_alerts == 1u64 && g.covered_mass == 5i64
+        assert g.tuples == 1u64 && g.covered_tuples == 1u64
+        assert g.tp_alerts == 1u64 && g.reqs == 2u64
+        assert g.top_tuples.len() == 0u64
+    }
+}

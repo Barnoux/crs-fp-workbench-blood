@@ -3647,6 +3647,10 @@ pub fn custom_rules_in(ev: fpwb.db.Evidence, threshold: i64) -> Vec<CustomRuleRo
     let cr_reqs: Set<(i64, str)> = Set.new<(i64, str)>()
     let cr_eps: Map<(i64, str), i64> = Map.new<(i64, str), i64>()
     let cr_eps_first: Map<(i64, str), u64> = Map.new<(i64, str), u64>()
+    // the requests and endpoint patterns a custom rule fired on: the only
+    // CRS evidence the rows below read
+    let custom_uids: Set<str> = Set.new<str>()
+    let custom_eps: Set<str> = Set.new<str>()
     let seq: u64 = 0
     for ai in 0..alerts.len() {
         let a: fpwb.db.Alert = alerts[ai]
@@ -3660,14 +3664,21 @@ pub fn custom_rules_in(ev: fpwb.db.Evidence, threshold: i64) -> Vec<CustomRuleRo
         }
         cr_alerts.insert(rid, ((cr_alerts.lookup(rid) ?? 0) + 1))
         let _ = cr_reqs.insert((rid, a.unique_id.clone()))
+        let _ = custom_uids.insert(a.unique_id.clone())
         let ek: (i64, str) = (rid, uri_pattern(.Some(a.uri.clone())))
         if !cr_eps.contains(ek) {
             cr_eps_first.insert(ek.clone(), seq)
         }
+        let _ = custom_eps.insert(ek.1.clone())
         cr_eps.insert(ek.clone(), ((cr_eps.lookup(ek) ?? 0) + 1))
         seq += 1u64
     }
-    // CRS evidence per endpoint and per uid
+    // no custom rule fired anywhere: there is nothing to judge, and the
+    // CRS evidence stays unread
+    if cr_alerts.len() == 0u64 {
+        return Vec.new<CustomRuleRow>()
+    }
+    // CRS evidence per endpoint and per uid — only where a custom rule fired
     let crs_by_endpoint: Map<str, i64> = Map.new<str, i64>()
     let crs_reqs_by_endpoint: Set<(str, str)> = Set.new<(str, str)>()
     let crs_by_uid: Map<str, Vec<fpwb.db.Alert>> = Map.new<str, Vec<fpwb.db.Alert>>()
@@ -3676,11 +3687,15 @@ pub fn custom_rules_in(ev: fpwb.db.Evidence, threshold: i64) -> Vec<CustomRuleRo
             continue
         }
         let ep: str = uri_pattern(.Some(a.uri.clone()))
-        crs_by_endpoint.insert(ep.clone(), ((crs_by_endpoint.lookup(ep) ?? 0) + 1))
-        let _ = crs_reqs_by_endpoint.insert((ep.clone(), a.unique_id.clone()))
-        let list: Vec<fpwb.db.Alert> = crs_by_uid.lookup(a.unique_id.clone()) ?? Vec.new<fpwb.db.Alert>()
-        list.push(a.clone())
-        crs_by_uid.insert(a.unique_id.clone(), list)
+        if custom_eps.contains(ep) {
+            crs_by_endpoint.insert(ep.clone(), ((crs_by_endpoint.lookup(ep) ?? 0) + 1))
+            let _ = crs_reqs_by_endpoint.insert((ep.clone(), a.unique_id.clone()))
+        }
+        if custom_uids.contains(a.unique_id) {
+            let list: Vec<fpwb.db.Alert> = crs_by_uid.lookup(a.unique_id.clone()) ?? Vec.new<fpwb.db.Alert>()
+            list.push(a.clone())
+            crs_by_uid.insert(a.unique_id.clone(), list)
+        }
     }
     let scores: Map<str, i64> = Map.new<str, i64>()
     for r in ev.requests {
@@ -3842,6 +3857,11 @@ pub fn coverage_gaps_in(ev: fpwb.db.Evidence) -> Vec<CoverageGap> {
     let covered_endpoints: Set<str> = Set.new<str>()
     for ce in covered_eps.items_view() {
         let _ = covered_endpoints.insert(ce.0.clone())
+    }
+    // no custom rule covers any request: there is no gap to report, and
+    // the CRS evidence stays unread
+    if covered_eps.len() == 0u64 {
+        return Vec.new<CoverageGap>()
     }
     // CRS alert stats per endpoint + tuple stats (ep\ttarget keys)
     let ep_alerts: Map<str, i64> = Map.new<str, i64>()
