@@ -1358,7 +1358,7 @@ pub fn cluster_detail(pid: i64, rule_id: i64, all_alerts: Option<Vec<fpwb.db.Ale
         msg: first.msg.clone(),
         pl: first.pl.clone(),
         attack_class: first.attack_class.clone(),
-        tags: first.tags_list.clone(),
+        tags: fpwb.db.alert_tags_of(pid, first.id)?,
         severity: first.severity.clone(),
         n: alerts.len(),
         mass: s.mass,
@@ -2890,7 +2890,7 @@ priv fn keys_equal(k: GroupKey, other: GroupKey) -> bool {
 
 /// Collapse byte-identical alerts into counted rows, first-seen order.
 /// The first labeled alert of each group supplies label and note.
-priv fn breakdown_groups(alerts: Vec<fpwb.db.Alert>) -> Vec<BreakdownGroup> {
+priv fn breakdown_groups(alerts: Vec<fpwb.db.Alert>, tags: Map<i64, Vec<str>>) -> Vec<BreakdownGroup> {
     // counts, first index and first label per key
     let counts: Vec<GroupKey> = Vec.new<GroupKey>()
     let count_n: Vec<i64> = Vec.new<i64>()
@@ -2946,7 +2946,7 @@ priv fn breakdown_groups(alerts: Vec<fpwb.db.Alert>) -> Vec<BreakdownGroup> {
             label: first_label[gi].clone(),
             label_note: first_note[gi].clone(),
             data: a.data.clone(),
-            tags_list: a.tags_list.clone(),
+            tags_list: tags.lookup(a.id) ?? Vec.new<str>(),
             unique_id: a.unique_id.clone(),
             total_points: a.points * count,
         })
@@ -3030,6 +3030,7 @@ pub struct RequestEvidence {
 pub fn request_evidence(pid: i64, uid: str) -> RequestEvidence
 needs { sql.Db } fails { sql.Error } {
     let alerts = fpwb.db.crs_request_alerts(pid, uid.clone())?
+    let tags: Map<i64, Vec<str>> = fpwb.db.request_alert_tags(pid, uid.clone())?
     // per-parameter accumulators (small: one request's alerts only)
     let names: Vec<str> = Vec.new<str>()
     let values: Vec<Vec<str>> = Vec.new<Vec<str>>()
@@ -3108,7 +3109,7 @@ needs { sql.Db } fails { sql.Error } {
             instances: inst_or_values.to_u64(),
         })
     }
-    let groups = breakdown_groups(alerts.clone())
+    let groups = breakdown_groups(alerts.clone(), tags)
     let raw_lines: Vec<RawLine> = Vec.new<RawLine>()
     for gi in 0..groups.len() {
         let g = groups[gi]

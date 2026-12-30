@@ -119,7 +119,8 @@ test "insert_dataset round-trips: rule facts joined, tags split, points computed
         alerts.push(mk_alert("u2", 942432, "WARNING", "ARGS:op", Vec.new<str>()))
         insert_dataset(pid, reqs, alerts)?
 
-        // the 3NF read: msg/pl from rules, tags split, points computed
+        // the 3NF read: msg/pl from rules, points computed; tags live in
+        // their own child table and are read where they are shown
         let all = alerts_iter(pid, .None, false)?
         assert all.len() == 3u64
         let a942100 = all[0]
@@ -127,7 +128,11 @@ test "insert_dataset round-trips: rule facts joined, tags split, points computed
         assert a942100.msg == "some rule message"
         assert (a942100.pl ?? 0i64) == 1i64
         assert (a942100.attack_class ?? "") == "attack-sqli"
-        assert a942100.tags_list.len() == 2u64
+        let tags = request_alert_tags(pid, "u1")?
+        let t942100: Vec<str> = tags.lookup(a942100.id) ?? Vec.new<str>()
+        assert t942100.len() == 2u64
+        let own: Vec<str> = alert_tags_of(pid, a942100.id)?
+        assert own.len() == 2u64
         assert a942100.points == 5i64
         // crs_only: the analyst's own rule never mixes in
         let crs = crs_alerts_iter(pid, .None)?

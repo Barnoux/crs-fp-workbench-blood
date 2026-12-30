@@ -164,6 +164,9 @@ needs { sql.Db } fails { sql.Error } {
         scores.insert(r.unique_id.clone(), (r.score_in ?? 0))
     }
     let alerts: Vec<fpwb.db.Alert> = fpwb.db.alerts_iter(pid, .None, true)?
+    // the alert shape carries no tags: the one analysis that evaluates them
+    // (tag-based ctl actions) reads them from the child table
+    let tags: Map<i64, Vec<str>> = fpwb.db.crs_alert_tags(pid)?
     let by_uid: Map<str, Vec<fpwb.db.Alert>> = Map.new<str, Vec<fpwb.db.Alert>>()
     for a in alerts {
         let uid: str = a.unique_id.clone()
@@ -223,7 +226,7 @@ needs { sql.Db } fails { sql.Error } {
                 let hit: bool = false
                 for ci in 0..b.ctls.len() {
                     let c: fpwb.seclang.Ctl = b.ctls.get_cloned(ci) ?? .ById { lo: 1, hi: 0 }
-                    if ctl_covers(c, a.rule_id, (a.target ?? "").clone(), a.tags_list.clone()) {
+                    if ctl_covers(c, a.rule_id, (a.target ?? "").clone(), tags.lookup(a.id) ?? Vec.new<str>()) {
                         hit = true
                     }
                 }
@@ -269,7 +272,7 @@ needs { sql.Db } fails { sql.Error } {
                     let hit: bool = false
                     for ci in 0..b.ctls.len() {
                         let c: fpwb.seclang.Ctl = b.ctls.get_cloned(ci) ?? .ById { lo: 1, hi: 0 }
-                        if ctl_covers(c, a.rule_id, (a.target ?? "").clone(), a.tags_list.clone()) {
+                        if ctl_covers(c, a.rule_id, (a.target ?? "").clone(), tags.lookup(a.id) ?? Vec.new<str>()) {
                             hit = true
                         }
                     }

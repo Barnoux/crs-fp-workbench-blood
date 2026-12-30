@@ -222,8 +222,15 @@ pub fn IngestStats.zero() -> IngestStats {
     }
 }
 
-/// One alert in the analysis shape: the 3NF join already applied, the CSV
-/// tags split, points computed from severity (never stored).
+/// One alert in the analysis shape: the evidence columns plus the project's
+/// rule facts (msg, pl, attack class — looked up from `rules` at read, never
+/// stored on the alert), points computed from severity (never stored).
+///
+/// Tags are deliberately NOT part of this shape: they live in alert_tags and
+/// are read only where they are shown or evaluated (alert_tags_of,
+/// request_alert_tags, crs_alert_tags). Moving them with every bulk load —
+/// a 206,144-row aggregate plus seven split strings per alert — was half the
+/// cost of loading the demo's alerts, and almost no analysis reads them.
 pub struct Alert {
     id: i64
     project_id: i64
@@ -239,9 +246,6 @@ pub struct Alert {
     matched_value: Option<str> = .None
     full_value: Option<str> = .None
     data: Option<str> = .None
-    /// CSV of the alert's tags (the db shape) — tags_list is the split view
-    tags: str
-    tags_list: Vec<str> = Vec.new<str>()
     label: Option<str> = .None
     label_note: Option<str> = .None
     /// verdict:<id> / signature:<key>; NULL = explicit
@@ -250,72 +254,74 @@ pub struct Alert {
     points: i64
 }
 
-/// The joined alert select (rule facts from rules, tags from alert_tags),
-/// as a composable Query (sql interpolation binds values, it never pastes
-/// text — composition goes through sql.join_queries).
+/// The alert evidence columns: one plain sequential scan of the alerts
+/// table — no join, no aggregate, no sort. The rule facts are looked up in
+/// the app from the project's snapshot (a handful of rows) instead of being
+/// joined per alert inside the engine, and the scan already yields rowid
+/// (insertion) order, which the first-seen indices of the hunt tables rely on.
 fn alert_select_q() -> sql.Query {
     sql"""
 SELECT a.id AS id, a.project_id AS project_id, a.unique_id AS unique_id, a.rule_id AS rule_id,
        a.severity AS severity,
-       COALESCE(r.msg, '') AS msg, r.pl AS pl, r.attack_class AS attack_class,
        COALESCE(a.uri, '') AS uri,
        a.target AS target, a.matched_value AS matched_value, a.full_value AS full_value, a.data AS data,
-       COALESCE(tg.tags, '') AS tags,
        a.label AS label, a.label_note AS label_note, a.label_source AS label_source
 FROM alerts a
-LEFT JOIN rules r ON r.project_id = a.project_id AND r.rule_id = a.rule_id
-LEFT JOIN (SELECT t.alert_id AS alert_id, GROUP_CONCAT(t.tag) AS tags
-           FROM alert_tags t GROUP BY t.alert_id) tg ON tg.alert_id = a.id
 """
 }
 
 @derive(sql.Row)
-priv struct AlertJoinRow {
+priv struct AlertRow {
     id: i64
     project_id: i64
     unique_id: str
     rule_id: i64
     severity: Option<str> = .None
-    msg: str
-    pl: Option<i64> = .None
-    attack_class: Option<str> = .None
     uri: str
     target: Option<str> = .None
     matched_value: Option<str> = .None
     full_value: Option<str> = .None
     data: Option<str> = .None
-    tags: str
     label: Option<str> = .None
     label_note: Option<str> = .None
     label_source: Option<str> = .None
 }
 
-fn alert_from_row(move r: AlertJoinRow) -> Alert {
-    let tags_list: Vec<str> = Vec.new<str>()
-    if !r.tags.is_empty() {
-        for t in r.tags.split(",") {
-            if !t.is_empty() {
-                tags_list.push(t.clone())
-            }
+/// The rule facts of one alert, read from the project's snapshot. A rule
+/// without a snapshot row reads as empty facts — exactly what the LEFT JOIN
+/// this replaces produced. The entry is borrowed: only the message and the
+/// attack class (owned text) are copied out.
+fn rule_fact(facts: Map<i64, RuleRow>, rule_id: i64) -> (str, Option<i64>, Option<str>) {
+    let msg: str = ""
+    let pl: Option<i64> = .None
+    let attack_class: Option<str> = .None
+    if facts.get_view(rule_id) is .Some(f) {
+        if f.msg is .Some(m) {
+            msg = m.clone()
         }
+        pl = f.pl
+        attack_class = f.attack_class.clone()
     }
+    (msg, pl, attack_class)
+}
+
+fn alert_from_row(move r: AlertRow, facts: Map<i64, RuleRow>) -> Alert {
     let pts: i64 = fpwb.parsers.severity_points(r.severity ?? "")
+    let fact: (str, Option<i64>, Option<str>) = rule_fact(facts, r.rule_id)
     Alert {
         id: r.id,
         project_id: r.project_id,
         unique_id: r.unique_id,
         rule_id: r.rule_id,
         severity: r.severity,
-        msg: r.msg,
-        pl: r.pl,
-        attack_class: r.attack_class,
+        msg: fact.0,
+        pl: fact.1,
+        attack_class: fact.2,
         uri: r.uri,
         target: r.target,
         matched_value: r.matched_value,
         full_value: r.full_value,
         data: r.data,
-        tags: r.tags.clone(),
-        tags_list,
         label: r.label,
         label_note: r.label_note,
         label_source: r.label_source,
@@ -620,18 +626,19 @@ priv struct LabelRow {
     label: Option<str> = .None
 }
 
-/// All alert rows in the analysis shape. With `crs_only`, CRS alerts only
-/// (rule_id >= 900000): the analyst's own 900-series rules never mix into
-/// CRS analysis.
+/// All alert rows in the analysis shape, in insertion (id) order. With
+/// `crs_only`, CRS alerts only (rule_id >= 900000): the analyst's own
+/// 900-series rules never mix into CRS analysis.
 pub fn alerts_iter(pid: i64, rule_id: Option<i64>, crs_only: bool) -> Vec<Alert>
     needs { sql.Db } fails { sql.Error } {
-    let rows: Vec<AlertJoinRow> = alerts_join(pid, rule_id, crs_only, .None)?
-    let out: Vec<Alert> = Vec.new<Alert>()
-    for i in 0..rows.len() {
-        out.push(alert_from_row(rows.get_cloned(i) ?? continue))
+        let facts: Map<i64, RuleRow> = rule_facts(pid)?
+        let rows: Vec<AlertRow> = alerts_join(pid, rule_id, crs_only, .None)?
+        let out: Vec<Alert> = Vec.with_capacity<Alert>(rows.len())
+        for r in move rows {
+            out.push(alert_from_row(move r, facts))
+        }
+        out
     }
-    out
-}
 
 /// CRS alerts only.
 pub fn crs_alerts_iter(pid: i64, rule_id: Option<i64>) -> Vec<Alert> needs { sql.Db } fails { sql.Error } {
@@ -641,42 +648,108 @@ pub fn crs_alerts_iter(pid: i64, rule_id: Option<i64>) -> Vec<Alert> needs { sql
 /// Alerts of one request, ordered by rule then id. CRS only by default.
 pub fn request_alerts(pid: i64, uid: str, crs_only: bool) -> Vec<Alert>
     needs { sql.Db } fails { sql.Error } {
-    let rows: Vec<AlertJoinRow> = alerts_join(pid, .None, crs_only, .Some(uid.clone()))?
-    let out: Vec<Alert> = Vec.new<Alert>()
-    for i in 0..rows.len() {
-        out.push(alert_from_row(rows.get_cloned(i) ?? continue))
+        let facts: Map<i64, RuleRow> = rule_facts(pid)?
+        let rows: Vec<AlertRow> = alerts_join(pid, .None, crs_only, .Some(uid.clone()))?
+        let out: Vec<Alert> = Vec.with_capacity<Alert>(rows.len())
+        for r in move rows {
+            out.push(alert_from_row(move r, facts))
+        }
+        out
     }
-    out
-}
 
 /// CRS alerts of one request.
 pub fn crs_request_alerts(pid: i64, uid: str) -> Vec<Alert> needs { sql.Db } fails { sql.Error } {
     request_alerts(pid, uid, true)?
 }
 
-/// The joined alert select with its filters, composed from parts (the tag
-/// subquery no longer needs the project scope: alert ids are unique).
+/// The alert select with its filters, composed from parts.
+///
+/// A bulk load is a sequential table scan: the `+` terms keep the engine
+/// off the rule index. In index (rule) order the rows are scattered across
+/// the table and have to be sorted back into id order, which measured
+/// several times slower than the plain scan — and the scan already reads
+/// in id order. (The scan reads past other projects' rows; the workbench
+/// holds a handful of projects.) One request's alerts stay on the
+/// (project_id, unique_id) index, where a scan would read every row.
 fn alerts_join(pid: i64, rule_id: Option<i64>, crs_only: bool, uid: Option<str>)
-    -> Vec<AlertJoinRow> needs { sql.Db } fails { sql.Error } {
+    -> Vec<AlertRow> needs { sql.Db } fails { sql.Error } {
     let parts: Vec<sql.Query> = Vec.new<sql.Query>()
     parts.push(alert_select_q())
-    parts.push(sql" WHERE a.project_id=$pid")
-    if crs_only {
-        parts.push(sql" AND a.rule_id >= 900000")
-    }
-    match rule_id {
-        .Some(rid) => parts.push(sql" AND a.rule_id=$rid"),
-        .None => { }
-    }
     match uid {
         .Some(u) => {
-            parts.push(sql" AND a.unique_id=$u")
+            parts.push(sql" WHERE a.project_id=$pid AND a.unique_id=$u")
+            if crs_only {
+                parts.push(sql" AND a.rule_id >= 900000")
+            }
+            match rule_id {
+                .Some(rid) => parts.push(sql" AND a.rule_id=$rid"),
+                .None => { }
+            }
             parts.push(sql" ORDER BY a.rule_id, a.id")
         }
-        .None => parts.push(sql" ORDER BY a.id"),
+        .None => {
+            parts.push(sql" WHERE +a.project_id=$pid")
+            if crs_only {
+                parts.push(sql" AND +a.rule_id >= 900000")
+            }
+            match rule_id {
+                .Some(rid) => parts.push(sql" AND +a.rule_id=$rid"),
+                .None => { }
+            }
+        }
     }
     let q: sql.Query = sql.join_queries(parts.view_of(), "")
-    q.query_as<AlertJoinRow>()?
+    q.query_as<AlertRow>()?
+}
+
+// -------------------------------------------------------------------- tags
+
+@derive(sql.Row)
+priv struct TagRow {
+    alert_id: i64
+    tag: str
+}
+
+/// Fold (alert id, tag) rows into alert id -> tags, alphabetical within an
+/// alert (the order the child table's key gives them).
+fn tags_by_alert(move rows: Vec<TagRow>) -> Map<i64, Vec<str>> {
+    let out: Map<i64, Vec<str>> = Map.new<i64, Vec<str>>()
+    for r in move rows {
+        let tags: Vec<str> = out.lookup(r.alert_id) ?? Vec.new<str>()
+        tags.push(r.tag)
+        out.insert(r.alert_id, tags)
+    }
+    out
+}
+
+/// The tags of one alert.
+pub fn alert_tags_of(pid: i64, alert_id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<TagRow> = sql"SELECT t.alert_id AS alert_id, t.tag AS tag FROM alert_tags t
+        WHERE t.alert_id=$alert_id ORDER BY t.tag".query_as<TagRow>()?
+    let out: Vec<str> = Vec.new<str>()
+    for r in move rows {
+        out.push(r.tag)
+    }
+    out
+}
+
+/// The tags of one request's alerts: alert id -> tags.
+pub fn request_alert_tags(pid: i64, uid: str) -> Map<i64, Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<TagRow> = sql"SELECT t.alert_id AS alert_id, t.tag AS tag
+        FROM alerts a JOIN alert_tags t ON t.alert_id = a.id
+        WHERE a.project_id=$pid AND a.unique_id=$uid
+        ORDER BY t.alert_id, t.tag".query_as<TagRow>()?
+    tags_by_alert(rows)
+}
+
+/// The tags of every CRS alert of the project: alert id -> tags. The
+/// sandbox's tag-based controls are the one analysis that reads them all.
+pub fn crs_alert_tags(pid: i64) -> Map<i64, Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<TagRow> = sql"SELECT t.alert_id AS alert_id, t.tag AS tag
+        FROM alerts a JOIN alert_tags t ON t.alert_id = a.id
+        WHERE +a.project_id=$pid AND +a.rule_id >= 900000
+        ORDER BY t.alert_id, t.tag".query_as<TagRow>()?
+    tags_by_alert(rows)
 }
 
 /// rule_id -> the project's snapshot of the rule facts (msg, pl, class).

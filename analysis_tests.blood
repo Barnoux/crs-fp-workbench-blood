@@ -898,3 +898,26 @@ test "phase-1 cookie candidate reaches phase-1 rules" {
         assert d.contains("ruleRemoveTargetById=920180;REQUEST_COOKIES:sess")
     }
 }
+
+// The bulk alert load is the unit cost under every analysis page: one
+// sequential scan, each row decoded once, the rule facts looked up in the
+// app (12 rows) instead of joined per alert, and no tag text — tags are
+// read by the places that show them (fpwb.db.alert_tags). The budget is
+// heap allocations for the demo's 28,313 alerts: the row decoded once
+// costs about a dozen per alert; decoding, copying and rebuilding the row
+// and splitting its tags cost 36 (1,022,946 today).
+
+@timeout(ms: 120000)
+test "the bulk alert load decodes each row once" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let warm = fpwb.db.alerts_iter(pid, .None, true)?
+        assert warm.len() == 28313u64
+        let allocs0: u64 = std.perf.heap_allocs()
+        let alerts = fpwb.db.alerts_iter(pid, .None, true)?
+        let allocs: u64 = std.perf.heap_allocs() - allocs0
+        dbg(allocs)
+        assert alerts.len() == 28313u64
+        assert allocs < 500_000u64
+    }
+}
