@@ -309,7 +309,7 @@ fn handle_static(name: str) -> http.Response
     if name.is_empty() || name.contains("/") || name.contains("..") {
         return http.Response.status(404u16)
     }
-    let data: str = std.sys.Fs.read_text("app/static/${name}")?
+    let data: str = std.sys.Fs.read_text("static/${name}")?
     http.Response.bytes(200u16, std.bytes.of_str(data))
         .with_added_header("Content-Type", static_type(name))
 }

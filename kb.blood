@@ -4,7 +4,7 @@
 ///
 /// - MECHANICAL facts (name, PL, attack class, severity, phase, sibling
 ///   family) are GENERATED from the CRS rules source into
-///   src/fpwb/kb_generated.blood — the generation pipeline
+///   kb_generated.blood — the generation pipeline
 ///   (generate_kb.py + kb_generated_to_blood.py) lives in the original
 ///   Python workbench this fork replaces; regenerate there and copy
 ///   the artifact, against the ruleset your logs actually ran, so the

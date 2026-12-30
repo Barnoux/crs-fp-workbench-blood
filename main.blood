@@ -4,7 +4,7 @@ namespace fpwb
 /// working directory), run the migrations, and serve the web app on the
 /// loopback interface — the same surface the test suite drives through
 /// http.Call.Loopback. Run from the repository root so the static assets
-/// (app/static/) and the demo logs (demo/) resolve.
+/// (static/) and the demo logs (demo/) resolve.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let code: u8 = try {

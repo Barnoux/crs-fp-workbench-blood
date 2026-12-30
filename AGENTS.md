@@ -1,0 +1,22 @@
+# AGENTS.md
+
+This is a Blood package (`package.blood` + `.blood` files at the package
+root, the layout `blood new` scaffolds and Blood's own apps use).
+Run `blood guide` for syntax and laws, `blood guide std` for typed stdlib
+signatures, and `blood guide list` for all topics.
+
+- `blood check` — type- and convention-check the package; run after edits.
+- `blood test` — the full suite (~4.5 min; the web tests load the
+  tutorial-8 demo). `blood test -k "text"` picks by name.
+- `blood run` — build natively and serve on http://127.0.0.1:8000.
+  Run from the repository root: the app reads `static/` and `demo/`
+  relative to the working directory, and persists to
+  `crs-fp-workbench.db` (gitignored).
+
+Layout: one file per module (`db`, `parsers`, `analysis`, `kb`,
+`seclang`, `condition_eval`, `web`, `main`), each declaring its
+`namespace fpwb.*`; tests are the sibling `*_tests.blood` files.
+`docs/decisions.md` is the behavioral decision record — every
+deliberate rule and every divergence from the original Python workbench
+(https://github.com/bbarn/crs-fp-workbench, the parity oracle this
+replaces) is written there with its reasoning.

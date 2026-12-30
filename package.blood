@@ -1,7 +1,7 @@
 /// CRS False-Positive Workbench — Blood rewrite of the FastAPI + HTMX workbench.
 Package {
     name: "crs-fp-workbench"
-    src: "src"
+    version: "0.1.0"
     entry: "fpwb.main"
     deps: [
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
