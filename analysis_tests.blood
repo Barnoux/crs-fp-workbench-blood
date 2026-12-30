@@ -1032,3 +1032,28 @@ test "coverage analyses pin the custom-rule reference numbers" {
         assert g.top_tuples.len() == 0u64
     }
 }
+
+// The endpoint pattern is computed once per alert by every fold that
+// groups by endpoint (the worklist by endpoint, coverage, the cluster
+// scan). The classifiers are byte scans; the cost is in splitting and
+// rejoining the URI, which a single pass over the bytes avoids. The budget
+// is heap allocations for a thousand patterns of one UUID-bearing path:
+// the cloned argument per call, and nothing else (5,000 before).
+
+test "uri_pattern allocates only its result" {
+    let uri: str = "/drupal/node/8f14e45f-ceea-467f-a8d2-4b2b1e1c0e00/edit"
+    let n: u64 = 0
+    let allocs0: u64 = std.perf.heap_allocs()
+    loop (i: u64 = 0) {
+        if i >= 1000u64 {
+            break
+        }
+        let p: str = uri_pattern(.Some(uri.clone()))
+        n += p.len()
+        continue(i + 1u64)
+    }
+    let allocs: u64 = std.perf.heap_allocs() - allocs0
+    dbg(allocs)
+    assert n == 1000u64 * "/drupal/node/{id}/edit".len()
+    assert allocs < 1_500u64
+}

@@ -145,23 +145,37 @@ priv fn seg_is_long_token(seg: str) -> bool {
 /// path segments become {id}. Short and numeric segments (like
 /// Drupal's /node/8) stay. (Python memoizes per distinct URI; the
 /// classifiers here are byte scans, so the cache buys nothing.)
+///
+/// One pass over the bytes: each path segment is classified in place and
+/// the result is built once. Splitting and rejoining the path allocated
+/// several times per call, and the folds that group by endpoint call this
+/// once per alert.
 pub fn uri_pattern(uri: Option<str>) -> str {
     let u: str = uri ?? ""
-    let parts: Vec<str> = u.split("?")
-    let path: str = if parts.len() > 0u64 {
-        parts[0].clone()
-    } else {
-        ""
-    }
-    let out: Vec<str> = Vec.new<str>()
-    for seg in path.split("/") {
-        if seg_is_uuid(seg) || seg_is_long_hex(seg) || seg_is_long_token(seg) {
-            out.push("{id}")
-        } else {
-            out.push(seg.clone())
+    let cut: u64 = u.find("?") ?? u.len()
+    let b: [u8] = u
+    let out: str = std.text.with_capacity(cut + 8u64)
+    let start: u64 = 0u64
+    loop (i: u64 = 0) {
+        if i > cut {
+            break
         }
+        let at_end: bool = i == cut
+        if at_end || b[i] == 47u8 {
+            let segment: str = u[start..i]
+            if seg_is_uuid(segment) || seg_is_long_hex(segment) || seg_is_long_token(segment) {
+                out.push("{id}")
+            } else {
+                out.push(segment)
+            }
+            if !at_end {
+                out.push("/")
+                start = i + 1u64
+            }
+        }
+        continue(i + 1u64)
     }
-    std.text.join(out, "/")
+    out
 }
 
 // ------------------------------------------------------------ distribution
