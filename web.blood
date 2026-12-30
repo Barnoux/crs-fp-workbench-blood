@@ -3282,8 +3282,11 @@ pub struct ClusterCtx {
 /// (Python _cluster_ctx).
 fn cluster_ctx(pid: i64, rid: i64, show_in: str) -> Option<ClusterCtx>
     needs { sql.Db } fails { sql.Error } {
+    // one load of the project's alerts serves the detail and the
+    // same-signature scan below
+    let all_alerts: Vec<fpwb.db.Alert> = fpwb.db.alerts_iter(pid, .None, true)?
     let detail: Option<fpwb.analysis.ClusterDetail> =
-        fpwb.analysis.cluster_detail(pid, rid, .None)?
+        fpwb.analysis.cluster_detail(pid, rid, .Some(all_alerts.view_of()))?
     if detail is .Some(d0) {
         if d0.n == 0u64 {
             return .None
@@ -3293,7 +3296,7 @@ fn cluster_ctx(pid: i64, rid: i64, show_in: str) -> Option<ClusterCtx>
         // rules of the same attack class firing on the same (endpoint, param)
         let same_sig: Set<i64> = Set.new<i64>()
         let cls: str = d.attack_class ?? ""
-        for a in fpwb.db.alerts_iter(pid, .None, true)? {
+        for a in all_alerts.view_of() {
             let ac: Option<str> = a.attack_class.clone()
             if ac is .Some(acv) {
                 if acv == cls && a.rule_id != rid {

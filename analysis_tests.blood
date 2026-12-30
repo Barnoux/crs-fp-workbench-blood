@@ -899,6 +899,46 @@ test "phase-1 cookie candidate reaches phase-1 rules" {
     }
 }
 
+// ------------------------------------------------------- evidence copies
+//
+// The ledger scans the alerts ONCE and matches every pattern against that
+// scan. Copying the 28,313-alert evidence once per pattern (what a borrowed
+// pass avoids) copies the six or so heap strings of every alert, once per
+// pattern; the matching itself allocates only what it keeps (the matched
+// uids, rules, uris and targets). The budget is heap allocations for the
+// coverage of the tutorial-8 analyst's nine working patterns, on top of
+// one bulk load (446,524 for the demo's alerts).
+
+@timeout(ms: 120000)
+test "nine patterns get their coverage without copying the evidence per pattern" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        apply_fp_pattern(pid, "param", "fields[]", "n1")?
+        apply_fp_pattern(pid, "param", "entities[]", "n2")?
+        apply_fp_pattern(pid, "param", "editors[]", "n3")?
+        apply_fp_pattern(pid, "payload", "0x034", "n4")?
+        apply_fp_pattern(pid, "param", "ajax_page_state[theme]", "n5")?
+        apply_fp_pattern(pid, "param", "ajax_page_state[theme_token]", "n6")?
+        apply_fp_pattern(pid, "param", "ajax_page_state[libraries]", "n7")?
+        apply_fp_pattern(pid, "payload", "union select * from users", "n8")?
+        apply_fp_pattern(pid, "payload", "union select from users", "n9")?
+        let warm: Vec<VerdictCoverage> = verdicts_with_coverage(pid)?
+        assert warm.len() == 9u64
+        let allocs0: u64 = std.perf.heap_allocs()
+        let cov: Vec<VerdictCoverage> = verdicts_with_coverage(pid)?
+        let allocs: u64 = std.perf.heap_allocs() - allocs0
+        let matched: u64 = 0
+        for c in cov {
+            matched += c.coverage.alerts
+        }
+        dbg(allocs)
+        dbg(matched)
+        assert cov.len() == 9u64
+        assert allocs < 700_000u64
+    }
+}
+
+
 // The bulk alert load is the unit cost under every analysis page: one
 // sequential scan, each row decoded once, the rule facts looked up in the
 // app (12 rows) instead of joined per alert, and no tag text — tags are

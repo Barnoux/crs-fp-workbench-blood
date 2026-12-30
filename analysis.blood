@@ -758,7 +758,7 @@ priv fn alert_value(a: fpwb.db.Alert) -> Option<str> {
 /// and exact_combos the literal (uri, target) pairs the ladder's
 /// per-combo exclusions need; payload_params records which parameter
 /// names carry each value.
-priv fn cluster_scan(alerts: Vec<fpwb.db.Alert>) -> Scan {
+priv fn cluster_scan(alerts: [fpwb.db.Alert]) -> Scan {
     let s: Scan = Scan {
         uris: Map.new<str, i64>(),
         uri_first: Map.new<str, u64>(),
@@ -880,7 +880,7 @@ priv struct CrossRule {
     combo_uids: Set<(str, str)>
 }
 
-priv fn cross_rule_occurrences(project_alerts: Vec<fpwb.db.Alert>,
+priv fn cross_rule_occurrences(project_alerts: [fpwb.db.Alert],
                                payload_keys: Set<str>,
                                combo_keys: Set<(str, str)>) -> CrossRule {
     let x: CrossRule = CrossRule {
@@ -1144,28 +1144,28 @@ priv fn most_common_combos(combos: Map<(str, str), i64>, first: Map<(str, str), 
 /// `all_alerts`: the project's full alert list, prefetched by callers
 /// that analyze several clusters without re-querying the DB each time.
 /// When Option.None the alerts are fetched here (same behaviour).
-pub fn cluster_detail(pid: i64, rule_id: i64, all_alerts: Option<Vec<fpwb.db.Alert>>)
+pub fn cluster_detail(pid: i64, rule_id: i64, all_alerts: Option<[fpwb.db.Alert]>)
 -> Option<ClusterDetail> needs { sql.Db } fails { sql.Error } {
-    let alerts: Vec<fpwb.db.Alert> = match all_alerts {
-        .Some(all) => {
-            let out: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
-            for a in all {
-                if a.rule_id == rule_id {
-                    out.push(a.clone())
-                }
-            }
-            out
-        },
-        .None => fpwb.db.alerts_iter(pid, .Some(rule_id), true)?,
+    // one load when the caller has none; a preloaded set is borrowed
+    let loaded: Vec<fpwb.db.Alert> = match all_alerts {
+        .Some(_) => Vec.new<fpwb.db.Alert>(),
+        .None => fpwb.db.alerts_iter(pid, .None, true)?,
+    }
+    let project_alerts: [fpwb.db.Alert] = match all_alerts {
+        .Some(preloaded) => preloaded,
+        .None => loaded.view_of(),
+    }
+    // the cluster's own alerts, in evidence (id) order
+    let alerts: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
+    for a in project_alerts {
+        if a.rule_id == rule_id {
+            alerts.push(a.clone())
+        }
     }
     if alerts.len() == 0u64 {
         return .None
     }
-    let project_alerts: Vec<fpwb.db.Alert> = match all_alerts {
-        .Some(all) => all,
-        .None => fpwb.db.alerts_iter(pid, .None, true)?,
-    }
-    let s: Scan = cluster_scan(alerts.clone())
+    let s: Scan = cluster_scan(alerts.view_of())
 
     // label values other than FP/TP count as unreviewed — the judgment is
     // still owed, and n_fp + n_tp + n_unreviewed always sums to n
@@ -1195,7 +1195,7 @@ pub fn cluster_detail(pid: i64, rule_id: i64, all_alerts: Option<Vec<fpwb.db.Ale
     for pair in s.combos.entries() {
         let _ = combo_keys.insert(pair.0.clone())
     }
-    let x: CrossRule = cross_rule_occurrences(project_alerts.clone(), payload_keys, combo_keys)
+    let x: CrossRule = cross_rule_occurrences(project_alerts, payload_keys, combo_keys)
 
     // ---- payload rows
     // param names over all ARGS:/ARGS_NAMES: targets of the cluster
@@ -1556,31 +1556,91 @@ pub fn cluster_summary(d: ClusterDetail, kb_e: fpwb.kb.Entry) -> Vec<str> {
 
 // ------------------------------------------------------- pattern matching
 
-/// Alert predicate for a generalizable verdict pattern.
+/// A verdict pattern prepared for matching.
 ///
 /// kind: "payload" (value = payload string), "combo" (value =
 /// "uri<TAB>target"), "param" (value = parameter name: name echo + its
 /// values). Unknown kinds match nothing.
-pub fn pattern_matches_alert(kind: str, value: str, a: fpwb.db.Alert) -> bool {
+///
+/// The comparison text is built once, here, and never per alert: the
+/// relate engine tests every pattern against every alert of the project,
+/// and building "ARGS:<name>" for each alert was most of the matching's
+/// cost.
+priv struct Pattern {
+    kind: str
+    value: str
+    /// param: the two targets the parameter covers
+    args: str
+    names: str
+    /// combo: the uri pattern and the target (no tab in the value: nothing)
+    combo: bool
+    combo_uri: str
+    combo_target: str
+}
+
+priv fn compile_pattern(kind: str, value: str) -> Pattern {
+    let args: str = ""
+    let names: str = ""
+    let combo: bool = false
+    let combo_uri: str = ""
+    let combo_target: str = ""
+    if kind == "param" {
+        args = "ARGS:${value}"
+        names = "ARGS_NAMES:${value}"
+    }
     if kind == "combo" {
         let parts: Vec<str> = value.split("\t")
-        if parts.len() < 2u64 {
+        if parts.len() >= 2u64 {
+            combo = true
+            combo_uri = parts[0].clone()
+            combo_target = parts[1].clone()
+        }
+    }
+    Pattern {
+        kind: kind.clone(),
+        value: value.clone(),
+        args: args,
+        names: names,
+        combo: combo,
+        combo_uri: combo_uri,
+        combo_target: combo_target,
+    }
+}
+
+/// Does this alert match the prepared pattern? Borrows throughout, so a
+/// scan allocates nothing for the alerts it rejects.
+priv fn pattern_hit(p: Pattern, a: fpwb.db.Alert) -> bool {
+    if p.kind == "combo" {
+        if !p.combo {
             return false
         }
-        let uri: str = parts[0].clone()
-        let target: str = parts[1].clone()
-        return (a.uri == uri || uri_pattern(.Some(a.uri.clone())) == uri) && (a.target ?? "") == target
+        return (a.uri == p.combo_uri || uri_pattern(.Some(a.uri.clone())) == p.combo_uri) && (a.target ?? "") == p.combo_target
     }
-    if kind == "param" {
+    if p.kind == "param" {
         // parameter scope: the whole parameter (name echo + its values),
         // wherever it occurs — a param verdict is about the parameter,
         // not one value
-        return a.target == .Some("ARGS:${value}") || a.target == .Some("ARGS_NAMES:${value}")
+        if a.target is .Some(t) {
+            return t == p.args || t == p.names
+        }
+        return false
     }
-    if kind == "payload" {
-        return alert_value(a) == .Some(value.clone())
+    if p.kind == "payload" {
+        // the payload row's key: the full value, else the matched value
+        if a.full_value is .Some(v) {
+            return v == p.value
+        }
+        if a.matched_value is .Some(v) {
+            return v == p.value
+        }
+        return false
     }
     false
+}
+
+/// Alert predicate for a generalizable verdict pattern (see Pattern).
+pub fn pattern_matches_alert(kind: str, value: str, a: fpwb.db.Alert) -> bool {
+    pattern_hit(compile_pattern(kind, value), a)
 }
 
 /// Counter.most_common() over i64 keys (count desc, first-seen ties).
@@ -1627,9 +1687,21 @@ pub struct PatternMatches {
 }
 
 pub fn pattern_matches(pid: i64, kind: str, value: str,
-                       alerts: Option<Vec<fpwb.db.Alert>>) -> PatternMatches
+                       alerts: Option<[fpwb.db.Alert]>) -> PatternMatches
 needs { sql.Db } fails { sql.Error } {
-    let src: Vec<fpwb.db.Alert> = alerts ?? fpwb.db.alerts_iter(pid, .None, true)?
+    match alerts {
+        .Some(preloaded) => pattern_matches_in(kind, value, preloaded),
+        .None => {
+            let src: Vec<fpwb.db.Alert> = fpwb.db.alerts_iter(pid, .None, true)?
+            pattern_matches_in(kind, value, src.view_of())
+        },
+    }
+}
+
+/// The same matching over a preloaded set (a borrowed slice: the ledger
+/// and the candidates scan the evidence once and match every pattern
+/// against that scan — the evidence is never copied per pattern).
+pub fn pattern_matches_in(kind: str, value: str, src: [fpwb.db.Alert]) -> PatternMatches {
     let uids: Set<str> = Set.new<str>()
     let rules: Map<i64, i64> = Map.new<i64, i64>()
     let rules_first: Map<i64, u64> = Map.new<i64, u64>()
@@ -1639,29 +1711,34 @@ needs { sql.Db } fails { sql.Error } {
     let targets_first: Map<str, u64> = Map.new<str, u64>()
     let n_alerts: u64 = 0
     let n_open: u64 = 0
+    let p: Pattern = compile_pattern(kind, value)
     for i in 0..src.len() {
         let a: fpwb.db.Alert = src[i]
-        if pattern_matches_alert(kind, value, a) {
+        if pattern_hit(p, a) {
             n_alerts += 1
             let lab: Option<str> = a.label.clone()
             if lab != .Some(FP) && lab != .Some(TP) {
                 n_open += 1
             }
             let _ = uids.insert(a.unique_id.clone())
-            if !rules.contains(a.rule_id) {
+            let n_rule: i64 = rules.lookup(a.rule_id) ?? 0
+            if n_rule == 0 {
                 rules_first.insert(a.rule_id, i)
             }
-            rules.insert(a.rule_id, ((rules.lookup(a.rule_id) ?? 0) + 1))
-            let uri: str = a.uri.clone()
-            if !uris.contains(uri) {
-                uris_first.insert(uri.clone(), i)
+            rules.insert(a.rule_id, n_rule + 1)
+            // count first, copy once: the key is cloned only into the counter
+            // (and, on its first occurrence, into the first-seen index)
+            let n_uri: i64 = uris.lookup(a.uri) ?? 0
+            if n_uri == 0 {
+                uris_first.insert(a.uri.clone(), i)
             }
-            uris.insert(uri.clone(), ((uris.lookup(uri) ?? 0) + 1))
-            let target: str = (a.target ?? "").clone()
-            if !targets.contains(target) {
-                targets_first.insert(target.clone(), i)
+            uris.insert(a.uri.clone(), n_uri + 1)
+            let tgt: str = a.target ?? ""
+            let n_target: i64 = targets.lookup(tgt) ?? 0
+            if n_target == 0 {
+                targets_first.insert(tgt.clone(), i)
             }
-            targets.insert(target.clone(), ((targets.lookup(target) ?? 0) + 1))
+            targets.insert(tgt.clone(), n_target + 1)
         }
     }
     let sorted_uids: Vec<str> = Vec.new<str>()
@@ -1686,12 +1763,23 @@ needs { sql.Db } fails { sql.Error } {
 /// (the judgments ledger, the exclusion candidates) scans the table
 /// once and passes the list, instead of rescanning per pattern.
 pub fn alerts_for_pattern(pid: i64, kind: str, value: str,
-                          alerts: Option<Vec<fpwb.db.Alert>>) -> Vec<fpwb.db.Alert>
+                          alerts: Option<[fpwb.db.Alert]>) -> Vec<fpwb.db.Alert>
 needs { sql.Db } fails { sql.Error } {
-    let src: Vec<fpwb.db.Alert> = alerts ?? fpwb.db.alerts_iter(pid, .None, true)?
+    match alerts {
+        .Some(preloaded) => alerts_for_pattern_in(kind, value, preloaded),
+        .None => {
+            let src: Vec<fpwb.db.Alert> = fpwb.db.alerts_iter(pid, .None, true)?
+            alerts_for_pattern_in(kind, value, src.view_of())
+        },
+    }
+}
+
+/// `alerts_for_pattern` over a preloaded (borrowed) set.
+pub fn alerts_for_pattern_in(kind: str, value: str, src: [fpwb.db.Alert]) -> Vec<fpwb.db.Alert> {
+    let p: Pattern = compile_pattern(kind, value)
     let out: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
     for a in src {
-        if pattern_matches_alert(kind, value, a) {
+        if pattern_hit(p, a) {
             out.push(a.clone())
         }
     }
@@ -1748,7 +1836,7 @@ needs { sql.Db } fails { sql.Error } {
         let value: str = (v.value ?? "").clone()
         out.push(VerdictCoverage {
             verdict: v.clone(),
-            coverage: pattern_matches(pid, v.kind.clone(), value, .Some(alerts.clone()))?,
+            coverage: pattern_matches(pid, v.kind.clone(), value, .Some(alerts.view_of()))?,
         })
     }
     out
@@ -1765,13 +1853,14 @@ pub struct DeletedCoverage {
 /// fast path) match nothing: the ledger shows their history, not live
 /// coverage they can no longer define.
 priv fn matching_alerts(kind: str, value: str,
-                        alerts: Vec<fpwb.db.Alert>) -> Vec<fpwb.db.Alert> {
+                        alerts: [fpwb.db.Alert]) -> Vec<fpwb.db.Alert> {
     if kind != "payload" && kind != "combo" && kind != "param" {
         return Vec.new<fpwb.db.Alert>()
     }
+    let p: Pattern = compile_pattern(kind, value)
     let out: Vec<fpwb.db.Alert> = Vec.new<fpwb.db.Alert>()
     for a in alerts {
-        if pattern_matches_alert(kind, value, a) {
+        if pattern_hit(p, a) {
             out.push(a.clone())
         }
     }
@@ -1793,7 +1882,7 @@ needs { sql.Db } fails { sql.Error } {
     let out: Vec<DeletedCoverage> = Vec.new<DeletedCoverage>()
     for v in rows {
         let vlabel: str = v.label.clone()
-        let touched: Vec<fpwb.db.Alert> = matching_alerts(v.kind.clone(), (v.value ?? "").clone(), alerts.clone())
+        let touched: Vec<fpwb.db.Alert> = matching_alerts(v.kind.clone(), (v.value ?? "").clone(), alerts.view_of())
         let live_labels: u64 = 0
         let live_uids: Set<str> = Set.new<str>()
         for a in touched {
@@ -2890,7 +2979,7 @@ priv fn keys_equal(k: GroupKey, other: GroupKey) -> bool {
 
 /// Collapse byte-identical alerts into counted rows, first-seen order.
 /// The first labeled alert of each group supplies label and note.
-priv fn breakdown_groups(alerts: Vec<fpwb.db.Alert>, tags: Map<i64, Vec<str>>) -> Vec<BreakdownGroup> {
+priv fn breakdown_groups(alerts: [fpwb.db.Alert], tags: Map<i64, Vec<str>>) -> Vec<BreakdownGroup> {
     // counts, first index and first label per key
     let counts: Vec<GroupKey> = Vec.new<GroupKey>()
     let count_n: Vec<i64> = Vec.new<i64>()
@@ -3109,7 +3198,7 @@ needs { sql.Db } fails { sql.Error } {
             instances: inst_or_values.to_u64(),
         })
     }
-    let groups = breakdown_groups(alerts.clone(), tags)
+    let groups = breakdown_groups(alerts.view_of(), tags)
     let raw_lines: Vec<RawLine> = Vec.new<RawLine>()
     for gi in 0..groups.len() {
         let g = groups[gi]
@@ -3847,7 +3936,7 @@ pub fn ms_escape(literal: str) -> str {
 /// (REQUEST_URI) and cookie-name conditions exist in phase 1;
 /// parameter content and parameter presence exist only in phase 2,
 /// after the body has been parsed.
-priv fn condition_phase(kind: str, alerts: Vec<fpwb.db.Alert>) -> i64 {
+priv fn condition_phase(kind: str, alerts: [fpwb.db.Alert]) -> i64 {
     if kind == "combo" {
         return 1
     }
@@ -3893,11 +3982,11 @@ priv fn condition_phase(kind: str, alerts: Vec<fpwb.db.Alert>) -> i64 {
 /// Returns (condition phase, dead rule ids sorted, the alerts the
 /// written conf would actually silence).
 priv fn reachable_split(kind: str, alerts: Vec<fpwb.db.Alert>) -> (i64, Vec<i64>, Vec<fpwb.db.Alert>) {
-    let phase: i64 = condition_phase(kind, alerts.clone())
+    let phase: i64 = condition_phase(kind, alerts.view_of())
     let dead: Vec<i64> = Vec.new<i64>()
     if phase == 2 {
         let dead_set: Set<i64> = Set.new<i64>()
-        for a in alerts.clone() {
+        for a in alerts {
             if fpwb.kb.phase(a.rule_id) == .Some(1) {
                 let _ = dead_set.insert(a.rule_id)
             }
@@ -4586,7 +4675,7 @@ needs { sql.Db } fails { sql.Error } {
         let vv: fpwb.db.Verdict = v.clone()
         let kind: str = vv.kind.clone()
         let value: str = pattern_of(vv.clone())
-        let alerts_of: Vec<fpwb.db.Alert> = alerts_for_pattern(pid, kind.clone(), value.clone(), .Some(alerts.clone()))?
+        let alerts_of: Vec<fpwb.db.Alert> = alerts_for_pattern(pid, kind.clone(), value.clone(), .Some(alerts.view_of()))?
         let split: (i64, Vec<i64>, Vec<fpwb.db.Alert>) = reachable_split(kind.clone(), alerts_of)
         // the greedy loop's margin is the alerts the written conf silences
         let key: str = candidate_key(kind.clone(), value.clone(), vv.uri.clone(), vv.target.clone())
