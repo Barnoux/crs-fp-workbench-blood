@@ -428,6 +428,32 @@ pub fn init_db() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let stamp: str = now_str()
     let _ = sql"UPDATE verdicts SET deleted_at=COALESCE(deleted_at, $stamp)
         WHERE kind='ip' AND deleted_at IS NULL".exec()?
+    keep_wal()?
+}
+
+/// Keep a write-ahead log on the database file. This is a workaround for
+/// the engine on Windows and should go when its main-file reads are no
+/// longer several times slower without a log.
+///
+/// After a clean exit (which checkpoints the log away) or any other tool
+/// touching the database, the engine checks the file's identity on every
+/// cache miss; as soon as one frame is in the log it reads at normal
+/// speed. On the demo database: overview 1,170 ms without a log, 162 ms
+/// with one (tools/perf_pages.ps1).
+///
+/// The header's user_version is the application's own field and nothing
+/// reads it here, so flipping it between 0 and 1 is a header-only write
+/// that creates the log and touches no data. Any other value is left
+/// alone. (A PRAGMA takes no bound parameters, hence the two constants.)
+fn keep_wal() needs { sql.Db } fails { sql.Error } {
+    let user_version: i64 = sql"PRAGMA user_version".scalar<i64>()?
+    if user_version == 0 {
+        let _ = sql"PRAGMA user_version = 1".exec()?
+    } else {
+        if user_version == 1 {
+            let _ = sql"PRAGMA user_version = 0".exec()?
+        }
+    }
 }
 
 // ---------------------------------------------------------------- inserts

@@ -355,8 +355,23 @@ revisit, the file reference takes you to the argument.
 64. **Legacy databases migrate in place at startup**; additive columns
     never drop old data (`db.py:_migrate`).
 65. **Alert tags live in a child table** (`alert_tags`), exploded from
-    the log line's CSV — the tag-based exclusions are judged from the
+    the log line's CSV - the tag-based exclusions are judged from the
     tags the logs actually carried (`db.py`).
+69. **[Blood port] Opening the database keeps a write-ahead log on it**
+    (an engine workaround, not a schema rule). The Blood SQL engine reads
+    the main database file several times slower on Windows when no
+    write-ahead log exists beside it - after a clean exit (which
+    checkpoints the log away) or any other tool touching the file - and
+    reads at normal speed as soon as one frame is in the log (demo
+    database, release build: overview 1,170 ms without a log, 162 ms
+    with one; no such effect on Linux). `init_db` therefore ends with a
+    header-only write that creates the log: the SQLite header's
+    `user_version`, the application's own field, which nothing reads and
+    which is flipped between 0 and 1 (any other value is left alone). No
+    data is touched and the schema is unchanged; the entry goes when the
+    engine's main-file reads no longer pay that cost (`db.keep_wal`,
+    `db_tests` "opening an existing database keeps a write-ahead log on
+    it", `tools/perf_pages.ps1`).
 
 ---
 

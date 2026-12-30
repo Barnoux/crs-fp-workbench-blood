@@ -153,6 +153,30 @@ test "insert_dataset round-trips: rule facts joined, tags split, points computed
     }
 }
 
+// The engine reads the main database file several times slower on Windows
+// when no write-ahead log exists beside it (after a clean exit, which
+// checkpoints the log away, or any other tool touching the file), and is
+// back to normal speed as soon as one frame is in the log. Opening an
+// existing database therefore has to leave a log on it.
+
+test "opening an existing database keeps a write-ahead log on it" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.r#test.TempDir.with_prefix("fpwb-wal-")?
+        defer { dir.close_quiet() }
+        let db: str = dir.join("workbench.db")?
+        // a first connection creates the schema and a project, then closes
+        provide { sql.sqlite.Open(db.clone(), .{}) } {
+            init_db()?
+            let pid: i64 = create_project("p", demo_summary(), Vec.new<str>(), "netnea")?
+            assert pid > 0i64
+        }
+        provide { sql.sqlite.Open(db.clone(), .{}) } {
+            init_db()?
+            assert std.sys.Fs.exists("${db}-wal")?
+        }
+    }
+}
+
 test "labeling: bulk labels record source; group labels are NULL-safe and explicit" {
     provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         fresh_db()?
