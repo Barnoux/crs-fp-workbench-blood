@@ -968,8 +968,10 @@ fn handle_worklist(req: http.Request, pid: i64) -> http.Response
     let threshold: i64 = qp_int(req, "threshold", 5)
     let show: str = qp(req, "show")
     let verify: fpwb.db.IngestStats = fpwb.db.ingest_stats(pid)?
+    // one load of the evidence serves the summary and the endpoint lens
+    let ev: fpwb.db.Evidence = fpwb.db.evidence(pid)?
     let summary: fpwb.analysis.WorklistSummary =
-        fpwb.analysis.worklist_summary(pid, threshold)?
+        fpwb.analysis.worklist_summary_in(ev, threshold)
     let c: html.Buffer = html.Buffer.with_capacity(8192)
     c.raw_trusted("<h1>Worklist <span class=\"small\">what needs your judgment next</span></h1>")
     if verify.mismatches > 0 {
@@ -1010,7 +1012,7 @@ fn handle_worklist(req: http.Request, pid: i64) -> http.Response
     if lens == "rules" {
         push_worklist_rules(mut c, pid, threshold)?
     } else {
-        push_worklist_endpoints(mut c, pid, threshold, show, qp(req, "status"))?
+        push_worklist_endpoints(mut c, pid, threshold, show, qp(req, "status"), ev)
     }
     let ls: fpwb.analysis.LabelSummary = fpwb.analysis.label_summary(pid)?
     html_ok("Worklist — ${p.name}", .Some(pid), p.name.clone(), "worklist", .Some(ls), c.to_str())
@@ -1156,9 +1158,8 @@ fn push_worklist_rules(mut c: html.Buffer, pid: i64, threshold: i64)
 /// The endpoints lens: (endpoint, target) tuples, blind spots first,
 /// with the server-side status chips.
 fn push_worklist_endpoints(mut c: html.Buffer, pid: i64, threshold: i64,
-                           show: str, status_in: str)
-    needs { sql.Db } fails { sql.Error } {
-    let all_rows: Vec<fpwb.analysis.HotspotRow> = fpwb.analysis.hotspots(pid, threshold)?
+                           show: str, status_in: str, ev: fpwb.db.Evidence) {
+    let all_rows: Vec<fpwb.analysis.HotspotRow> = fpwb.analysis.hotspots_in(ev, threshold)
     let n_blind: u64 = 0
     let n_open: u64 = 0
     let n_done: u64 = 0
@@ -1196,7 +1197,7 @@ fn push_worklist_endpoints(mut c: html.Buffer, pid: i64, threshold: i64,
             rows.push(r.clone())
         }
     }
-    let gaps: Vec<fpwb.analysis.CoverageGap> = fpwb.analysis.coverage_gaps(pid)?
+    let gaps: Vec<fpwb.analysis.CoverageGap> = fpwb.analysis.coverage_gaps_in(ev)
     c.raw_trusted("<h2>By endpoint <span class=\"small\">(endpoint, target) tuples by CRS alert mass — blind spots first</span></h2>")
     for g in gaps {
         if g.tp_alerts > 0u64 {
@@ -4605,8 +4606,10 @@ fn handle_coverage(req: http.Request, pid: i64) -> http.Response
     }
     let p: fpwb.db.ProjectRow = project ?? fpwb.db.ProjectRow {
         id: 0, name: "", created_at: "", format: .None }
-    let rules: Vec<fpwb.analysis.CustomRuleRow> = fpwb.analysis.custom_rules(pid, threshold)?
-    let gaps: Vec<fpwb.analysis.CoverageGap> = fpwb.analysis.coverage_gaps(pid)?
+    // one load of the evidence serves both analyses
+    let ev: fpwb.db.Evidence = fpwb.db.evidence(pid)?
+    let rules: Vec<fpwb.analysis.CustomRuleRow> = fpwb.analysis.custom_rules_in(ev, threshold)
+    let gaps: Vec<fpwb.analysis.CoverageGap> = fpwb.analysis.coverage_gaps_in(ev)
     let ls: fpwb.analysis.LabelSummary = fpwb.analysis.label_summary(pid)?
     let c: html.Buffer = html.Buffer.with_capacity(8192)
     c.raw_trusted("<h1>Coverage <span class=\"small\">what your own rules cover</span></h1>")
@@ -6283,7 +6286,7 @@ fn handle_judgments(req: http.Request, pid: i64) -> http.Response
     let c: html.Buffer = html.Buffer.with_capacity(8192)
     if lens == "candidates" {
         let cand: fpwb.analysis.ExclusionCandidates =
-            fpwb.analysis.exclusion_candidates(pid, threshold)?
+            fpwb.analysis.exclusion_candidates_in(pid, fpwb.db.evidence(pid)?, threshold)?
         push_judgments_header(mut c, pid, lens.clone(), cand.green,
             cand.threshold)
         let total: i64 = cand.rows.len().to_i64()

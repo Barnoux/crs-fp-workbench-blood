@@ -778,6 +778,26 @@ pub fn crs_alert_tags(pid: i64) -> Map<i64, Vec<str>> needs { sql.Db } fails { s
     tags_by_alert(rows)
 }
 
+// --------------------------------------------------------------- evidence
+
+/// The project's evidence as one page loads it: every request and every
+/// alert (CRS and custom rules), each read once and lent — never copied —
+/// to the analyses the page runs. An analysis that used to load the CRS
+/// alerts alone skips the custom rules (`fpwb.parsers.is_custom_rule`) as
+/// it walks `alerts`; the rows are the same.
+pub struct Evidence {
+    pub requests: Vec<RequestRow>
+    pub alerts: Vec<Alert>
+}
+
+/// Load the project's evidence: one sequential scan of each table.
+pub fn evidence(pid: i64) -> Evidence needs { sql.Db } fails { sql.Error } {
+    Evidence {
+        requests: requests_iter(pid)?,
+        alerts: alerts_iter(pid, .None, false)?,
+    }
+}
+
 /// rule_id -> the project's snapshot of the rule facts (msg, pl, class).
 pub fn rule_facts(pid: i64) -> Map<i64, RuleRow> needs { sql.Db } fails { sql.Error } {
     let rows: Vec<RuleRow> = sql"SELECT project_id, rule_id, msg, pl, attack_class

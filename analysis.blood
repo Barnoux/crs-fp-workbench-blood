@@ -564,9 +564,13 @@ pub struct WorklistSummary {
 
 pub fn worklist_summary(pid: i64, threshold: i64) -> WorklistSummary
 needs { sql.Db } fails { sql.Error } {
+    worklist_summary_in(fpwb.db.evidence(pid)?, threshold)
+}
+
+/// `worklist_summary` over evidence the page has loaded.
+pub fn worklist_summary_in(ev: fpwb.db.Evidence, threshold: i64) -> WorklistSummary {
     let scores: Map<str, i64> = Map.new<str, i64>()
-    let reqs = fpwb.db.requests_iter(pid)?
-    for r in reqs {
+    for r in ev.requests {
         scores.insert(r.unique_id.clone(), (r.score_in ?? 0))
     }
     let unreviewed_alerts: u64 = 0
@@ -575,8 +579,10 @@ needs { sql.Db } fails { sql.Error } {
     let fp_mass: i64 = 0
     let tp_alerts: u64 = 0
     let unrev_uids: Set<str> = Set.new<str>()
-    let alerts = fpwb.db.alerts_iter(pid, .None, true)?
-    for a in alerts {
+    for a in ev.alerts {
+        if fpwb.parsers.is_custom_rule(a.rule_id) {
+            continue
+        }
         let lab: Option<str> = a.label.clone()
         if lab == .None {
             unreviewed_alerts += 1
@@ -3355,13 +3361,21 @@ pub struct HotspotRow {
 /// 'ok'.
 pub fn hotspots(pid: i64, threshold: i64) -> Vec<HotspotRow>
 needs { sql.Db } fails { sql.Error } {
+    hotspots_in(fpwb.db.evidence(pid)?, threshold)
+}
+
+/// `hotspots` over evidence the page has loaded.
+pub fn hotspots_in(ev: fpwb.db.Evidence, threshold: i64) -> Vec<HotspotRow> {
     let scores: Map<str, i64> = Map.new<str, i64>()
-    for r in fpwb.db.requests_iter(pid)? {
+    for r in ev.requests {
         scores.insert(r.unique_id.clone(), (r.score_in ?? 0))
     }
     // requests carrying an unreviewed CRS alert
     let unrev_uids: Set<str> = Set.new<str>()
-    for a in fpwb.db.alerts_iter(pid, .None, true)? {
+    for a in ev.alerts {
+        if fpwb.parsers.is_custom_rule(a.rule_id) {
+            continue
+        }
         if a.label == .None {
             let _ = unrev_uids.insert(a.unique_id.clone())
         }
@@ -3380,9 +3394,12 @@ needs { sql.Db } fails { sql.Error } {
     let labels_first: Map<(str, str, str), u64> = Map.new<(str, str, str), u64>()
     let values_n: Map<(str, str, str), i64> = Map.new<(str, str, str), i64>()
     let values_first: Map<(str, str, str), u64> = Map.new<(str, str, str), u64>()
-    let alerts = fpwb.db.alerts_iter(pid, .None, true)?
+    let alerts: [fpwb.db.Alert] = ev.alerts.view_of()
     for ai in 0..alerts.len() {
         let a: fpwb.db.Alert = alerts[ai]
+        if fpwb.parsers.is_custom_rule(a.rule_id) {
+            continue
+        }
         let ep: str = uri_pattern(.Some(a.uri.clone()))
         let tgt: str = (a.target ?? "").clone()
         let key: (str, str) = (ep.clone(), tgt.clone())
@@ -3424,7 +3441,7 @@ needs { sql.Db } fails { sql.Error } {
     }
     // custom-rule coverage, by endpoint pattern
     let covered: Set<(str, i64)> = Set.new<(str, i64)>()
-    for a in fpwb.db.alerts_iter(pid, .None, false)? {
+    for a in ev.alerts {
         if fpwb.parsers.is_custom_rule(a.rule_id) {
             let _ = covered.insert((uri_pattern(.Some(a.uri.clone())), a.rule_id))
         }
@@ -3617,7 +3634,12 @@ pub struct CustomRuleRow {
 /// narrow to cover those parameters.
 pub fn custom_rules(pid: i64, threshold: i64) -> Vec<CustomRuleRow>
 needs { sql.Db } fails { sql.Error } {
-    let alerts = fpwb.db.alerts_iter(pid, .None, false)?
+    custom_rules_in(fpwb.db.evidence(pid)?, threshold)
+}
+
+/// `custom_rules` over evidence the page has loaded.
+pub fn custom_rules_in(ev: fpwb.db.Evidence, threshold: i64) -> Vec<CustomRuleRow> {
+    let alerts: [fpwb.db.Alert] = ev.alerts.view_of()
     // custom-rule alerts per rule, endpoints as flat counters
     let cr_alerts: Map<i64, i64> = Map.new<i64, i64>()
     let cr_msg: Map<i64, str> = Map.new<i64, str>()
@@ -3649,7 +3671,10 @@ needs { sql.Db } fails { sql.Error } {
     let crs_by_endpoint: Map<str, i64> = Map.new<str, i64>()
     let crs_reqs_by_endpoint: Set<(str, str)> = Set.new<(str, str)>()
     let crs_by_uid: Map<str, Vec<fpwb.db.Alert>> = Map.new<str, Vec<fpwb.db.Alert>>()
-    for a in fpwb.db.alerts_iter(pid, .None, true)? {
+    for a in ev.alerts {
+        if fpwb.parsers.is_custom_rule(a.rule_id) {
+            continue
+        }
         let ep: str = uri_pattern(.Some(a.uri.clone()))
         crs_by_endpoint.insert(ep.clone(), ((crs_by_endpoint.lookup(ep) ?? 0) + 1))
         let _ = crs_reqs_by_endpoint.insert((ep.clone(), a.unique_id.clone()))
@@ -3658,7 +3683,7 @@ needs { sql.Db } fails { sql.Error } {
         crs_by_uid.insert(a.unique_id.clone(), list)
     }
     let scores: Map<str, i64> = Map.new<str, i64>()
-    for r in fpwb.db.requests_iter(pid)? {
+    for r in ev.requests {
         scores.insert(r.unique_id.clone(), (r.score_in ?? 0))
     }
     // assemble, sorted by rule id, then rows sorted by -alerts
@@ -3802,9 +3827,14 @@ pub struct CoverageGap {
 /// that is the wrong-custom-rule case, a live blind spot.
 pub fn coverage_gaps(pid: i64) -> Vec<CoverageGap>
 needs { sql.Db } fails { sql.Error } {
+    coverage_gaps_in(fpwb.db.evidence(pid)?)
+}
+
+/// `coverage_gaps` over evidence the page has loaded.
+pub fn coverage_gaps_in(ev: fpwb.db.Evidence) -> Vec<CoverageGap> {
     // endpoint pattern -> requests a custom rule fired on
     let covered_eps: Set<(str, str)> = Set.new<(str, str)>()
-    for a in fpwb.db.alerts_iter(pid, .None, false)? {
+    for a in ev.alerts {
         if fpwb.parsers.is_custom_rule(a.rule_id) {
             let _ = covered_eps.insert((uri_pattern(.Some(a.uri.clone())), a.unique_id.clone()))
         }
@@ -3824,9 +3854,12 @@ needs { sql.Db } fails { sql.Error } {
     let ep_first: Map<str, u64> = Map.new<str, u64>()
     let tuple_mass: Map<(str, str), i64> = Map.new<(str, str), i64>()
     let tuple_covered: Set<(str, str)> = Set.new<(str, str)>()
-    let alerts = fpwb.db.alerts_iter(pid, .None, true)?
+    let alerts: [fpwb.db.Alert] = ev.alerts.view_of()
     for ai in 0..alerts.len() {
         let a: fpwb.db.Alert = alerts[ai]
+        if fpwb.parsers.is_custom_rule(a.rule_id) {
+            continue
+        }
         let ep: str = uri_pattern(.Some(a.uri.clone()))
         let tgt: str = (a.target ?? "").clone()
         let uid: str = a.unique_id.clone()
@@ -4638,6 +4671,12 @@ pub fn candidate_for(v: fpwb.db.Verdict, alerts: Vec<fpwb.db.Alert>,
 /// write them in.
 pub fn exclusion_candidates(pid: i64, threshold: i64) -> ExclusionCandidates
 needs { sql.Db } fails { sql.Error } {
+    exclusion_candidates_in(pid, fpwb.db.evidence(pid)?, threshold)?
+}
+
+/// `exclusion_candidates` over evidence the page has loaded.
+pub fn exclusion_candidates_in(pid: i64, ev: fpwb.db.Evidence, threshold: i64) -> ExclusionCandidates
+needs { sql.Db } fails { sql.Error } {
     let live_fp: Vec<fpwb.db.Verdict> = Vec.new<fpwb.db.Verdict>()
     for v in fpwb.db.verdicts(pid)? {
         if v.label == FP {
@@ -4645,14 +4684,17 @@ needs { sql.Db } fails { sql.Error } {
         }
     }
     let scores: Map<str, i64> = Map.new<str, i64>()
-    for r in fpwb.db.requests_iter(pid)? {
+    for r in ev.requests {
         scores.insert(r.unique_id.clone(), (r.score_in ?? 0))
     }
     // one scan of the CRS alerts feeds every pattern lookup below (per
     // candidate) — this lens re-costs on every action
-    let alerts: Vec<fpwb.db.Alert> = fpwb.db.alerts_iter(pid, .None, true)?
+    let alerts: [fpwb.db.Alert] = ev.alerts.view_of()
     let rules_per_uid: Map<str, Vec<i64>> = Map.new<str, Vec<i64>>()
     for a in alerts {
+        if fpwb.parsers.is_custom_rule(a.rule_id) {
+            continue
+        }
         let uid: str = a.unique_id.clone()
         let rv: Vec<i64> = rules_per_uid.lookup(uid.clone()) ?? Vec.new<i64>()
         if !rv.contains(a.rule_id) {
@@ -4663,7 +4705,7 @@ needs { sql.Db } fails { sql.Error } {
     // requests the analyst has judged as attacks (a TP alert anywhere
     // on them, any rule — the request is the thing the WAF blocks)
     let tp_uids: Set<str> = Set.new<str>()
-    for a in fpwb.db.alerts_iter(pid, .None, false)? {
+    for a in ev.alerts {
         if a.label == .Some(TP) {
             let _ = tp_uids.insert(a.unique_id.clone())
         }
@@ -4675,7 +4717,7 @@ needs { sql.Db } fails { sql.Error } {
         let vv: fpwb.db.Verdict = v.clone()
         let kind: str = vv.kind.clone()
         let value: str = pattern_of(vv.clone())
-        let alerts_of: Vec<fpwb.db.Alert> = alerts_for_pattern(pid, kind.clone(), value.clone(), .Some(alerts.view_of()))?
+        let alerts_of: Vec<fpwb.db.Alert> = alerts_for_pattern(pid, kind.clone(), value.clone(), .Some(alerts))?
         let split: (i64, Vec<i64>, Vec<fpwb.db.Alert>) = reachable_split(kind.clone(), alerts_of)
         // the greedy loop's margin is the alerts the written conf silences
         let key: str = candidate_key(kind.clone(), value.clone(), vv.uri.clone(), vv.target.clone())
