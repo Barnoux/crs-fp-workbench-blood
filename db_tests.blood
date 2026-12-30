@@ -177,6 +177,59 @@ test "opening an existing database keeps a write-ahead log on it" {
     }
 }
 
+// The ingest writes each row once. A request id repeated in the access
+// log, a rule seen on many alerts, or a tag repeated on one alert keeps
+// its first row and skips the rest — the semantics of INSERT OR IGNORE,
+// which the bulk inserts preserve.
+
+test "insert_dataset keeps the first of repeated requests, rules and tags" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        fresh_db()?
+        let pid: i64 = create_project("p", demo_summary(), Vec.new<str>(), "netnea")?
+        let reqs: Vec<fpwb.parsers.AccessRecord> = Vec.new<fpwb.parsers.AccessRecord>()
+        reqs.push(mk_request("u1", .Some(5)))
+        reqs.push(mk_request("u1", .Some(9)))
+        let tags: Vec<str> = Vec.new<str>()
+        tags.push("attack-sqli")
+        tags.push("attack-sqli")
+        tags.push("paranoia-level/1")
+        let no_tags: Vec<str> = Vec.new<str>()
+        let alerts: Vec<fpwb.parsers.AlertRecord> = Vec.new<fpwb.parsers.AlertRecord>()
+        alerts.push(mk_alert("u1", 942100, "CRITICAL", "ARGS:keys", tags))
+        alerts.push(mk_alert("u1", 942100, "WARNING", "ARGS:op", no_tags))
+        insert_dataset(pid, reqs, alerts)?
+        // the first request row (score 5) is the one kept
+        let r = requests_iter(pid)?
+        assert r.len() == 1u64
+        assert (r[0].score_in ?? 0i64) == 5i64
+        // one snapshot row for the rule
+        let facts = rule_facts(pid)?
+        assert facts.len() == 1u64
+        assert facts.contains(942100i64)
+        // both alerts, and the repeated tag stored once
+        let all = alerts_iter(pid, .None, false)?
+        assert all.len() == 2u64
+        let t: Map<i64, Vec<str>> = crs_alert_tags(pid)?
+        let first: Vec<str> = t.lookup(all[0].id) ?? Vec.new<str>()
+        assert first.len() == 2u64
+        assert !t.contains(all[1].id)
+        let n_tags: i64 = sql"SELECT COUNT(*) FROM alert_tags".scalar<i64>()?
+        assert n_tags == 2i64
+        // a later ingest repeating a request id or a rule changes nothing
+        // already stored: the first rows win across calls too
+        let more_reqs: Vec<fpwb.parsers.AccessRecord> = Vec.new<fpwb.parsers.AccessRecord>()
+        more_reqs.push(mk_request("u1", .Some(7)))
+        let more: Vec<fpwb.parsers.AlertRecord> = Vec.new<fpwb.parsers.AlertRecord>()
+        more.push(mk_alert("u1", 942100, "ERROR", "ARGS:x", no_tags))
+        insert_dataset(pid, more_reqs, more)?
+        let r2 = requests_iter(pid)?
+        assert r2.len() == 1u64
+        assert (r2[0].score_in ?? 0i64) == 5i64
+        assert rule_facts(pid)?.len() == 1u64
+        assert alerts_iter(pid, .None, false)?.len() == 3u64
+    }
+}
+
 test "labeling: bulk labels record source; group labels are NULL-safe and explicit" {
     provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         fresh_db()?

@@ -490,39 +490,141 @@ pub fn create_project(name: str, verify: fpwb.parsers.VerificationSummary, misma
     })?
 }
 
+/// The requests of an ingest, as one multi-row insert. A helper of its
+/// own because the bulk insert has to be called from a definition that
+/// holds the database service (the ingest calls it inside its transaction).
+priv fn insert_request_rows(rows: [(i64, fpwb.parsers.AccessRecord)]) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.insert_many<(i64, fpwb.parsers.AccessRecord)>("requests",
+        ["project_id", "unique_id", "client_ip", "ts", "method", "uri", "protocol",
+         "status", "referer", "user_agent", "content_type", "score_in", "score_out"],
+        rows,
+        |row: (i64, fpwb.parsers.AccessRecord), mut out: Vec<sql.Val>| {
+            let r: fpwb.parsers.AccessRecord = row.1
+            out.push(.Int(row.0))
+            out.push(.Text(r.unique_id.clone()))
+            push_opt_text(mut out, r.client_ip.clone())
+            push_opt_text(mut out, r.ts.clone())
+            push_opt_text(mut out, r.method.clone())
+            push_opt_text(mut out, r.uri.clone())
+            push_opt_text(mut out, r.protocol.clone())
+            push_opt_int(mut out, r.status)
+            push_opt_text(mut out, r.referer.clone())
+            push_opt_text(mut out, r.user_agent.clone())
+            push_opt_text(mut out, r.content_type.clone())
+            push_opt_int(mut out, r.score_in)
+            push_opt_int(mut out, r.score_out)
+        })?
+}
+
+/// The project's rule facts of an ingest, as one multi-row insert.
+priv fn insert_rule_rows(rows: [(i64, i64, str, Option<i64>, Option<str>)]) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.insert_many<(i64, i64, str, Option<i64>, Option<str>)>("rules",
+        ["project_id", "rule_id", "msg", "pl", "attack_class"],
+        rows,
+        |row: (i64, i64, str, Option<i64>, Option<str>), mut out: Vec<sql.Val>| {
+            out.push(.Int(row.0))
+            out.push(.Int(row.1))
+            out.push(.Text(row.2.clone()))
+            push_opt_int(mut out, row.3)
+            push_opt_text(mut out, row.4.clone())
+        })?
+}
+
+/// The tags of an ingest, as one multi-row insert.
+priv fn insert_tag_rows(rows: [(i64, str)]) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.insert_many<(i64, str)>("alert_tags", ["alert_id", "tag"], rows,
+        |row: (i64, str), mut out: Vec<sql.Val>| {
+            out.push(.Int(row.0))
+            out.push(.Text(row.1.clone()))
+        })?
+}
+
+/// An optional text column of a bulk insert row (NULL when absent).
+priv fn push_opt_text(mut out: Vec<sql.Val>, v: Option<str>) {
+    if v is .Some(t) {
+        out.push(.Text(t.clone()))
+    } else {
+        out.push(.Null)
+    }
+}
+
+/// An optional integer column of a bulk insert row (NULL when absent).
+priv fn push_opt_int(mut out: Vec<sql.Val>, v: Option<i64>) {
+    if v is .Some(n) {
+        out.push(.Int(n))
+    } else {
+        out.push(.Null)
+    }
+}
+
 /// Store the ingested evidence: requests, per-project rule facts,
 /// per-alert evidence rows, per-alert tags (child table).
-pub fn insert_dataset(project_id: i64, requests: Vec<fpwb.parsers.AccessRecord>, alerts: Vec<fpwb.parsers.AlertRecord>)
+///
+/// One transaction. The requests, the rule facts and the tags go in as
+/// multi-row inserts (a statement per row was most of the demo load's
+/// 14 s: 245,000 statements); the duplicates those statements used to
+/// skip with INSERT OR IGNORE are skipped here instead — a request id
+/// repeated in the access log, a rule met on many alerts, a tag repeated
+/// on one alert — first row winning, as before. The alerts go in one by
+/// one: a tagged alert needs the id the insert returns.
+pub fn insert_dataset(project_id: i64, move requests: Vec<fpwb.parsers.AccessRecord>,
+                      move alerts: Vec<fpwb.parsers.AlertRecord>)
     needs { sql.Db } fails { sql.Error } {
+    // requests: the first row per request id — the ones the project already
+    // holds come first, so a later ingest repeating a request changes nothing
+    let uid_seen: Set<str> = Set.new<str>()
+    let held: Vec<UidRow> = sql"SELECT unique_id AS uid FROM requests WHERE project_id=$project_id".query_as<UidRow>()?
+    for u in move held {
+        let _ = uid_seen.insert(u.uid)
+    }
+    let request_rows: Vec<(i64, fpwb.parsers.AccessRecord)> = Vec.new<(i64, fpwb.parsers.AccessRecord)>()
+    for r in move requests {
+        if !uid_seen.contains(r.unique_id.clone()) {
+            let _ = uid_seen.insert(r.unique_id.clone())
+            request_rows.push((project_id, r))
+        }
+    }
+    // rule facts: the first alert's row per rule, none for a rule already snapshotted
+    let rule_seen: Set<i64> = Set.new<i64>()
+    let known: Vec<IdRow> = sql"SELECT rule_id AS id FROM rules WHERE project_id=$project_id".query_as<IdRow>()?
+    for k in move known {
+        let _ = rule_seen.insert(k.id)
+    }
+    let rule_rows: Vec<(i64, i64, str, Option<i64>, Option<str>)> = Vec.new<(i64, i64, str, Option<i64>, Option<str>)>()
+    for a in alerts.view_of() {
+        if !rule_seen.contains(a.rule_id) {
+            let _ = rule_seen.insert(a.rule_id)
+            rule_rows.push((project_id, a.rule_id, a.msg.clone(), a.pl, a.attack_class.clone()))
+        }
+    }
+    let tag_rows: Vec<(i64, str)> = Vec.new<(i64, str)>()
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        for r in requests {
-            tx.exec(sql"INSERT OR IGNORE INTO requests(project_id,unique_id,client_ip,ts,method,uri,protocol,
-                status,referer,user_agent,content_type,score_in,score_out)
-                VALUES($project_id, ${r.unique_id}, ${r.client_ip}, ${r.ts}, ${r.method}, ${r.uri},
-                ${r.protocol}, ${r.status}, ${r.referer}, ${r.user_agent}, ${r.content_type},
-                ${r.score_in}, ${r.score_out})")?
-        }
-        for a in alerts {
-            tx.exec(sql"INSERT OR IGNORE INTO rules(project_id, rule_id, msg, pl, attack_class)
-                VALUES($project_id, ${a.rule_id}, ${a.msg}, ${a.pl}, ${a.attack_class})")?
-        }
-        for a in alerts {
-            let tagged: bool = !a.tags.is_empty()
-            if tagged {
-                let row: IdRow = tx.returning_one<IdRow>(sql"INSERT INTO alerts(project_id,unique_id,rule_id,severity,uri,target,
-                    matched_value,full_value,data) VALUES($project_id, ${a.unique_id}, ${a.rule_id},
-                    ${a.severity}, ${a.uri}, ${a.target}, ${a.matched_value}, ${a.full_value}, ${a.data})
-                    RETURNING id AS id")?
-                let aid: i64 = row.id
-                for t in a.tags {
-                    let tag: str = t.clone()
-                    tx.exec(sql"INSERT OR IGNORE INTO alert_tags(alert_id, tag) VALUES($aid, $tag)")?
+        provide { sql.InTx(tx.id()) } {
+            insert_request_rows(request_rows.view_of())?
+            insert_rule_rows(rule_rows.view_of())?
+            for a in move alerts {
+                let tagged: bool = !a.tags.is_empty()
+                if tagged {
+                    let row: IdRow = tx.returning_one<IdRow>(sql"INSERT INTO alerts(project_id,unique_id,rule_id,severity,uri,target,
+                        matched_value,full_value,data) VALUES($project_id, ${a.unique_id}, ${a.rule_id},
+                        ${a.severity}, ${a.uri}, ${a.target}, ${a.matched_value}, ${a.full_value}, ${a.data})
+                        RETURNING id AS id")?
+                    let aid: i64 = row.id
+                    // each tag once per alert
+                    let seen: Vec<str> = Vec.new<str>()
+                    for t in a.tags.view_of() {
+                        if !seen.contains(t.clone()) {
+                            seen.push(t.clone())
+                            tag_rows.push((aid, t.clone()))
+                        }
+                    }
+                } else {
+                    tx.exec(sql"INSERT INTO alerts(project_id,unique_id,rule_id,severity,uri,target,
+                        matched_value,full_value,data) VALUES($project_id, ${a.unique_id}, ${a.rule_id},
+                        ${a.severity}, ${a.uri}, ${a.target}, ${a.matched_value}, ${a.full_value}, ${a.data})")?
                 }
-            } else {
-                tx.exec(sql"INSERT INTO alerts(project_id,unique_id,rule_id,severity,uri,target,
-                    matched_value,full_value,data) VALUES($project_id, ${a.unique_id}, ${a.rule_id},
-                    ${a.severity}, ${a.uri}, ${a.target}, ${a.matched_value}, ${a.full_value}, ${a.data})")?
             }
+            insert_tag_rows(tag_rows.view_of())?
         }
     })?
 }

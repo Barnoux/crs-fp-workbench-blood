@@ -353,7 +353,7 @@ fn pop_stash(token: str) -> Option<Stash> needs { std.sys.Fs } {
 // ------------------------------------------------------ creation paths
 
 /// Shared tail of every creation path: guard, persist, redirect.
-fn finish_create(name: str, res: fpwb.parsers.IngestResult,
+fn finish_create(name: str, move res: fpwb.parsers.IngestResult,
                  app_host: Option<str>, fmt: str) -> http.Response
     needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if res.requests.len() == 0u64 {
@@ -374,7 +374,7 @@ fn finish_create(name: str, res: fpwb.parsers.IngestResult,
         verify.app_host = .Some(h.clone())
     }
     let pid: i64 = fpwb.db.create_project(name.clone(), verify, sample.clone(), fmt.clone())?
-    fpwb.db.insert_dataset(pid, res.requests.clone(), res.alerts.clone())?
+    fpwb.db.insert_dataset(pid, move res.requests, move res.alerts)?
     redirect("/p/${pid}")
 }
 
@@ -423,11 +423,11 @@ fn handle_create(req: http.Request) -> http.Response
             .None
         }
         let res: fpwb.parsers.IngestResult = fpwb.parsers.ingest_caddy(texts, host.clone())
-        return finish_create(name, res, host, "caddy")?
+        return finish_create(name, move res, host, "caddy")?
     }
     let (access_text, error_text): (str, str) = split_apache(texts)
     let res: fpwb.parsers.IngestResult = fpwb.parsers.ingest_netnea(access_text, error_text)
-    finish_create(name, res, .None, "netnea")?
+    finish_create(name, move res, .None, "netnea")?
 }
 
 /// The host picker: one project, one app.
@@ -471,7 +471,7 @@ fn handle_create_caddy(req: http.Request) -> http.Response
     let res: fpwb.parsers.IngestResult = fpwb.parsers.ingest_caddy(
         s.texts.clone(), .Some(app_host.clone()))
     let final_name: str = if name.is_empty() { s.name.clone() } else { name }
-    finish_create(final_name, res, .Some(app_host), "caddy")?
+    finish_create(final_name, move res, .Some(app_host), "caddy")?
 }
 
 /// POST /projects/demo — the bundled tutorial-8 dataset. Repeated
@@ -486,7 +486,7 @@ fn handle_demo() -> http.Response
     let access_text: str = std.sys.Fs.read_text("demo/tutorial-8-example-access.log")?
     let error_text: str = std.sys.Fs.read_text("demo/tutorial-8-example-error.log")?
     let res: fpwb.parsers.IngestResult = fpwb.parsers.ingest_netnea(access_text, error_text)
-    finish_create(DEMO_NAME, res, .None, "netnea")?
+    finish_create(DEMO_NAME, move res, .None, "netnea")?
 }
 
 /// POST /p/{pid}/delete
