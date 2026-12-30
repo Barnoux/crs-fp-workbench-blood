@@ -1057,3 +1057,193 @@ test "uri_pattern allocates only its result" {
     assert n == 1000u64 * "/drupal/node/{id}/edit".len()
     assert allocs < 1_500u64
 }
+
+// ----------------------------------------------------- whole-output pins
+//
+// The endpoint queue is restructured for speed (its per-tuple rescans of
+// the flat collections become one grouping pass). Row-by-row reference
+// numbers for the first rows are not enough to prove such a change kept
+// every row: the whole queue is pinned as one text digest, every field of
+// every row in output order.
+
+/// The endpoint queue as one text digest: one line per row, every field.
+fn hotspots_digest(rows: Vec<HotspotRow>) -> str {
+    let out: str = std.text.with_capacity(8192)
+    for r in rows {
+        out.push("${r.uri}|${r.target}|${r.alerts}|${r.mass}|${r.mass_fp}|${r.reqs}|${r.blocked}|${r.blocked_unrev}|${r.n_unrev}|${r.full}|${r.blocked_tp}|${r.open_elsewhere}|${r.open_elsewhere_uid ?? ""}|")
+        for x in r.rules {
+            out.push("${x.0}:${x.1},")
+        }
+        out.push("|")
+        for x in r.labels {
+            out.push("${x.0}:${x.1},")
+        }
+        out.push("|")
+        for x in r.covered_by {
+            out.push("${x},")
+        }
+        out.push("|")
+        for x in r.top_values {
+            out.push("${x.0}:${x.1},")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+@timeout(ms: 120000)
+test "the endpoint queue's 123 rows match the reference digest" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let ev = fpwb.db.evidence(pid)?
+        let digest: str = hotspots_digest(hotspots_in(ev, 5))
+        let expected: str = """
+        /drupal/sites/default/files/css/{id}|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|1091|5455|0|1091|1091|1091|1091|false|false|0||942450:1091,|unreviewed:1091,||0x034:1091,
+        /drupal/sites/default/files/js/{id}|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|803|4015|0|803|803|803|803|false|false|0||942450:803,|unreviewed:803,||0x034:803,
+        /drupal/index.php/quickedit/metadata|ARGS_NAMES:fields[]|6650|26600|0|665|665|665|6650|false|false|0||920273:3325,942432:3325,|unreviewed:6650,||fields[]:6650,
+        /drupal/index.php/quickedit/metadata|ARGS:fields[]|3325|16625|0|665|665|665|3325|false|false|0||920273:3325,|unreviewed:3325,||node/8/title/en/full:333,node/8/uid/en/full:333,node/8/created/en/full:333,
+        /drupal/index.php/quickedit/metadata|ARGS_NAMES:entities[]|1330|5320|0|665|665|665|1330|false|false|0||920273:665,942432:665,|unreviewed:1330,||entities[]:1330,
+        /drupal/index.php/quickedit/metadata|ARGS:entities[]|665|3325|0|665|665|665|665|false|false|0||920273:665,|unreviewed:665,||node/8:333,node/4:51,node/6:51,
+        /drupal/index.php/quickedit/metadata|REQUEST_BODY|665|3325|0|665|665|665|665|false|false|0||920273:665,|unreviewed:665,||fields[]=node/8/title/en/full&fields[]=node/8/uid/en/full&fields[]=node/8/created/en/full&fields[]=node/8/body/en/full&fields[]=node/8/comment/en/full&entities[]=node/8:333,fields[]=node/4/title/en/full&fields[]=node/4/uid/en/full&fields[]=node/4/created/en/full&fields[]=node/4/body/en/full&fields[]=node/4/comment/en/full&entities[]=node/4:51,fields[]=node/6/title/en/full&fields[]=node/6/uid/en/full&fields[]=node/6/created/en/full&fields[]=node/6/body/en/full&fields[]=node/6/comment/en/full&entities[]=node/6:51,
+        /drupal/index.php/quickedit/metadata|TX:paramcounter_ARGS_NAMES:fields[]|665|3325|0|665|665|665|665|false|false|0||921180:665,|unreviewed:665,||TX:paramcounter_ARGS_NAMES:fields[]:665,
+        /drupal/index.php/quickedit/metadata|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|665|3325|0|665|665|665|665|false|false|0||942450:665,|unreviewed:665,||0x034:665,
+        /drupal/index.php/quickedit/attachments|ARGS_NAMES:editors[]|2328|9312|0|388|388|388|2328|false|false|0||920273:1164,942432:1164,|unreviewed:2328,||editors[]:2328,
+        /drupal/index.php/quickedit/attachments|ARGS:ajax_page_state[libraries]|1164|4268|0|388|388|388|1164|false|false|0||920273:388,942431:388,942432:388,|unreviewed:1164,||bartik/global-styling,ckeditor/drupal.ckeditor,ckeditor/drupal.ckeditor.plugins.drupalimagecaption,classy/base,classy/messages,classy/node,contextual/drupal.contextual-links,contextual/drupal.contextual-toolbar,core/drupal.active-link,core/html5shiv,core/normalize,filter/drupal.filter,history/mark-as-read,quickedit/quickedit,shortcut/drupal.shortcut,system/base,toolbar/toolbar,toolbar/toolbar.escapeAdmin,tour/tour,user/drupal.user.icons:328,bartik/global-styling,ckeditor/drupal.ckeditor,ckeditor/drupal.ckeditor.plugins.drupalimagecaption,classy/base,classy/messages,classy/node,contextual/drupal.co...:328,bartik/global-styling,ckeditor/drupal.ckeditor,ckeditor/drupal.ckeditor.plugins.drupalimagecaption,classy/base,classy/messages,classy/node,contextual/drupal.contextual-links,contextual/drupal.contextual-toolbar,core/drupal.active-link,core/html5shiv,core/normalize,filter/drupal.filter,history...:328,
+        /drupal/index.php/quickedit/attachments|ARGS_NAMES:ajax_page_state[theme]|776|3104|0|388|388|388|776|false|false|0||920273:388,942432:388,|unreviewed:776,||ajax_page_state[theme]:776,
+        /drupal/index.php/quickedit/attachments|ARGS_NAMES:ajax_page_state[theme_token]|776|3104|0|388|388|388|776|false|false|0||920273:388,942432:388,|unreviewed:776,||ajax_page_state[theme_token]:776,
+        /drupal/index.php/quickedit/attachments|ARGS_NAMES:ajax_page_state[libraries]|776|3104|0|388|388|388|776|false|false|0||920273:388,942432:388,|unreviewed:776,||ajax_page_state[libraries]:776,
+        /drupal/index.php/quickedit/attachments|REQUEST_BODY|388|1940|0|388|388|388|388|false|false|0||920273:388,|unreviewed:388,||editors[]=plain_text&editors[]=form&editors[]=editor&_drupal_ajax=1&ajax_page_state[theme]=bartik&ajax_page_state[theme_token]=&ajax_page_state[libraries]=bartik/global-styling,ckeditor/drupal.ckeditor,ckeditor/drupal.ckeditor.plugins.drupalimagecaption,classy/base,classy/messages,classy/node,contextual/drupal.contextual-links,contextual/drupal.contextual-toolbar,core/drupal.active-link,core/html5shiv,core/normalize,filter/drupal.filter,history/mark-as-read,quickedit/quickedit,shortcut/drupa...:328,editors[]=plain_text&editors[]=form&editors[]=editor&_drupal_ajax=1&ajax_page_state[theme]=bartik&ajax_page_state[theme_token]=&ajax_page_state[libraries]=bartik/global-styling,bartik/messages,ckeditor/drupal.ckeditor,ckeditor/drupal.ckeditor.plugins.drupalimagecaption,classy/base,classy/messages,classy/node,contextual/drupal.contextual-links,contextual/drupal.contextual-toolbar,core/drupal.active-link,core/html5shiv,core/normalize,filter/drupal.filter,history/mark-as-read,quickedit/quickedi...:60,
+        /drupal/index.php/quickedit/attachments|TX:paramcounter_ARGS_NAMES:editors[]|388|1940|0|388|388|388|388|false|false|0||921180:388,|unreviewed:388,||TX:paramcounter_ARGS_NAMES:editors[]:388,
+        /drupal/index.php/quickedit/attachments|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|388|1940|0|388|388|388|388|false|false|0||942450:388,|unreviewed:388,||0x034:388,
+        /drupal/core/modules/editor/js/{id}|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|368|1840|0|368|368|368|368|false|false|0||942450:368,|unreviewed:368,||0x034:368,
+        /drupal/index.php/search/node|ARGS:keys|1976|9880|0|228|228|228|1976|false|false|0||920273:304,942190:304,942270:304,942200:304,942260:304,942480:304,942100:152,|unreviewed:1976,||union select from users:1064,union select * from users:912,
+        /drupal/index.php/user/logout|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|82|410|0|82|82|82|82|false|false|0||942450:82,|unreviewed:82,||0x034:82,
+        /drupal/index.php/search/node|REQUEST_BODY|76|380|0|76|76|76|76|false|false|0||920273:76,|unreviewed:76,||keys=union select from users&op=Search&form_build_id=form-XdBruN-3OiZetXgFKoP8VunE38Zan-Gd5JYbGwybjkA&form_id=search_form:76,
+        /drupal/index.php/search/node|TX:paramcounter_ARGS_NAMES:keys|76|380|0|76|76|76|76|false|false|0||921180:76,|unreviewed:76,||TX:paramcounter_ARGS_NAMES:keys:76,
+        /drupal/index.php/search/node|ARGS:form_build_id|76|228|0|76|76|76|76|false|false|0||942432:76,|unreviewed:76,||form-XdBruN-3OiZetXgFKoP8VunE38Zan-Gd5JYbGwybjkA:76,
+        /drupal/index.php/contextual/render|ARGS_NAMES:ids[]|270|1080|0|62|62|62|270|false|false|0||920273:135,942432:135,|unreviewed:270,||ids[]:270,
+        /drupal/index.php/contextual/render|ARGS:ids[]|248|800|0|62|62|62|248|false|false|0||942432:135,942431:85,920273:28,|unreviewed:248,||node:node=1:changed=1478164019&langcode=en:22,block:block=bartik_account_menu:langcode=en|menu:menu=account:langcode=en:21,block:block=bartik_main_menu:langcode=en|menu:menu=main:langcode=en:21,
+        /drupal/index.php/contextual/render|REQUEST_BODY|62|310|0|62|62|62|62|false|false|0||920273:62,|unreviewed:62,||ids[]=node:node=4:changed=1478164234&langcode=en:10,ids[]=node:node=7:changed=1478164800&langcode=en:10,ids[]=block:block=bartik_account_menu:langcode=en|menu:menu=account:langcode=en&ids[]=block:block=bartik_branding:langcode=en&ids[]=block:block=bartik_main_menu:langcode=en|menu:menu=main:langcode=en&ids[]=block:block=bartik_breadcrumbs:langcode=en&ids[]=block:block=bartik_page_title:langcode=en&ids[]=block:block=bartik_local_tasks:langcode=en&ids[]=node:node=1:changed=1478164019&langcode=en&ids[]=block:block=bartik_search:langcode=en&ids[]=block:block=bartik_tools:langcode=en|menu:menu=tool...:6,
+        /drupal/index.php/contextual/render|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|61|305|0|61|61|61|61|false|false|0||942450:61,|unreviewed:61,||0x034:61,
+        /drupal/index.php/node/6|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|51|255|0|51|51|51|51|false|false|0||942450:51,|unreviewed:51,||0x034:51,
+        /drupal/index.php/admin/content|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|46|230|0|46|46|46|46|false|false|0||942450:46,|unreviewed:46,||0x034:46,
+        /drupal/index.php/node/1|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|46|230|0|46|46|46|46|false|false|0||942450:46,|unreviewed:46,||0x034:46,
+        /drupal/index.php/history/1/read|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|46|230|0|46|46|46|46|false|false|0||942450:46,|unreviewed:46,||0x034:46,
+        /drupal/index.php/node/2|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|46|230|0|46|46|46|46|false|false|0||942450:46,|unreviewed:46,||0x034:46,
+        /drupal/index.php/history/2/read|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|46|230|0|46|46|46|46|false|false|0||942450:46,|unreviewed:46,||0x034:46,
+        /drupal/index.php/node/3|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|46|230|0|46|46|46|46|false|false|0||942450:46,|unreviewed:46,||0x034:46,
+        /drupal/index.php/history/3/read|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|46|230|0|46|46|46|46|false|false|0||942450:46,|unreviewed:46,||0x034:46,
+        /drupal/index.php/node/4|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|46|230|0|46|46|46|46|false|false|0||942450:46,|unreviewed:46,||0x034:46,
+        /drupal/index.php/history/4/read|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|46|230|0|46|46|46|46|false|false|0||942450:46,|unreviewed:46,||0x034:46,
+        /drupal/index.php/node/5|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|46|230|0|46|46|46|46|false|false|0||942450:46,|unreviewed:46,||0x034:46,
+        /drupal/index.php/history/5/read|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|46|230|0|46|46|46|46|false|false|0||942450:46,|unreviewed:46,||0x034:46,
+        /drupal/index.php/history/6/read|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|46|230|0|46|46|46|46|false|false|0||942450:46,|unreviewed:46,||0x034:46,
+        /drupal/index.php/node/7|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|46|230|0|46|46|46|46|false|false|0||942450:46,|unreviewed:46,||0x034:46,
+        /drupal/index.php/history/7/read|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|46|230|0|46|46|46|46|false|false|0||942450:46,|unreviewed:46,||0x034:46,
+        /drupal/index.php/node/8|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|46|230|0|46|46|46|46|false|false|0||942450:46,|unreviewed:46,||0x034:46,
+        /drupal/index.php/history/8/read|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|46|230|0|46|46|46|46|false|false|0||942450:46,|unreviewed:46,||0x034:46,
+        /drupal/index.php/user/login|ARGS:pass|82|410|0|41|41|41|82|false|false|0||920273:41,932160:41,|unreviewed:82,||/bin/bash:82,
+        /drupal/index.php/user/login|ARGS:op|41|205|0|41|41|41|41|false|false|0||920273:41,|unreviewed:41,||Log in:41,
+        /drupal/index.php/user/login|REQUEST_BODY|41|205|0|41|41|41|41|false|false|0||920273:41,|unreviewed:41,||name=admin&pass=/bin/bash&form_build_id=form-Z4EZF5PqmHWJTMGAITrlramjS7HjnjythENIhnbd_MY&form_id=user_login_form&op=Log in:41,
+        /drupal/index.php/user/1|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|41|205|0|41|41|41|41|false|false|0||942450:41,|unreviewed:41,||0x034:41,
+        /drupal/index.php/node/add|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|40|200|0|40|40|40|40|false|false|0||942450:40,|unreviewed:40,||0x034:40,
+        /drupal/index.php/node/add/article|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|40|200|0|40|40|40|40|false|false|0||942450:40,|unreviewed:40,||0x034:40,
+        /drupal/core/install.php|ARGS:op|39|195|0|39|39|39|39|false|false|0||920273:39,|unreviewed:39,||Save and continue:39,
+        /drupal/core/install.php|REQUEST_BODY|39|195|0|39|39|39|39|false|false|0||920273:39,|unreviewed:39,||site_name=localhost&site_mail=admin@localhost&account[name]=admin&account[pass][pass1]=/bin/bash&account[pass][pass2]=/bin/bash&account[mail]=admin@localhost&site_default_country=&date_default_timezone=Europe/Berlin&update_status_module[1]=1&update_status_module[2]=2&form_build_id=form-Hq8B9EjkqCAnaG4icAhqzfdeZ0ZwGwP4NSFORxCVuZ4&form_id=install_configure_form&op=Save and continue:36,langcode=en&form_build_id=form-bfPzBDPBxEwm6CD5Oki9TXnxdELdC6EAy6fMnUgquBo&form_id=install_select_language_form&op=Save and continue:1,profile=standard&form_build_id=form-7Jlv72UB13ANuq0S5kpgjk4_U0aqS0vrCXyBfB_8WxU&form_id=install_select_profile_form&op=Save and continue:1,
+        /drupal/core/install.php|ARGS:account[pass][pass1]|72|360|0|36|36|36|72|false|false|0||920273:36,932160:36,|unreviewed:72,||/bin/bash:72,
+        /drupal/core/install.php|ARGS:account[pass][pass2]|72|360|0|36|36|36|72|false|false|0||920273:36,932160:36,|unreviewed:72,||/bin/bash:72,
+        /drupal/core/install.php|ARGS_NAMES:account[name]|72|288|0|36|36|36|72|false|false|0||920273:36,942432:36,|unreviewed:72,||account[name]:72,
+        /drupal/core/install.php|ARGS_NAMES:account[pass][pass1]|72|288|0|36|36|36|72|false|false|0||920273:36,942432:36,|unreviewed:72,||account[pass][pass1]:72,
+        /drupal/core/install.php|ARGS_NAMES:account[pass][pass2]|72|288|0|36|36|36|72|false|false|0||920273:36,942432:36,|unreviewed:72,||account[pass][pass2]:72,
+        /drupal/core/install.php|ARGS_NAMES:account[mail]|72|288|0|36|36|36|72|false|false|0||920273:36,942432:36,|unreviewed:72,||account[mail]:72,
+        /drupal/core/install.php|ARGS_NAMES:update_status_module[1]|72|288|0|36|36|36|72|false|false|0||920273:36,942432:36,|unreviewed:72,||update_status_module[1]:72,
+        /drupal/core/install.php|ARGS_NAMES:update_status_module[2]|72|288|0|36|36|36|72|false|false|0||920273:36,942432:36,|unreviewed:72,||update_status_module[2]:72,
+        /drupal/core/install.php|ARGS:site_mail|36|180|0|36|36|36|36|false|false|0||920273:36,|unreviewed:36,||admin@localhost:36,
+        /drupal/core/install.php|ARGS:account[mail]|36|180|0|36|36|36|36|false|false|0||920273:36,|unreviewed:36,||admin@localhost:36,
+        /drupal/core/install.php|ARGS:date_default_timezone|36|180|0|36|36|36|36|false|false|0||920273:36,|unreviewed:36,||Europe/Berlin:36,
+        /drupal/core/install.php|TX:paramcounter_ARGS_NAMES:op|30|150|0|30|30|30|30|false|false|0||921180:30,|unreviewed:30,||TX:paramcounter_ARGS_NAMES:op:30,
+        /drupal/index.php/contextual/render|TX:paramcounter_ARGS_NAMES:ids[]|12|60|0|12|12|12|12|false|false|0||921180:12,|unreviewed:12,||TX:paramcounter_ARGS_NAMES:ids[]:12,
+        /drupal/core/assets/vendor/ckeditor/ckeditor.js|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|10|50|0|10|10|10|10|false|false|0||942450:10,|unreviewed:10,||0x034:10,
+        /drupal/core/themes/stable/images/core/help.png|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|10|50|0|10|10|10|10|false|false|0||942450:10,|unreviewed:10,||0x034:10,
+        /drupal/core/assets/vendor/ckeditor/skins/moono/editor_gecko.css|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|10|50|0|10|10|10|10|false|false|0||942450:10,|unreviewed:10,||0x034:10,
+        /drupal/core/assets/vendor/ckeditor/lang/en.js|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|10|50|0|10|10|10|10|false|false|0||942450:10,|unreviewed:10,||0x034:10,
+        /drupal/core/assets/vendor/ckeditor/skins/moono/icons.png|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|10|50|0|10|10|10|10|false|false|0||942450:10,|unreviewed:10,||0x034:10,
+        /drupal/core/modules/ckeditor/js/plugins/drupallink/icons/drupallink.png|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|10|50|0|10|10|10|10|false|false|0||942450:10,|unreviewed:10,||0x034:10,
+        /drupal/core/modules/ckeditor/js/plugins/drupalimage/icons/drupalimage.png|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|10|50|0|10|10|10|10|false|false|0||942450:10,|unreviewed:10,||0x034:10,
+        /drupal/core/modules/ckeditor/js/plugins/drupallink/icons/drupalunlink.png|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|10|50|0|10|10|10|10|false|false|0||942450:10,|unreviewed:10,||0x034:10,
+        /drupal/core/themes/stable/images/core/icons/000000/file.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/misc/icons/004875/twistie-down.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/stable/images/shortcut/favstar.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/stable/images/core/icons/bebebe/{id}|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/misc/icons/bebebe/{id}|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/stable/images/core/{id}|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/modules/ckeditor/js/plugins/drupalimage/plugin.js|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/modules/ckeditor/js/plugins/drupalimagecaption/plugin.js|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/modules/ckeditor/js/plugins/drupallink/plugin.js|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/modules/ckeditor/css/ckeditor-iframe.css|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/bartik/css/base/elements.css|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/bartik/css/components/captions.css|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/modules/filter/css/filter.caption.css|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/modules/system/css/components/align.module.css|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/bartik/css/components/table.css|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/modules/ckeditor/css/plugins/drupalimagecaption/{id}|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/bartik/css/components/text-formatted.css|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /favicon.ico|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/bartik/css/components/messages.css|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/assets/vendor/modernizr/modernizr.min.js|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/bartik/logo.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/stable/images/core/icons/bebebe/hamburger.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/stable/images/core/icons/bebebe/star.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/stable/images/core/icons/bebebe/person.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/misc/icons/73b355/check.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/bartik/images/tabs-border.png|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/misc/icons/ee0000/required.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/misc/icons/505050/loupe.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/stable/images/core/icons/787878/paintbrush.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/stable/images/core/icons/787878/file.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/stable/images/core/icons/787878/orgchart.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/stable/images/core/icons/787878/people.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/stable/images/core/icons/787878/wrench.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/stable/images/core/icons/787878/puzzlepiece.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/stable/images/core/icons/787878/barchart.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/stable/images/core/icons/787878/{id}|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/stable/images/core/icons/ffffff/hamburger.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/stable/images/core/icons/bebebe/push-left.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/themes/stable/images/core/icons/bebebe/pencil.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/misc/icons/424242/loupe.svg|REQUEST_COOKIES:SESS29af1facda0a866a687d5055f0x034ca|5|25|0|5|5|5|5|false|false|0||942450:5,|unreviewed:5,||0x034:5,
+        /drupal/core/install.php|ARGS_NAMES:mysql[database]|2|8|0|1|1|1|2|false|false|0||920273:1,942432:1,|unreviewed:2,||mysql[database]:2,
+        /drupal/core/install.php|ARGS_NAMES:mysql[username]|2|8|0|1|1|1|2|false|false|0||920273:1,942432:1,|unreviewed:2,||mysql[username]:2,
+        /drupal/core/install.php|ARGS_NAMES:mysql[password]|2|8|0|1|1|1|2|false|false|0||920273:1,942432:1,|unreviewed:2,||mysql[password]:2,
+        /drupal/core/install.php|ARGS_NAMES:mysql[host]|2|8|0|1|1|1|2|false|false|0||920273:1,942432:1,|unreviewed:2,||mysql[host]:2,
+        /drupal/core/install.php|ARGS_NAMES:mysql[port]|2|8|0|1|1|1|2|false|false|0||920273:1,942432:1,|unreviewed:2,||mysql[port]:2,
+        /drupal/core/install.php|ARGS_NAMES:mysql[prefix]|2|8|0|1|1|1|2|false|false|0||920273:1,942432:1,|unreviewed:2,||mysql[prefix]:2,
+        /drupal/core/install.php|ARGS_NAMES:sqlite[database]|2|8|0|1|1|1|2|false|false|0||920273:1,942432:1,|unreviewed:2,||sqlite[database]:2,
+        /drupal/core/install.php|ARGS_NAMES:sqlite[prefix]|2|8|0|1|1|1|2|false|false|0||920273:1,942432:1,|unreviewed:2,||sqlite[prefix]:2,
+        /drupal/core/install.php/system/timezone/CET/3600/0|ARGS:date|2|8|0|1|1|1|2|false|false|0||920273:1,942432:1,|unreviewed:2,||Thu Nov 03 2016 09:48:37 GMT 0100 (CET):2,
+        /drupal/core/install.php|ARGS:sqlite[database]|1|5|0|1|1|1|1|false|false|0||920273:1,|unreviewed:1,||sites/default/files/.ht.sqlite:1,
+        """
+        // the digest ends each row with a newline; the block string drops the one before its closer
+        assert digest == "${expected}\n"
+    }
+}
+
+// The queue's fold allocates for what it keeps — a request id, a tuple or
+// a payload value seen for the first time — and not for every alert it
+// visits. The budget is heap allocations for the queue over the demo's
+// evidence, already loaded.
+
+@timeout(ms: 120000)
+test "the endpoint queue's fold allocates only for new keys" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let ev = fpwb.db.evidence(pid)?
+        let warm = hotspots_in(ev, 5)
+        assert warm.len() == 123u64
+        let allocs0: u64 = std.perf.heap_allocs()
+        let rows = hotspots_in(ev, 5)
+        let allocs: u64 = std.perf.heap_allocs() - allocs0
+        dbg(allocs)
+        assert rows.len() == 123u64
+        assert allocs < 60_000u64
+    }
+}

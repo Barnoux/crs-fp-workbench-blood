@@ -3378,139 +3378,253 @@ needs { sql.Db } fails { sql.Error } {
     hotspots_in(fpwb.db.evidence(pid)?, threshold)
 }
 
+/// A label class of the endpoint queue: 0 unreviewed, 1 false positive,
+/// 2 true positive (any other stored label reads as unreviewed).
+priv fn label_class(a: fpwb.db.Alert) -> u64 {
+    let lab: Option<str> = a.label.clone()
+    if lab == .Some(FP) {
+        return 1u64
+    }
+    if lab == .Some(TP) {
+        return 2u64
+    }
+    0u64
+}
+
+/// The text a label class shows in a row.
+priv fn label_text(cls: u64) -> str {
+    if cls == 1u64 {
+        return FP
+    }
+    if cls == 2u64 {
+        return TP
+    }
+    "unreviewed"
+}
+
+/// The index of `text` in an intern table (`names`), which records it on
+/// first sight. Every later alert carrying the same text reuses the index,
+/// so the collections below key on plain numbers.
+priv fn intern(mut table: Map<str, u64>, mut names: Vec<str>, text: str) -> u64 {
+    if table.get_view(text) is .Some(i) {
+        return i.to_owned()
+    }
+    let i: u64 = names.len()
+    names.push(text.clone())
+    let _ = table.insert(text.clone(), i)
+    i
+}
+
+/// The endpoint-pattern index of a literal URI: the pattern is computed
+/// once per distinct URI and remembered by URI.
+priv fn intern_pattern(mut by_uri: Map<str, u64>, mut pattern_index: Map<str, u64>,
+                       mut names: Vec<str>, uri: str) -> u64 {
+    if by_uri.get_view(uri) is .Some(i) {
+        return i.to_owned()
+    }
+    let pattern: str = uri_pattern(.Some(uri.clone()))
+    let i: u64 = intern(mut pattern_index, mut names, pattern)
+    let _ = by_uri.insert(uri.clone(), i)
+    i
+}
+
+/// One (endpoint, target) tuple of the endpoint queue, as the fold
+/// accumulates it: plain counters and collections keyed by small indexes
+/// (request, rule, label class, payload value), so an alert already seen
+/// in every collection costs no copy.
+priv struct TupleAcc {
+    /// endpoint pattern index and target index
+    ep: u64
+    tgt: u64
+    /// position of the tuple's first alert in the evidence
+    first: u64
+    alerts: i64
+    mass: i64
+    mass_fp: i64
+    /// request indexes: all the tuple fired on, those with an unreviewed
+    /// alert in it, those with a true-positive alert in it
+    reqs: Set<u64>
+    unrev: Set<u64>
+    tp: Set<u64>
+    /// rule id -> alerts, rule id -> first position
+    rules: Map<i64, i64>
+    rules_first: Map<i64, u64>
+    /// label class -> alerts, label class -> first position
+    labels: Map<u64, i64>
+    labels_first: Map<u64, u64>
+    /// payload value index -> alerts, value index -> first position
+    values: Map<u64, i64>
+    values_first: Map<u64, u64>
+}
+
 /// `hotspots` over evidence the page has loaded.
+///
+/// One pass over the CRS alerts indexes every request, tuple, rule, label
+/// and payload value once; the rows are then read off each tuple's own
+/// collections. (The first version kept flat collections keyed by strings
+/// and rescanned each of them once per tuple — a cost that grew with
+/// tuples x entries, and copied several strings per alert.)
 pub fn hotspots_in(ev: fpwb.db.Evidence, threshold: i64) -> Vec<HotspotRow> {
-    let scores: Map<str, i64> = Map.new<str, i64>()
-    for r in ev.requests {
-        scores.insert(r.unique_id.clone(), (r.score_in ?? 0))
-    }
-    // requests carrying an unreviewed CRS alert
-    let unrev_uids: Set<str> = Set.new<str>()
-    for a in ev.alerts {
-        if fpwb.parsers.is_custom_rule(a.rule_id) {
-            continue
-        }
-        if a.label == .None {
-            let _ = unrev_uids.insert(a.unique_id.clone())
-        }
-    }
-    // tuple accumulators (flat: keyed (endpoint, target) tuples)
-    let alerts_n: Map<(str, str), i64> = Map.new<(str, str), i64>()
-    let mass_n: Map<(str, str), i64> = Map.new<(str, str), i64>()
-    let mass_fp_n: Map<(str, str), i64> = Map.new<(str, str), i64>()
-    let tuple_first: Map<(str, str), u64> = Map.new<(str, str), u64>()
-    let tp_uids: Set<(str, str, str)> = Set.new<(str, str, str)>()
-    let unrev_of: Set<(str, str, str)> = Set.new<(str, str, str)>()
-    let reqs_of: Set<(str, str, str)> = Set.new<(str, str, str)>()
-    let rules_n: Map<(str, str, i64), i64> = Map.new<(str, str, i64), i64>()
-    let rules_first: Map<(str, str, i64), u64> = Map.new<(str, str, i64), u64>()
-    let labels_n: Map<(str, str, str), i64> = Map.new<(str, str, str), i64>()
-    let labels_first: Map<(str, str, str), u64> = Map.new<(str, str, str), u64>()
-    let values_n: Map<(str, str, str), i64> = Map.new<(str, str, str), i64>()
-    let values_first: Map<(str, str, str), u64> = Map.new<(str, str, str), u64>()
     let alerts: [fpwb.db.Alert] = ev.alerts.view_of()
+    // request id -> index, and each request's incoming score by index
+    let uid_index: Map<str, u64> = Map.new<str, u64>()
+    let uid_text: Vec<str> = Vec.new<str>()
+    let score_of: Vec<i64> = Vec.new<i64>()
+    for r in ev.requests {
+        let i: u64 = uid_text.len()
+        let _ = uid_index.insert(r.unique_id.clone(), i)
+        uid_text.push(r.unique_id.clone())
+        score_of.push(r.score_in ?? 0)
+    }
+    // intern tables: endpoint patterns (by literal URI), targets, payload values
+    let uri_ep: Map<str, u64> = Map.new<str, u64>()
+    let ep_index: Map<str, u64> = Map.new<str, u64>()
+    let ep_text: Vec<str> = Vec.new<str>()
+    let tgt_index: Map<str, u64> = Map.new<str, u64>()
+    let tgt_text: Vec<str> = Vec.new<str>()
+    let val_index: Map<str, u64> = Map.new<str, u64>()
+    let val_text: Vec<str> = Vec.new<str>()
+    // (endpoint pattern, target) indexes -> tuple, in first-seen order
+    let tuple_index: Map<(u64, u64), u64> = Map.new<(u64, u64), u64>()
+    let tuples: Vec<TupleAcc> = Vec.new<TupleAcc>()
+    // requests carrying an unreviewed CRS alert anywhere
+    let unrev_uids: Set<u64> = Set.new<u64>()
     for ai in 0..alerts.len() {
         let a: fpwb.db.Alert = alerts[ai]
         if fpwb.parsers.is_custom_rule(a.rule_id) {
             continue
         }
-        let ep: str = uri_pattern(.Some(a.uri.clone()))
-        let tgt: str = (a.target ?? "").clone()
-        let key: (str, str) = (ep.clone(), tgt.clone())
-        let uid: str = a.unique_id.clone()
-        if !alerts_n.contains(key) {
-            tuple_first.insert(key.clone(), ai)
+        let ep: u64 = intern_pattern(mut uri_ep, mut ep_index, mut ep_text, a.uri)
+        let tgt: u64 = if a.target is .Some(t) {
+            intern(mut tgt_index, mut tgt_text, t)
+        } else {
+            intern(mut tgt_index, mut tgt_text, "")
         }
-        alerts_n.insert(key.clone(), ((alerts_n.lookup(key) ?? 0) + 1))
-        mass_n.insert(key.clone(), ((mass_n.lookup(key) ?? 0) + a.points))
-        let lab: Option<str> = a.label.clone()
-        if lab == .Some(FP) {
-            mass_fp_n.insert(key.clone(), ((mass_fp_n.lookup(key) ?? 0) + a.points))
+        let uid: u64 = intern(mut uid_index, mut uid_text, a.unique_id)
+        if uid >= score_of.len() {
+            // an alert on a request the access log never recorded
+            score_of.push(0)
         }
-        if lab == .Some(TP) {
-            let _ = tp_uids.insert((ep.clone(), tgt.clone(), uid.clone()))
+        let key: (u64, u64) = (ep, tgt)
+        let ti: u64 = match tuple_index.lookup(key) {
+            .Some(i) => i,
+            .None => {
+                let i: u64 = tuples.len()
+                let _ = tuple_index.insert(key, i)
+                tuples.push(TupleAcc {
+                    ep: ep,
+                    tgt: tgt,
+                    first: ai,
+                    alerts: 0,
+                    mass: 0,
+                    mass_fp: 0,
+                    reqs: Set.new<u64>(),
+                    unrev: Set.new<u64>(),
+                    tp: Set.new<u64>(),
+                    rules: Map.new<i64, i64>(),
+                    rules_first: Map.new<i64, u64>(),
+                    labels: Map.new<u64, i64>(),
+                    labels_first: Map.new<u64, u64>(),
+                    values: Map.new<u64, i64>(),
+                    values_first: Map.new<u64, u64>(),
+                })
+                i
+            },
         }
-        if lab == .None {
-            let _ = unrev_of.insert((ep.clone(), tgt.clone(), uid.clone()))
+        tuples[ti].alerts += 1
+        tuples[ti].mass += a.points
+        let cls: u64 = label_class(a)
+        if cls == 1u64 {
+            tuples[ti].mass_fp += a.points
         }
-        let v: Option<str> = alert_value(a)
-        if v is .Some(vv) {
-            let vk: (str, str, str) = (ep.clone(), tgt.clone(), vv.clone())
-            if !values_n.contains(vk) {
-                values_first.insert(vk.clone(), ai)
+        let _ = tuples[ti].reqs.insert(uid)
+        if cls == 2u64 {
+            let _ = tuples[ti].tp.insert(uid)
+        }
+        if cls == 0u64 {
+            let _ = tuples[ti].unrev.insert(uid)
+            let _ = unrev_uids.insert(uid)
+        }
+        if !tuples[ti].rules.contains(a.rule_id) {
+            let _ = tuples[ti].rules_first.insert(a.rule_id, ai)
+        }
+        let n_rules: i64 = tuples[ti].rules.lookup(a.rule_id) ?? 0
+        let _ = tuples[ti].rules.insert(a.rule_id, n_rules + 1)
+        if !tuples[ti].labels.contains(cls) {
+            let _ = tuples[ti].labels_first.insert(cls, ai)
+        }
+        let n_labels: i64 = tuples[ti].labels.lookup(cls) ?? 0
+        let _ = tuples[ti].labels.insert(cls, n_labels + 1)
+        // the payload value (full, else matched), when the alert kept one
+        let value: Option<str> = if a.full_value is .Some(v) {
+            .Some(v.clone())
+        } else {
+            if a.matched_value is .Some(v) {
+                .Some(v.clone())
+            } else {
+                .None
             }
-            values_n.insert(vk.clone(), ((values_n.lookup(vk) ?? 0) + 1))
         }
-        let _ = reqs_of.insert((ep.clone(), tgt.clone(), uid.clone()))
-        let rk: (str, str, i64) = (ep.clone(), tgt.clone(), a.rule_id)
-        if !rules_n.contains(rk) {
-            rules_first.insert(rk.clone(), ai)
+        if value is .Some(v) {
+            let vi: u64 = intern(mut val_index, mut val_text, v)
+            if !tuples[ti].values.contains(vi) {
+                let _ = tuples[ti].values_first.insert(vi, ai)
+            }
+            let n_values: i64 = tuples[ti].values.lookup(vi) ?? 0
+            let _ = tuples[ti].values.insert(vi, n_values + 1)
         }
-        rules_n.insert(rk.clone(), ((rules_n.lookup(rk) ?? 0) + 1))
-        let lkey: (str, str, str) = (ep.clone(), tgt.clone(), label_of(a))
-        if !labels_n.contains(lkey) {
-            labels_first.insert(lkey.clone(), ai)
-        }
-        labels_n.insert(lkey.clone(), ((labels_n.lookup(lkey) ?? 0) + 1))
     }
     // custom-rule coverage, by endpoint pattern
-    let covered: Set<(str, i64)> = Set.new<(str, i64)>()
-    for a in ev.alerts {
+    let covered: Map<u64, Vec<i64>> = Map.new<u64, Vec<i64>>()
+    for a in alerts {
         if fpwb.parsers.is_custom_rule(a.rule_id) {
-            let _ = covered.insert((uri_pattern(.Some(a.uri.clone())), a.rule_id))
+            let ep: u64 = intern_pattern(mut uri_ep, mut ep_index, mut ep_text, a.uri)
+            let list: Vec<i64> = covered.lookup(ep) ?? Vec.new<i64>()
+            if !list.contains(a.rule_id) {
+                list.push(a.rule_id)
+            }
+            let _ = covered.insert(ep, list)
         }
     }
     // assemble rows
     let out: Vec<(i64, i64, i64, i64, u64, HotspotRow)> = Vec.new<(i64, i64, i64, i64, u64, HotspotRow)>()
-    for pair in alerts_n.entries() {
-        let key: (str, str) = pair.0.clone()
-        let ep: str = key.0.clone()
-        let tgt: str = key.1.clone()
+    for ti in 0..tuples.len() {
+        let ep: u64 = tuples[ti].ep
+        let tgt: u64 = tuples[ti].tgt
         // blocked / blind-spot counts for this tuple
         let blocked: u64 = 0
         let blocked_unrev: u64 = 0
         let blocked_tp_hit = false
-        let elsewhere: Vec<str> = Vec.new<str>()
-        for gu in reqs_of.items_view() {
-            if gu.0 != ep || gu.1 != tgt {
-                continue
-            }
-            let uid: str = gu.2.clone()
-            if ((scores.lookup(uid) ?? 0) >= threshold) {
+        let elsewhere: Vec<u64> = Vec.new<u64>()
+        for uid in tuples[ti].reqs.items_view() {
+            if score_of[uid] >= threshold {
                 blocked += 1u64
-                let in_tuple_unrev = unrev_of.contains((ep.clone(), tgt.clone(), uid.clone()))
+                let in_tuple_unrev: bool = tuples[ti].unrev.contains(uid)
                 if in_tuple_unrev {
                     blocked_unrev += 1u64
                 }
-                if !in_tuple_unrev && unrev_uids.contains(uid.clone()) {
-                    elsewhere.push(uid.clone())
+                if !in_tuple_unrev && unrev_uids.contains(uid) {
+                    elsewhere.push(uid)
                 }
-                if tp_uids.contains((ep.clone(), tgt.clone(), uid.clone())) {
+                if tuples[ti].tp.contains(uid) {
                     blocked_tp_hit = true
                 }
             }
         }
-        let n_unrev: u64 = 0
-        let label_rows: Vec<(str, i64, u64)> = Vec.new<(str, i64, u64)>()
-        for lp in labels_n.entries() {
-            if lp.0.0 == ep && lp.0.1 == tgt {
-                if lp.0.2 == "unreviewed" {
-                    n_unrev = lp.1.to_u64()
-                }
-                label_rows.push((lp.0.2.clone(), lp.1, (labels_first.lookup(lp.0) ?? 0u64)))
-            }
+        // labels, in first-seen order
+        let label_rows: Vec<(u64, i64, u64)> = Vec.new<(u64, i64, u64)>()
+        for pair in tuples[ti].labels.entries() {
+            label_rows.push((pair.0, pair.1, tuples[ti].labels_first.lookup(pair.0) ?? 0u64))
         }
         label_rows.sort_by { a, b => if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal } }
         let labels: Vec<(str, u64)> = Vec.new<(str, u64)>()
         for lr in label_rows {
-            labels.push((lr.0.clone(), lr.1.to_u64()))
+            labels.push((label_text(lr.0), lr.1.to_u64()))
         }
         // rules most_common
         let rule_rows: Vec<(i64, i64, u64)> = Vec.new<(i64, i64, u64)>()
-        for rp in rules_n.entries() {
-            if rp.0.0 == ep && rp.0.1 == tgt {
-                rule_rows.push((rp.0.2, rp.1, (rules_first.lookup(rp.0) ?? 0u64)))
-            }
+        for pair in tuples[ti].rules.entries() {
+            rule_rows.push((pair.0, pair.1, tuples[ti].rules_first.lookup(pair.0) ?? 0u64))
         }
         rule_rows.sort_by { a, b =>
             if a.1 > b.1 { std.Ordering.Less } else if a.1 < b.1 { std.Ordering.Greater } else {
@@ -3522,19 +3636,12 @@ pub fn hotspots_in(ev: fpwb.db.Evidence, threshold: i64) -> Vec<HotspotRow> {
             rules.push((rr.0, rr.1))
         }
         // covered_by: sorted custom rules on this endpoint
-        let covered_by: Vec<i64> = Vec.new<i64>()
-        for cv in covered.items_view() {
-            if cv.0 == ep {
-                covered_by.push(cv.1)
-            }
-        }
+        let covered_by: Vec<i64> = covered.lookup(ep) ?? Vec.new<i64>()
         covered_by.sort()
         // top values (3)
-        let value_rows: Vec<(str, i64, u64)> = Vec.new<(str, i64, u64)>()
-        for vp in values_n.entries() {
-            if vp.0.0 == ep && vp.0.1 == tgt {
-                value_rows.push((vp.0.2.clone(), vp.1, (values_first.lookup(vp.0) ?? 0u64)))
-            }
+        let value_rows: Vec<(u64, i64, u64)> = Vec.new<(u64, i64, u64)>()
+        for pair in tuples[ti].values.entries() {
+            value_rows.push((pair.0, pair.1, tuples[ti].values_first.lookup(pair.0) ?? 0u64))
         }
         value_rows.sort_by { a, b =>
             if a.1 > b.1 { std.Ordering.Less } else if a.1 < b.1 { std.Ordering.Greater } else {
@@ -3547,26 +3654,25 @@ pub fn hotspots_in(ev: fpwb.db.Evidence, threshold: i64) -> Vec<HotspotRow> {
             if vi >= vlim {
                 break
             }
-            top_values.push((value_rows[vi].0.clone(), value_rows[vi].1))
+            top_values.push((val_text[value_rows[vi].0].clone(), value_rows[vi].1))
             continue(vi + 1u64)
         }
-        let n_alerts: i64 = pair.1
-        let mass: i64 = mass_n.lookup(key) ?? 0
+        let n_unrev: u64 = (tuples[ti].labels.lookup(0u64) ?? 0).to_u64()
         let n_unrev_i: i64 = n_unrev.to_i64()
         let row = HotspotRow {
-            uri: ep,
-            target: tgt,
-            alerts: n_alerts.to_u64(),
-            mass: mass,
-            mass_fp: (mass_fp_n.lookup(key) ?? 0),
-            reqs: (reqs_of_len(reqs_of, ep, tgt)),
+            uri: ep_text[ep].clone(),
+            target: tgt_text[tgt].clone(),
+            alerts: tuples[ti].alerts.to_u64(),
+            mass: tuples[ti].mass,
+            mass_fp: tuples[ti].mass_fp,
+            reqs: tuples[ti].reqs.len(),
             blocked: blocked,
             blocked_unrev: blocked_unrev,
             n_unrev: n_unrev,
             full: n_unrev == 0u64,
             blocked_tp: n_unrev == 0u64 && blocked_tp_hit,
             open_elsewhere: elsewhere.len(),
-            open_elsewhere_uid: if elsewhere.len() > 0u64 { .Some(elsewhere[0].clone()) } else { .None },
+            open_elsewhere_uid: if elsewhere.len() > 0u64 { .Some(uid_text[elsewhere[0]].clone()) } else { .None },
             rules: rules,
             labels: labels,
             covered_by: covered_by,
@@ -3574,7 +3680,7 @@ pub fn hotspots_in(ev: fpwb.db.Evidence, threshold: i64) -> Vec<HotspotRow> {
         }
         // blind spots first, then unreviewed mass (heaviest first), then ok
         out.push((0 - blocked_unrev.to_i64(), if n_unrev_i > 0 { 0 } else { 1 },
-            0 - mass, 0 - n_alerts, (tuple_first.lookup(key) ?? 0u64), row))
+            0 - tuples[ti].mass, 0 - tuples[ti].alerts, tuples[ti].first, row))
     }
     out.sort_by { a, b =>
         if a.0 < b.0 {
@@ -3599,17 +3705,6 @@ pub fn hotspots_in(ev: fpwb.db.Evidence, threshold: i64) -> Vec<HotspotRow> {
         rows.push(e.5.clone())
     }
     rows
-}
-
-/// Distinct requests of one (endpoint, target) tuple in the flat set.
-priv fn reqs_of_len(reqs_of: Set<(str, str, str)>, ep: str, tgt: str) -> u64 {
-    let n: u64 = 0
-    for gu in reqs_of.items_view() {
-        if gu.0 == ep && gu.1 == tgt {
-            n += 1u64
-        }
-    }
-    n
 }
 
 /// One endpoint row of a custom rule's coverage: the custom rule's
