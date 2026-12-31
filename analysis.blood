@@ -2742,150 +2742,186 @@ pub struct PivotResult {
 /// URI groups collapse to the endpoint pattern (ids/query stripped).
 pub fn pivot(pid: i64, dimension: str, q: Option<str>, threshold: i64) -> PivotResult
 needs { sql.Db } fails { sql.Error } {
-    let scores: Map<str, i64> = Map.new<str, i64>()
-    for r in fpwb.db.requests_iter(pid)? {
-        scores.insert(r.unique_id.clone(), (r.score_in ?? 0))
+    pivot_in(fpwb.db.evidence(pid)?, dimension, q, threshold)
+}
+
+/// One pivot group, as the fold accumulates it.
+priv struct PivotAcc {
+    /// the group key's index
+    key: u64
+    n: i64
+    mass: i64
+    mass_fp: i64
+    /// request indexes the group fired on
+    uids: Set<u64>
+    /// of those, the requests blocked at the threshold
+    blocked: u64
+    /// label index -> alerts; label index -> first position
+    labels: Map<u64, i64>
+    labels_first: Map<u64, u64>
+    /// rule -> alerts; rule -> first position
+    rules: Map<i64, i64>
+    rules_first: Map<i64, u64>
+    /// first-seen sample request indexes, capped at SAMPLE_REQUESTS
+    samples: Vec<u64>
+}
+
+/// `pivot` over evidence the page has loaded.
+///
+/// One pass over the CRS alerts indexes each request, group key and
+/// label the first time it is seen and keeps each group's counters with
+/// space reserved per group; the rows are read straight off them. (The
+/// first version kept collections keyed by strings and tuples of
+/// strings, and every row rescanned them for its own requests, labels
+/// and rules.)
+pub fn pivot_in(ev: fpwb.db.Evidence, dimension: str, q: Option<str>, threshold: i64) -> PivotResult {
+    // each request's incoming score, by request index
+    let uid_index: Map<str, u64> = Map.new<str, u64>()
+    let uid_text: Vec<str> = Vec.new<str>()
+    let score_of: Vec<i64> = Vec.new<i64>()
+    for r in ev.requests {
+        let u: u64 = intern(mut uid_index, mut uid_text, r.unique_id)
+        if u >= score_of.len() {
+            score_of.push(r.score_in ?? 0)
+        }
     }
-    let n_counts: Map<str, i64> = Map.new<str, i64>()
-    let mass_counts: Map<str, i64> = Map.new<str, i64>()
-    let mass_fp_counts: Map<str, i64> = Map.new<str, i64>()
-    let first_seen: Map<str, u64> = Map.new<str, u64>()
-    let group_uids: Set<(str, str)> = Set.new<(str, str)>()
-    let reqs_counts: Map<str, i64> = Map.new<str, i64>()
-    let samples: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
-    let labels: Map<(str, str), i64> = Map.new<(str, str), i64>()
-    let label_first: Map<(str, str), u64> = Map.new<(str, str), u64>()
-    let rules: Map<(str, i64), i64> = Map.new<(str, i64), i64>()
-    let rule_first: Map<(str, i64), u64> = Map.new<(str, i64), u64>()
-    let all_reqs: Set<str> = Set.new<str>()
-    let alerts = fpwb.db.alerts_iter(pid, .None, true)?
-    for i in 0..alerts.len() {
-        let a: fpwb.db.Alert = alerts[i]
-        if !pivot_matches(a, q.clone()) {
+    let key_index: Map<str, u64> = Map.new<str, u64>()
+    let key_text: Vec<str> = Vec.new<str>()
+    let lab_index: Map<str, u64> = Map.new<str, u64>()
+    let lab_text: Vec<str> = Vec.new<str>()
+    // group key index -> group, the groups in first-seen order
+    let slot_of: Map<u64, u64> = Map.new<u64, u64>()
+    let groups: Vec<PivotAcc> = Vec.new<PivotAcc>()
+    let all_uids: Set<u64> = Set.new<u64>()
+    let total_alerts: u64 = 0
+    let total_mass: i64 = 0
+    for i in 0..ev.alerts.len() {
+        let a: fpwb.db.Alert = ev.alerts[i]
+        if fpwb.parsers.is_custom_rule(a.rule_id) {
             continue
         }
-        let uid: str = a.unique_id.clone()
-        let _ = all_reqs.insert(uid.clone())
-        let key: str = pivot_key(dimension, a)
-        if !n_counts.contains(key) {
-            first_seen.insert(key.clone(), i)
+        if !pivot_matches(a, q) {
+            continue
         }
-        n_counts.insert(key.clone(), ((n_counts.lookup(key) ?? 0) + 1))
-        mass_counts.insert(key.clone(), ((mass_counts.lookup(key) ?? 0) + a.points))
+        let uid: u64 = intern(mut uid_index, mut uid_text, a.unique_id)
+        if uid >= score_of.len() {
+            // an alert on a request the access log never recorded
+            score_of.push(0)
+        }
+        let _ = all_uids.insert(uid)
+        let ki: u64 = intern(mut key_index, mut key_text, pivot_key(dimension, a))
+        let found: Option<u64> = .None
+        if slot_of.get_view(ki) is .Some(sl) {
+            found = .Some(sl.to_owned())
+        }
+        let slot: u64 = match found {
+            .Some(sl) => sl,
+            .None => {
+                let sl: u64 = groups.len()
+                let _ = slot_of.insert(ki, sl)
+                groups.push(PivotAcc {
+                    key: ki,
+                    n: 0,
+                    mass: 0,
+                    mass_fp: 0,
+                    uids: Set.new<u64>(),
+                    blocked: 0,
+                    labels: Map.new<u64, i64>(),
+                    labels_first: Map.new<u64, u64>(),
+                    rules: Map.new<i64, i64>(),
+                    rules_first: Map.new<i64, u64>(),
+                    samples: Vec.new<u64>(),
+                })
+                sl
+            },
+        }
+        groups[slot].n += 1
+        groups[slot].mass += a.points
         if a.label == .Some(FP) {
-            mass_fp_counts.insert(key.clone(), ((mass_fp_counts.lookup(key) ?? 0) + a.points))
+            groups[slot].mass_fp += a.points
         }
-        if group_uids.insert((key.clone(), uid.clone())) {
-            reqs_counts.insert(key.clone(), ((reqs_counts.lookup(key) ?? 0) + 1))
-            // sample requests in first-seen order — a stable, representative
-            // slice the analyst can jump into without re-filtering
-            let s: Vec<str> = samples.lookup(key) ?? Vec.new<str>()
-            if s.len() < SAMPLE_REQUESTS {
-                s.push(uid.clone())
-                samples.insert(key.clone(), s)
+        if groups[slot].uids.insert(uid) {
+            if score_of[uid] >= threshold {
+                groups[slot].blocked += 1u64
+            }
+            // sample requests in first-seen order — a stable,
+            // representative slice the analyst can jump into without
+            // re-filtering
+            if groups[slot].samples.len() < SAMPLE_REQUESTS {
+                groups[slot].samples.push(uid)
             }
         }
-        let lab: str = label_of(a)
-        let lk: (str, str) = (key.clone(), lab.clone())
-        if !labels.contains(lk) {
-            label_first.insert(lk.clone(), i)
+        let lab: u64 = intern(mut lab_index, mut lab_text, label_text(label_class(a)))
+        count_label(mut groups[slot].labels, mut groups[slot].labels_first, lab, i)
+        if !groups[slot].rules.contains(a.rule_id) {
+            let _ = groups[slot].rules_first.insert(a.rule_id, i)
         }
-        labels.insert(lk.clone(), ((labels.lookup(lk) ?? 0) + 1))
-        let rk: (str, i64) = (key.clone(), a.rule_id)
-        if !rules.contains(rk) {
-            rule_first.insert(rk.clone(), i)
-        }
-        rules.insert(rk.clone(), ((rules.lookup(rk) ?? 0) + 1))
+        let n_rule: i64 = groups[slot].rules.lookup(a.rule_id) ?? 0
+        let _ = groups[slot].rules.insert(a.rule_id, n_rule + 1)
+        total_alerts += 1u64
+        total_mass += a.points
     }
-    // assemble rows, sorted by (-mass, -n); ties keep first-seen order
-    let order: Vec<(i64, i64, u64, str)> = Vec.new<(i64, i64, u64, str)>()
-    for pair in n_counts.entries() {
-        let key: str = pair.0.clone()
-        let mass: i64 = mass_counts.lookup(key) ?? 0
-        order.push((0 - mass, 0 - pair.1, (first_seen.lookup(key) ?? 0u64), key))
+    // rows by (-mass, -n); ties keep the groups' first-seen order
+    let order: Vec<(u64, i64, i64)> = Vec.new<(u64, i64, i64)>()
+    for slot in 0..groups.len() {
+        order.push((slot, 0 - groups[slot].mass, 0 - groups[slot].n))
     }
     order.sort_by { a, b =>
-        if a.0 < b.0 {
+        if a.1 < b.1 {
             std.Ordering.Less
         } else {
-            if a.0 > b.0 {
+            if a.1 > b.1 {
                 std.Ordering.Greater
             } else {
-                if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal }
+                if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
             }
         }
     }
     let rows: Vec<PivotRow> = Vec.new<PivotRow>()
-    let total_alerts: u64 = 0
-    let total_mass: i64 = 0
-    for oi in 0..order.len() {
-        let e = order[oi]
-        let key: str = e.3.clone()
-        let blocked: u64 = 0
-        for gu in group_uids.items_view() {
-            if gu.0 == key {
-                if ((scores.lookup(gu.1) ?? 0) >= threshold) {
-                    blocked += 1u64
-                }
-            }
+    for o in order {
+        let slot: u64 = o.0
+        // labels in the order they were first met in the group
+        let label_order: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+        for pair in groups[slot].labels.entries() {
+            label_order.push((pair.0, (groups[slot].labels_first.lookup(pair.0) ?? 0u64)))
         }
-        let label_rows: Vec<(str, i64, u64)> = Vec.new<(str, i64, u64)>()
-        for lp in labels.entries() {
-            if lp.0.0 == key {
-                label_rows.push((lp.0.1.clone(), lp.1, (label_first.lookup(lp.0) ?? 0u64)))
-            }
-        }
-        label_rows.sort_by { a, b => if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal } }
+        label_order.sort_by { a, b => if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal } }
         let label_counts: Vec<(str, u64)> = Vec.new<(str, u64)>()
-        for lr in label_rows {
-            label_counts.push((lr.0.clone(), lr.1.to_u64()))
+        for lo in label_order {
+            label_counts.push((lab_text[lo.0].clone(), (groups[slot].labels.lookup(lo.0) ?? 0i64).to_u64()))
         }
+        // rules, most common first
         let rule_rows: Vec<(i64, i64, u64)> = Vec.new<(i64, i64, u64)>()
-        for rp in rules.entries() {
-            if rp.0.0 == key {
-                rule_rows.push((rp.0.1, rp.1, (rule_first.lookup(rp.0) ?? 0u64)))
-            }
+        for pair in groups[slot].rules.entries() {
+            rule_rows.push((pair.0, pair.1, (groups[slot].rules_first.lookup(pair.0) ?? 0u64)))
         }
-        rule_rows.sort_by { a, b =>
-            if a.1 > b.1 {
-                std.Ordering.Less
-            } else {
-                if a.1 < b.1 {
-                    std.Ordering.Greater
-                } else {
-                    if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
-                }
-            }
-        }
+        sort_rules(mut rule_rows)
         let rule_counts: Vec<(i64, i64)> = Vec.new<(i64, i64)>()
         for rr in rule_rows {
             rule_counts.push((rr.0, rr.1))
         }
-        let sample_list: Vec<str> = samples.lookup(key) ?? Vec.new<str>()
-        let sample: str = if sample_list.len() > 0u64 {
-            sample_list[0].clone()
+        let samples: Vec<str> = sample_uids(uid_text, groups[slot].samples)
+        let sample: str = if samples.len() > 0u64 {
+            samples[0].clone()
         } else {
             ""
         }
-        let n: i64 = n_counts.lookup(key) ?? 0
-        total_alerts += n.to_u64()
-        total_mass += (mass_counts.lookup(key) ?? 0)
         rows.push(PivotRow {
-            key: key,
-            n: n.to_u64(),
-            mass: (mass_counts.lookup(key) ?? 0),
-            mass_fp: (mass_fp_counts.lookup(key) ?? 0),
-            reqs: (reqs_counts.lookup(key) ?? 0).to_u64(),
-            blocked: blocked,
+            key: key_text[groups[slot].key].clone(),
+            n: groups[slot].n.to_u64(),
+            mass: groups[slot].mass,
+            mass_fp: groups[slot].mass_fp,
+            reqs: groups[slot].uids.len(),
+            blocked: groups[slot].blocked,
             labels: label_counts,
             rules: rule_counts,
             sample: sample,
-            samples: sample_list,
+            samples: samples,
         })
     }
     let blocked_total: u64 = 0
-    for uid in all_reqs.items_view() {
-        if ((scores.lookup(uid) ?? 0) >= threshold) {
+    for uid in all_uids.items_view() {
+        if score_of[uid] >= threshold {
             blocked_total += 1u64
         }
     }
@@ -2893,7 +2929,7 @@ needs { sql.Db } fails { sql.Error } {
         rows: rows,
         alerts: total_alerts,
         mass: total_mass,
-        requests: all_reqs.len(),
+        requests: all_uids.len(),
         blocked: blocked_total,
     }
 }

@@ -1429,3 +1429,76 @@ test "the cluster scan allocates only for new keys" {
         assert allocs < 300_000u64
     }
 }
+
+// --------------------------------------------------------------- pivot: pins
+//
+// The pivot view is restructured for speed (the same method as the
+// cluster tables): every text is indexed once and each group keeps its
+// own counters, instead of every row rescanning flat collections keyed
+// by strings. The whole result of every dimension is pinned as one
+// hash, unfiltered and filtered.
+
+/// Every field of a pivot result, as one text.
+fn pivot_digest(p: PivotResult) -> str {
+    let out: str = std.text.with_capacity(4096)
+    out.push("${p.alerts}|${p.mass}|${p.requests}|${p.blocked}|")
+    for r in p.rows {
+        out.push("\nR${r.key}|${r.n}|${r.mass}|${r.mass_fp}|${r.reqs}|${r.blocked}|${r.sample}|")
+        for l in r.labels {
+            out.push("${l.0}:${l.1},")
+        }
+        out.push("|")
+        for x in r.rules {
+            out.push("${x.0}:${x.1},")
+        }
+        out.push("|")
+        for s in r.samples {
+            out.push("${s},")
+        }
+    }
+    out
+}
+
+/// The hash of every dimension's pivot result.
+fn pivot_hashes(pid: i64, q: Option<str>, threshold: i64) -> Vec<u64> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<u64> = Vec.new<u64>()
+    for d in pivot_dimensions() {
+        out.push(fnv1a(pivot_digest(pivot(pid, d.0, q, threshold)?)))
+    }
+    out
+}
+
+@timeout(ms: 180000)
+test "every pivot dimension matches the reference hashes" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let all: Vec<u64> = pivot_hashes(pid, .None, 5)?
+        let filtered: Vec<u64> = pivot_hashes(pid, .Some("union"), 5)?
+        assert all.len() == 10u64
+        assert filtered.len() == 10u64
+        // the hashes of the demo's pivots as the first port computed them
+        assert all == [6186848508484885915, 6649427336821585227, 6369146259025165632, 8267436414726422317, 17710036715999668013, 17572862755205544826, 2305044409174406878, 8610425994169500277, 8952940812730517485, 14051982910135373829]
+        assert filtered == [4466344773507008791, 7622407716326865806, 1819063927185902781, 13982405216716676468, 11308250629389810947, 10445531061640849378, 8305293693938078568, 2150685256077792428, 152112127609768020, 9058347759038249091]
+    }
+}
+
+// The pivot fold allocates for what it keeps — a group, a request or a
+// label seen for the first time — and not several copies of each text
+// per alert. The budget is heap allocations for the unfiltered pivot by
+// target over the demo's evidence, already loaded.
+
+@timeout(ms: 180000)
+test "the pivot fold allocates only for new keys" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let ev = fpwb.db.evidence(pid)?
+        let warm = pivot_in(ev, "target", .None, 5)
+        assert warm.rows.len() > 0u64
+        let allocs0: u64 = std.perf.heap_allocs()
+        let p = pivot_in(ev, "target", .None, 5)
+        let allocs: u64 = std.perf.heap_allocs() - allocs0
+        let _ = dbg(allocs)
+        assert p.rows.len() == warm.rows.len()
+        assert allocs < 60_000u64
+    }
+}
