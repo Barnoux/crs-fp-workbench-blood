@@ -16,8 +16,16 @@ signatures, and `blood guide list` for all topics.
   twin) time the analysis pages against a running server.
 
 Layout: one file per module (`db`, `parsers`, `analysis`, `kb`,
-`seclang`, `condition_eval`, `web`, `main`), each declaring its
-`namespace fpwb.*`; tests are the sibling `*_tests.blood` files.
+`seclang`, `condition_eval`, `main`), each declaring its
+`namespace fpwb.*`. The web module is split by page family into files
+that share the namespace `fpwb.web`: `web` (shell, routes, forms, the
+app), `web_worklist` (worklist, overview), `web_request` (one request's
+evidence and labeling), `web_cluster` (clusters, project-scoped
+labeling), `web_explore` (correlate, explore), `web_judgments`
+(judgments, candidates, export, sandbox). Files in one namespace call
+each other's private functions, so they need no `pub` to work together;
+put a new page in the file of its family. Tests are the sibling
+`*_tests.blood` files.
 `docs/decisions.md` is the behavioral decision record — every
 deliberate rule and every divergence from the original Python workbench
 (https://github.com/bbarn/crs-fp-workbench, the parity oracle this

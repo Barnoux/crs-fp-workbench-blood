@@ -1,0 +1,1178 @@
+/// The workbench pages: the worklist in its two lenses, and the overview.
+///
+/// A sibling of web.blood: files in one namespace call each other's
+/// private functions, so the pages below use the shell's helpers as before.
+namespace fpwb.web
+
+// ------------------------------------------------------------- worklist
+
+/// The alert icon (mirrors app/templates/_icons.html so the markup
+/// matches the Python oracle).
+fn icon_alert(mut c: html.Buffer) {
+    c.raw_trusted("<svg class=\"ic\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"m21.73 18-8-14a2 2 2 0 0 0-3.46 0l-8 14A2 2 0 0 0 4 20h16a2 2 0 0 0 1.73-2Z\"/><path d=\"M12 9v4\"/><path d=\"M12 17h.01\"/></svg>")
+}
+
+/// A glossary tooltip term (mirrors app/templates/_glossary.html).
+fn push_term(mut c: html.Buffer, key: str) {
+    let def: str = if key == "mass" {
+        "the total points of the alerts — each alert adds its points to its request's anomaly score"
+    } else {
+        if key == "blind spot" {
+            "blocked by the WAF, but nobody has judged why yet"
+        } else {
+            if key == "tuning candidate" {
+                "a rule carrying confirmed false-positive mass — worth scoping an exclusion"
+            } else {
+                if key == "threshold" {
+                    "the anomaly score at which the WAF blocks a request"
+                } else {
+                    if key == "residual detection" {
+                        "the other rules that still fire on the same traffic after an exclusion — the safety net that stays armed"
+                    } else {
+                        if key == "sub-split" {
+                            "one endpoint × one parameter — the narrowest place a judgment applies"
+                        } else {
+                            ""
+                        }
+                    }
+                }
+            }
+        }
+    }
+    c.raw_trusted("<dfn class=\"term\" tabindex=\"0\">")
+    c.text(key)
+    c.raw_trusted("<span class=\"term-def\">")
+    c.text(def)
+    c.raw_trusted("</span></dfn>")
+}
+
+/// By-rule worklist order: rules with unreviewed alerts first
+/// (heaviest unreviewed mass — the owed judgment), then confirmed-FP
+/// rules (tuning candidates), then the fully judged rest.
+fn worklist_rank_key(c: fpwb.analysis.Cluster) -> (i64, i64, i64) {
+    if c.n_unreviewed > 0u64 {
+        return (0, 0 - c.mass_unreviewed, 0 - c.mass)
+    }
+    if c.n_fp > 0u64 {
+        return (1, 0 - c.mass_fp, 0 - c.mass)
+    }
+    (2, 0 - c.mass, 0 - c.n.to_i64())
+}
+
+/// GET /p/{pid} — the project home: one queue answering 'what needs
+/// my judgment next?' — by rule or by endpoint, with the endpoints
+/// lens' status chips as a server-side filter.
+fn handle_worklist(req: http.Request, pid: i64) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    let lens: str = qp(req, "lens")
+    let lens: str = if lens == "" { "rules" } else { lens }
+    if lens != "rules" && lens != "endpoints" {
+        // a mistyped/bookmarked lens falls back to the default queue
+        return http.Response.status(302u16).with_added_header("Location", "/p/${pid}")
+    }
+    let project: Option<fpwb.db.ProjectRow> = fpwb.db.get_project(pid)?
+    if project is .None {
+        return error_page(404u16, "Unknown project ${pid}.",
+            .None, "", "/", "Back to the project list", "error")
+    }
+    let p: fpwb.db.ProjectRow = project ?? fpwb.db.ProjectRow {
+        id: 0, name: "", created_at: "", format: .None }
+    let threshold: i64 = qp_int(req, "threshold", 5)
+    let show: str = qp(req, "show")
+    let verify: fpwb.db.IngestStats = fpwb.db.ingest_stats(pid)?
+    // one load of the evidence serves the summary and the endpoint lens
+    let ev: fpwb.db.Evidence = fpwb.db.evidence(pid)?
+    let summary: fpwb.analysis.WorklistSummary =
+        fpwb.analysis.worklist_summary_in(ev, threshold)
+    let c: html.Buffer = html.Buffer.with_capacity(8192)
+    c.raw_trusted("<h1>Worklist <span class=\"small\">what needs your judgment next</span></h1>")
+    if verify.mismatches > 0 {
+        c.raw_trusted("<div class=\"warn\"><b>Warning:</b> ")
+        c.text(fpwb.analysis.comma_i64(verify.mismatches))
+        c.raw_trusted(" of ")
+        c.text(fpwb.analysis.comma_i64(verify.checked))
+        c.raw_trusted(" requests do not reconstruct from their alerts. Analysis may be unreliable — check the log format (see <a href=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/overview\">Overview</a>).</div>")
+    }
+    c.raw_trusted("<div class=\"grid\">")
+    push_stat(mut c, fpwb.analysis.comma_i64(summary.unreviewed_alerts.to_i64()),
+        "Alerts awaiting judgment",
+        "${fpwb.analysis.comma_i64(summary.unreviewed_mass)} score points")
+    push_stat(mut c, fpwb.analysis.comma_i64(summary.blind_spot_requests.to_i64()),
+        "Blind spots", "blocked at ${threshold}, still unjudged")
+    push_stat(mut c, fpwb.analysis.comma_i64(summary.fp_alerts.to_i64()),
+        "Confirmed clean", "${fpwb.analysis.comma_i64(summary.fp_mass)} pts — tuning candidates")
+    push_stat(mut c, fpwb.analysis.comma_i64(summary.tp_alerts.to_i64()),
+        "True positive", "")
+    c.raw_trusted("</div>")
+    c.raw_trusted("<div class=\"filterbar card\"><span class=\"small\"><b>Lens</b> — the same queue, grouped two ways:</span>")
+    c.raw_trusted("<a class=\"btn")
+    if lens != "rules" {
+        c.raw_trusted(" btn-ghost")
+    }
+    c.raw_trusted("\" href=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("?lens=rules&amp;threshold=${threshold}\">By rule</a>")
+    c.raw_trusted("<a class=\"btn")
+    if lens != "endpoints" {
+        c.raw_trusted(" btn-ghost")
+    }
+    c.raw_trusted("\" href=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("?lens=endpoints&amp;threshold=${threshold}\">By endpoint</a></div>")
+    if lens == "rules" {
+        push_worklist_rules(mut c, pid, threshold)?
+    } else {
+        push_worklist_endpoints(mut c, pid, threshold, show, qp(req, "status"), ev)
+    }
+    let ls: fpwb.analysis.LabelSummary = fpwb.analysis.label_summary(pid)?
+    html_ok("Worklist — ${p.name}", .Some(pid), p.name.clone(), "worklist", .Some(ls), c.to_str())
+}
+
+/// One stat card of the summary grid.
+fn push_stat(mut c: html.Buffer, num: str, lbl: str, sub: str) {
+    c.raw_trusted("<div class=\"stat\"><div class=\"num\">")
+    c.text(num)
+    c.raw_trusted("</div><div class=\"lbl\">")
+    c.text(lbl)
+    c.raw_trusted("</div><div class=\"sub\">")
+    c.text(sub)
+    c.raw_trusted("</div></div>")
+}
+
+/// The rules lens: one cluster per rule, owed judgment first.
+fn push_worklist_rules(mut c: html.Buffer, pid: i64, threshold: i64)
+    needs { sql.Db } fails { sql.Error } {
+    let cs: Vec<fpwb.analysis.Cluster> = fpwb.analysis.clusters(pid)?
+    cs.sort_by { a, b =>
+        let ka: (i64, i64, i64) = worklist_rank_key(a)
+        let kb: (i64, i64, i64) = worklist_rank_key(b)
+        if ka.0 < kb.0 { std.Ordering.Less } else if ka.0 > kb.0 { std.Ordering.Greater } else {
+            if ka.1 < kb.1 { std.Ordering.Less } else if ka.1 > kb.1 { std.Ordering.Greater } else {
+                if ka.2 < kb.2 { std.Ordering.Less } else if ka.2 > kb.2 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    // tuning candidates: rules carrying confirmed-FP mass
+    let ranked: Vec<(i64, fpwb.analysis.Cluster)> = Vec.new<(i64, fpwb.analysis.Cluster)>()
+    for cl in cs {
+        if cl.n_fp > 0u64 {
+            ranked.push((0 - cl.mass_fp, cl.clone()))
+        }
+    }
+    ranked.sort_by { x, y =>
+        if x.0 < y.0 { std.Ordering.Less } else if x.0 > y.0 { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    c.raw_trusted("<h2>By rule <span class=\"small\">one cluster per rule — owed judgment first, then tuning candidates</span></h2>")
+    if ranked.len() > 0u64 {
+        c.raw_trusted("<p class=\"small\"><b>")
+    push_term(mut c, "tuning candidate")
+    c.raw_trusted("s</b> — rules carrying confirmed-false-positive ")
+    push_term(mut c, "mass")
+    c.raw_trusted(": ")
+        let lim: u64 = if ranked.len() < 5u64 { ranked.len() } else { 5u64 }
+        loop (i: u64 = 0) {
+            if i >= lim {
+                break
+            }
+            let e: (i64, fpwb.analysis.Cluster) = ranked[i]
+            c.raw_trusted("<a href=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/cluster/")
+            c.text("${e.1.rule_id}")
+            c.raw_trusted("\"><b>")
+            c.text("${e.1.rule_id}")
+            c.raw_trusted("</b></a> <span class=\"small\">(")
+            c.text(fpwb.analysis.pc(e.1.n_fp.to_i64(), "false-positive alert", .None))
+            c.raw_trusted(", ")
+            c.text(fpwb.analysis.comma_i64(e.1.mass_fp))
+            c.raw_trusted(" pts)")
+            if i + 1u64 < lim {
+                c.raw_trusted(", ")
+            }
+            continue(i + 1u64)
+        }
+        c.raw_trusted(". Open a cluster to hunt its evidence and scope the exclusion as narrowly as possible.</p>")
+    }
+    let total_mass: i64 = {
+        let t: i64 = 0
+        for cl in cs {
+            t += cl.mass
+        }
+        t
+    }
+    c.raw_trusted("<div class=\"table-scroll\"><table><thead><tr><th>Rule</th><th>Message</th><th class=\"num\">PL</th><th>Class</th><th class=\"num\">Alerts</th><th class=\"num\">")
+    push_term(mut c, "mass")
+    c.raw_trusted("</th><th class=\"num\">Mass %</th><th class=\"num\">Requests</th><th class=\"num\">URIs</th><th class=\"num\">Targets</th><th>Judgments (FP / TP / open)</th><th>Why next</th></tr></thead><tbody>")
+    for cl in cs {
+        c.raw_trusted("<tr><td><a href=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/cluster/")
+        c.text("${cl.rule_id}")
+        c.raw_trusted("\"><b>")
+        c.text("${cl.rule_id}")
+        c.raw_trusted("</b></a></td><td><a href=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/cluster/")
+        c.text("${cl.rule_id}")
+        c.raw_trusted("\" title=\"")
+        c.text(cl.msg.clone())
+        c.raw_trusted("\">")
+        c.text(trunc(cl.msg.clone(), 70))
+        c.raw_trusted("</a></td><td class=\"num\">")
+        if cl.pl is .Some(plv) {
+            c.raw_trusted("<span class=\"badge pl\">PL")
+            c.text("${plv}")
+            c.raw_trusted("</span>")
+        }
+        c.raw_trusted("</td><td class=\"mono\">")
+        c.text((cl.attack_class ?? "").clone())
+        c.raw_trusted("</td><td class=\"num\">")
+        c.text(fpwb.analysis.comma_i64(cl.n.to_i64()))
+        c.raw_trusted("</td><td class=\"num\">")
+        c.text(fpwb.analysis.comma_i64(cl.mass))
+        c.raw_trusted("</td><td class=\"num\">")
+        c.text(pct_str(cl.mass, total_mass))
+        c.raw_trusted("%</td><td class=\"num\">")
+        c.text(fpwb.analysis.comma_i64(cl.reqs.to_i64()))
+        c.raw_trusted("</td><td class=\"num\">")
+        c.text(fpwb.analysis.comma_i64(cl.n_uris.to_i64()))
+        c.raw_trusted("</td><td class=\"num\">")
+        c.text(fpwb.analysis.comma_i64(cl.n_targets.to_i64()))
+        c.raw_trusted("</td><td><span class=\"badge l-fp\">")
+        c.text(fpwb.analysis.comma_i64(cl.n_fp.to_i64()))
+        c.raw_trusted("</span>")
+        if cl.n_tp > 0u64 {
+            c.raw_trusted(" <span class=\"badge l-tp\">")
+            c.text(fpwb.analysis.comma_i64(cl.n_tp.to_i64()))
+            c.raw_trusted("</span>")
+        }
+        c.raw_trusted(" <span class=\"badge l-unrev\">")
+        c.text(fpwb.analysis.comma_i64(cl.n_unreviewed.to_i64()))
+        c.raw_trusted("</span></td><td class=\"small\">")
+        if cl.n_unreviewed > 0u64 {
+            c.text(fpwb.analysis.comma_i64(cl.mass_unreviewed))
+            c.raw_trusted(" pts unreviewed — judgment owed")
+        } else {
+            if cl.n_fp > 0u64 {
+                c.text(fpwb.analysis.comma_i64(cl.mass_fp))
+                c.raw_trusted(" pts confirmed FP — tuning candidate")
+            } else {
+                c.raw_trusted("fully judged")
+            }
+        }
+        c.raw_trusted("</td></tr>")
+    }
+    c.raw_trusted("</tbody></table></div>")
+}
+
+/// The endpoints lens: (endpoint, target) tuples, blind spots first,
+/// with the server-side status chips.
+fn push_worklist_endpoints(mut c: html.Buffer, pid: i64, threshold: i64,
+                           show: str, status_in: str, ev: fpwb.db.Evidence) {
+    let all_rows: Vec<fpwb.analysis.HotspotRow> = fpwb.analysis.hotspots_in(ev, threshold)
+    let n_blind: u64 = 0
+    let n_open: u64 = 0
+    let n_done: u64 = 0
+    for r in all_rows {
+        if r.blocked_unrev > 0u64 {
+            n_blind += 1u64
+        }
+        if r.n_unrev > 0u64 {
+            n_open += 1u64
+        } else {
+            n_done += 1u64
+        }
+    }
+    let status: str = if status_in == "blind" || status_in == "open" || status_in == "done" {
+        status_in
+    } else {
+        "all"
+    }
+    let rows: Vec<fpwb.analysis.HotspotRow> = Vec.new<fpwb.analysis.HotspotRow>()
+    for r in all_rows {
+        let keep: bool = if status == "blind" {
+            r.blocked_unrev > 0u64
+        } else {
+            if status == "open" {
+                r.n_unrev > 0u64
+            } else {
+                if status == "done" {
+                    r.n_unrev == 0u64
+                } else {
+                    true
+                }
+            }
+        }
+        if keep {
+            rows.push(r.clone())
+        }
+    }
+    let gaps: Vec<fpwb.analysis.CoverageGap> = fpwb.analysis.coverage_gaps_in(ev)
+    c.raw_trusted("<h2>By endpoint <span class=\"small\">(endpoint, target) tuples by CRS alert mass — blind spots first</span></h2>")
+    for g in gaps {
+        if g.tp_alerts > 0u64 {
+            c.raw_trusted("<div class=\"warn\"><b>")
+            icon_alert(mut c)
+            c.raw_trusted(" Your own rule covers what looks like a real attack.</b> On <span class=\"mono\">")
+            c.text(g.endpoint.clone())
+            c.raw_trusted("</span>, your custom rule fires on requests carrying <b>")
+            c.text(fpwb.analysis.pc(g.tp_alerts.to_i64(), "TP-labeled CRS alert", .None))
+            c.raw_trusted("</b> — if that rule excludes anything, it is a live blind spot. See <a href=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/coverage\">Coverage</a>.</div>")
+        }
+    }
+    if n_blind > 0u64 {
+        c.raw_trusted("<div class=\"warn\"><b>")
+        icon_alert(mut c)
+        c.raw_trusted(" ")
+        c.text(fpwb.analysis.pc(n_blind.to_i64(), "blind-spot tuple", .None))
+        c.raw_trusted("</b> — blocked by the WAF, not yet reviewed. The queue below starts there; each row's first link jumps to its evidence.</div>")
+    }
+    c.raw_trusted("<p class=\"small\">The worklist: tuples whose requests were <b>blocked by the WAF while still unreviewed</b> sort first (")
+    push_term(mut c, "blind spot")
+    c.raw_trusted("s), then tuples with unreviewed ")
+    push_term(mut c, "mass")
+    c.raw_trusted(", heaviest first. A tuple that is <b>fully judged</b> is <b>ok</b> — your judgments already cover it, so it needs no custom-rule coverage and sorts last. <b>Covered</b> means one of your own 900-series rules already fires on that endpoint (see <a href=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("/coverage\">Coverage</a>) — for tuples still generating unjudged mass, coverage is what would silence them in the WAF conf.</p>")
+    c.raw_trusted("<p class=\"small\"><b>Queue:</b> ")
+    push_chip(mut c, pid, "all", "all ${fpwb.analysis.comma_i64(all_rows.len().to_i64())}", status, threshold, show)
+    c.raw_trusted(" · ")
+    push_chip(mut c, pid, "blind", "blind spots ${fpwb.analysis.comma_i64(n_blind.to_i64())}", status, threshold, show)
+    c.raw_trusted(" · ")
+    push_chip(mut c, pid, "open", "needs judgment ${fpwb.analysis.comma_i64(n_open.to_i64())}", status, threshold, show)
+    c.raw_trusted(" · ")
+    push_chip(mut c, pid, "done", "done ${fpwb.analysis.comma_i64(n_done.to_i64())}", status, threshold, show)
+    c.raw_trusted("</p>")
+    c.raw_trusted("<div class=\"card\"><div class=\"table-scroll\"><table><thead><tr><th class=\"num\">#</th><th>What to do</th><th>Endpoint × target</th><th>Matched payload</th><th>Judgment progress</th><th class=\"num\">Traffic</th><th class=\"num\">Mass</th><th>Rules</th><th>Coverage</th></tr></thead><tbody>")
+    let lim: u64 = if show == "all" {
+        rows.len()
+    } else {
+        if rows.len() < 40u64 { rows.len() } else { 40u64 }
+    }
+    loop (i: u64 = 0) {
+        if i >= lim {
+            break
+        }
+        let r: fpwb.analysis.HotspotRow = rows.get_cloned(i) ?? break
+        push_hotspot_row(mut c, pid, i + 1u64, r)
+        continue(i + 1u64)
+    }
+    c.raw_trusted("</tbody></table></div>")
+    if rows.len() > 40u64 && show != "all" {
+        c.raw_trusted("<p class=\"small\">+ ")
+        c.text(fpwb.analysis.comma_i64((rows.len() - 40u64).to_i64()))
+        c.raw_trusted(" lighter tuples not shown — <a href=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("?lens=endpoints&amp;show=all&amp;threshold=${threshold}\">show all ")
+        c.text(fpwb.analysis.comma_i64(rows.len().to_i64()))
+        c.raw_trusted("</a></p>")
+    }
+    c.raw_trusted("</div>")
+}
+
+/// One status chip of the endpoints-lens queue (a server-side
+/// filter link, bold for the active one).
+fn push_chip(mut c: html.Buffer, pid: i64, chip: str, label: str,
+             status: str, threshold: i64, show: str) {
+    let href: str = if chip == "all" {
+        if show == "all" {
+            "/p/${pid}?lens=endpoints&threshold=${threshold}&show=all"
+        } else {
+            "/p/${pid}?lens=endpoints&threshold=${threshold}"
+        }
+    } else {
+        if show == "all" {
+            "/p/${pid}?lens=endpoints&status=${chip}&threshold=${threshold}&show=all"
+        } else {
+            "/p/${pid}?lens=endpoints&status=${chip}&threshold=${threshold}"
+        }
+    }
+    c.raw_trusted("<a href=\"")
+    c.text(href)
+    c.raw_trusted("\">")
+    if status == chip {
+        c.raw_trusted("<b>")
+    }
+    if chip == "blind" {
+        icon_alert(mut c)
+        c.raw_trusted(" ")
+    }
+    c.text(label)
+    if status == chip {
+        c.raw_trusted("</b>")
+    }
+    c.raw_trusted("</a>")
+}
+
+/// One hotspot row of the endpoints lens (the worklist's own
+/// queue): the what-to-do badge, the tuple, its payloads, the
+/// judgment progress bar, traffic, mass, rules, and coverage.
+fn push_hotspot_row(mut c: html.Buffer, pid: i64, idx: u64,
+                    r: fpwb.analysis.HotspotRow) {
+    let first_rule: i64 = if r.rules.len() > 0u64 {
+        (r.rules.get_cloned(0) ?? (0, 0)).0
+    } else {
+        0
+    }
+    let combo: str = "/p/${pid}/cluster/${first_rule}/combo?uri=${r.uri}&amp;target=${r.target}"
+    let nfp: u64 = label_count(r.labels.clone(), "false-positive")
+    let ntp: u64 = label_count(r.labels.clone(), "true-positive")
+    let nun: u64 = label_count(r.labels.clone(), "unreviewed")
+    c.raw_trusted("<tr><td class=\"num small\">")
+    c.text("${idx}")
+    c.raw_trusted("</td><td>")
+    if r.blocked_unrev > 0u64 {
+        c.raw_trusted("<a class=\"badge l-blocked\" href=\"")
+        c.text(combo)
+        c.raw_trusted("\" title=\"Blocked by the WAF with unreviewed CRS alerts — review the evidence in the drill-down\">review ")
+        c.text(fpwb.analysis.comma_i64(r.blocked_unrev.to_i64()))
+        c.raw_trusted(" blocked</a>")
+    } else {
+        if r.n_unrev > 0u64 {
+            c.raw_trusted("<a class=\"badge l-unrev\" href=\"")
+            c.text(combo)
+            c.raw_trusted("\" title=\"")
+            c.text(fpwb.analysis.pc(r.n_unrev.to_i64(), "alert", .None))
+            c.raw_trusted(" not yet judged — the drill-down is where the labeling lives\">judge ")
+            c.text(fpwb.analysis.comma_i64(r.n_unrev.to_i64()))
+            c.raw_trusted(" open</a>")
+        } else {
+            if r.blocked_tp {
+                c.raw_trusted("<span class=\"badge v-green\" title=\"Blocked and judged true-positive — the WAF stopped a real attack, normal behavior\">WAF stopped real attacks — done</span>")
+            } else {
+                c.raw_trusted("<span class=\"badge v-green\" title=\"Fully judged — your judgments already carry it\">done</span>")
+            }
+        }
+    }
+    c.raw_trusted("</td><td class=\"mono\"><a href=\"")
+    c.text(combo)
+    c.raw_trusted("\" data-pv-kind=\"uri\" data-pv-value=\"")
+    c.text(r.uri.clone())
+    c.raw_trusted("\" data-pv-href=\"")
+    c.text(combo)
+    c.raw_trusted("\" data-pv-label=\"Drill into this combo\" title=\"Click for the pivot menu (correlate this endpoint)\">")
+    c.text(r.uri.clone())
+    c.raw_trusted("</a><br>")
+    if r.target.is_empty() {
+        c.raw_trusted("<span class=\"small\"><i>(no variable)</i></span>")
+    } else {
+        c.raw_trusted("<span class=\"small\">")
+        c.text(r.target.clone())
+        c.raw_trusted("</span>")
+    }
+    c.raw_trusted("</td><td class=\"mono small\">")
+    if r.top_values.len() == 0u64 {
+        c.raw_trusted("<i>no payload captured</i>")
+    } else {
+        loop (i: u64 = 0) {
+            if i >= r.top_values.len() {
+                break
+            }
+            let v: str = r.top_values[i].0.clone()
+            let n: i64 = r.top_values[i].1
+            if i > 0u64 {
+                c.raw_trusted("<br>")
+            }
+            c.raw_trusted("<span data-pv-kind=\"value\" data-pv-value=\"")
+            c.text(v)
+            c.raw_trusted("\" title=\"Click for the pivot menu (explore / correlate / copy this payload)\">")
+            c.text(trunc(v, 60))
+            if v.len() > 60u64 {
+                c.raw_trusted("…")
+            }
+            c.raw_trusted(" <span class=\"badge cls\">×")
+            c.text("${n}")
+            c.raw_trusted("</span></span>")
+            continue(i + 1u64)
+        }
+    }
+    c.raw_trusted("</td><td>")
+    let total: i64 = if r.alerts > 0u64 { r.alerts.to_i64() } else { 1 }
+    c.raw_trusted("<div class=\"jp\" role=\"img\" aria-label=\"")
+    c.text(fpwb.analysis.comma_i64(r.alerts.to_i64()))
+    c.raw_trusted(" alerts: ")
+    c.text(fpwb.analysis.comma_i64(nfp.to_i64()))
+    c.raw_trusted(" false positive, ")
+    c.text(fpwb.analysis.comma_i64(ntp.to_i64()))
+    c.raw_trusted(" true positive, ")
+    c.text(fpwb.analysis.comma_i64(nun.to_i64()))
+    c.raw_trusted(" open\" title=\"")
+    c.text(fpwb.analysis.comma_i64(r.alerts.to_i64()))
+    c.raw_trusted(" alerts · FP ")
+    c.text(fpwb.analysis.comma_i64(nfp.to_i64()))
+    c.raw_trusted(" · TP ")
+    c.text(fpwb.analysis.comma_i64(ntp.to_i64()))
+    c.raw_trusted(" · open ")
+    c.text(fpwb.analysis.comma_i64(nun.to_i64()))
+    c.raw_trusted("\"><span class=\"jp-seg jp-fp\" style=\"width: ${pct_str(nfp.to_i64(), total)}%\"></span><span class=\"jp-seg jp-tp\" style=\"width: ${pct_str(ntp.to_i64(), total)}%\"></span><span class=\"jp-seg jp-open\" style=\"width: ${pct_str(nun.to_i64(), total)}%\"></span></div>")
+    c.raw_trusted("<span class=\"small\">")
+    if nfp > 0u64 {
+        c.raw_trusted("FP ")
+        c.text(fpwb.analysis.comma_i64(nfp.to_i64()))
+    }
+    if ntp > 0u64 {
+        if nfp > 0u64 {
+            c.raw_trusted(" · ")
+        }
+        c.raw_trusted("TP ")
+        c.text(fpwb.analysis.comma_i64(ntp.to_i64()))
+    }
+    if nun > 0u64 {
+        if nfp > 0u64 || ntp > 0u64 {
+            c.raw_trusted(" · ")
+        }
+        c.raw_trusted("open ")
+        c.text(fpwb.analysis.comma_i64(nun.to_i64()))
+    }
+    c.raw_trusted("</span></td><td class=\"num small\">")
+    c.text(fpwb.analysis.comma_i64(r.reqs.to_i64()))
+    c.raw_trusted(" reqs<br>")
+    if r.blocked > 0u64 {
+        if r.blocked_unrev > 0u64 {
+            c.raw_trusted("<span class=\"badge l-blocked\">")
+            c.text(fpwb.analysis.comma_i64(r.blocked.to_i64()))
+            c.raw_trusted(" blk (")
+            c.text(fpwb.analysis.comma_i64(r.blocked_unrev.to_i64()))
+            c.raw_trusted(" unrev)</span>")
+        } else {
+            c.text(fpwb.analysis.comma_i64(r.blocked.to_i64()))
+            c.raw_trusted(" blocked")
+        }
+    } else {
+        c.raw_trusted("0 blocked")
+    }
+    c.raw_trusted("</td><td class=\"num\">")
+    c.text(fpwb.analysis.comma_i64(r.mass))
+    c.raw_trusted("</td><td class=\"small\">")
+    let rlim: u64 = if r.rules.len() < 6u64 { r.rules.len() } else { 6u64 }
+    loop (i: u64 = 0) {
+        if i >= rlim {
+            break
+        }
+        let rid: i64 = r.rules[i].0
+        let n: i64 = r.rules[i].1
+        if i > 0u64 {
+            c.raw_trusted(", ")
+        }
+        c.raw_trusted("<a href=\"/p/")
+        c.text("${pid}")
+        c.raw_trusted("/cluster/")
+        c.text("${rid}")
+        c.raw_trusted("\">")
+        c.text("${rid}")
+        c.raw_trusted("</a>")
+        if n > 1 {
+            c.raw_trusted(" <span class=\"badge pl\">×")
+            c.text("${n}")
+            c.raw_trusted("</span>")
+        }
+        continue(i + 1u64)
+    }
+    if r.rules.len() > 6u64 {
+        c.raw_trusted(" +")
+        c.text("${r.rules.len() - 6u64}")
+        c.raw_trusted(" more")
+    }
+    c.raw_trusted("</td><td>")
+    if r.covered_by.len() > 0u64 {
+        c.raw_trusted("<span class=\"badge v-green\" title=\"Your rules ")
+        let joined: str = {
+            let parts: Vec<str> = Vec.new<str>()
+            for rid in r.covered_by {
+                parts.push("${rid}")
+            }
+            std.text.join(parts, ", ")
+        }
+        c.text(joined)
+        c.raw_trusted(" fire on this endpoint\">covered: ")
+        c.text(joined)
+        c.raw_trusted("</span>")
+    } else {
+        if r.full {
+            c.raw_trusted("<span class=\"small\" title=\"Fully judged already — coverage not needed\">—</span>")
+        } else {
+            c.raw_trusted("<span class=\"badge v-red\" title=\"No custom rule fires on this endpoint — new tuning would start here\">not covered</span>")
+        }
+    }
+    c.raw_trusted("</td></tr>")
+}
+
+/// The overview chart script: the opening IIFE through the cfg comment
+/// (the cfg line itself is computed per request — see handle_overview).
+/// Verbatim from the Python oracle's overview.html, autoescaped-free.
+fn overview_js_head() -> str {
+    r#"<script>
+// This script re-runs on every live-filter swap (htmx re-executes swapped
+// scripts as fresh <script> elements in GLOBAL scope). Script-level const
+// lives in the global lexical environment, so an unwrapped re-run would
+// throw "Identifier 'cfg' has already been declared" and the new canvas
+// would never draw — the chart went blank after the first slider/filter
+// change. The IIFE gives every execution its own scope; the page-lifetime
+// theme listener is guarded below, and window.fpwbDrawDistChart always
+// points at the latest closure.
+(function () {
+'use strict';
+// numbers-only insertions: the autoescaped script stays valid JS"#
+}
+
+/// The overview chart script after the cfg line, through </script> —
+/// verbatim from the Python oracle's overview.html.
+fn overview_js_tail() -> str {
+    r#"// cumulative request counts per score — the tooltip mirrors the table's Sum %
+let run = 0; const cum = {};
+for (const [s, n] of cfg.freq) { run += n; cum[s] = run; }
+
+// every color comes from the CSS custom properties, so the chart follows
+// the browser theme at render time AND on live theme switches (redraw)
+function palette() {
+  const cs = getComputedStyle(document.documentElement);
+  return {
+    blocked: cs.getPropertyValue('--chart-blocked').trim() || 'rgba(220, 38, 38, 0.85)',
+    band:    cs.getPropertyValue('--chart-blocked-band').trim() || 'rgba(220, 38, 38, 0.06)',
+    // 12px canvas text needs 4.5:1 — the badge ink red clears it on the
+    // card in both themes; the .85 line color does not
+    labelInk: cs.getPropertyValue('--ink-red').trim() || '#b91c1c',
+    card:    cs.getPropertyValue('--card').trim() || '#ffffff',
+    muted:   cs.getPropertyValue('--muted').trim() || '#5f6e80',
+    line:    cs.getPropertyValue('--line').trim() || '#dbe2ea',
+  };
+}
+
+// The analyst's verdicts stack inside each score bar: where the confirmed
+// clean traffic ends and the judged attacks begin is the threshold's whole
+// question — the chart now answers it per score. Series colors reuse the
+// app's badge hues (green FP, red TP, yellow partial); unreviewed and
+// no-alert traffic stay grey. `key` is the Explore label-filter value, so
+// a click drills into exactly those requests.
+const VERDICT_SERIES = [
+  { key: 'false-positive', label: 'confirmed clean (FP)', css: '--green',
+    border: '--ink-green' },
+  { key: 'true-positive',  label: 'true positives',       css: '--red',
+    border: '--ink-red', hatch: true },
+  { key: 'partial',        label: 'partial',              css: '--yellow',
+    border: '--ink-yellow' },
+  { key: 'unreviewed',     label: 'unreviewed',          css: '--chart-unrev',
+    border: '--line-input' },
+  { key: 'no-alerts',      label: 'no-alert requests',    css: '--chart-noalerts',
+    border: '--line-input' },
+];
+function seriesColor(s) {
+  const cs = getComputedStyle(document.documentElement);
+  return cs.getPropertyValue(s.css).trim() || s.key;
+}
+// Every segment is outlined (never color alone): the outline carries the
+// bar's shape and the split between stacked verdicts even where a fill is
+// faint (no-alert requests at .22 alpha) or hues collapse for color-blind
+// analysts. Outline inks are the badge inks — they clear 4.5:1 on the card.
+function seriesBorderColor(s) {
+  const cs = getComputedStyle(document.documentElement);
+  return cs.getPropertyValue(s.border).trim() || seriesColor(s);
+}
+// True-positive segments additionally carry a diagonal hatch in the card
+// color: deuteranopia collapses red and green (the exact split this chart
+// exists to show), the hatch stays readable for every vision type.
+function hatchTile(fill, stripe) {
+  const dpr = window.devicePixelRatio || 1;
+  const c = document.createElement('canvas');
+  c.width = c.height = 8 * dpr;
+  const g = c.getContext('2d');
+  g.scale(dpr, dpr);
+  g.fillStyle = fill; g.fillRect(0, 0, 8, 8);
+  g.strokeStyle = stripe; g.lineWidth = 1.6;
+  g.beginPath();
+  g.moveTo(-2, 2); g.lineTo(2, -2);   // seamless 45° tile
+  g.moveTo(0, 8); g.lineTo(8, 0);
+  g.moveTo(6, 10); g.lineTo(10, 6);
+  g.stroke();
+  return g.createPattern(c, 'repeat');
+}
+function seriesFill(s, pal) {
+  return s.hatch ? hatchTile(seriesColor(s), pal.card) : seriesColor(s);
+}
+
+// The threshold marker: a faint blocked zone, the line itself, and a text
+// label — never color alone (the tooltip and the table repeat the fact).
+// The zone is drawn BEHIND the bars (context, not a red tint over the
+// verdict colors); the line and label draw on top so the decision marker
+// stays visible over the data. The label sits beside the line, inside the
+// blocked zone, flipping to the pass side only when the zone is too
+// narrow to hold it.
+const thresholdZone = {
+  id: 'thresholdZone',
+  beforeDatasetsDraw(chart) {
+    const {ctx, chartArea, scales} = chart;
+    const x = scales.x.getPixelForValue(cfg.threshold);
+    if (!isFinite(x) || x < chartArea.left || x > chartArea.right) return;
+    ctx.save();
+    ctx.fillStyle = palette().band;
+    ctx.fillRect(x, chartArea.top, chartArea.right - x,
+                 chartArea.bottom - chartArea.top);
+    ctx.restore();
+  },
+  afterDraw(chart) {
+    const {ctx, chartArea, scales} = chart;
+    const x = scales.x.getPixelForValue(cfg.threshold);
+    if (!isFinite(x) || x < chartArea.left || x > chartArea.right) return;
+    const pal = palette();
+    ctx.save();
+    ctx.strokeStyle = pal.blocked;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(x, chartArea.top); ctx.lineTo(x, chartArea.bottom);
+    ctx.stroke();
+    ctx.fillStyle = pal.labelInk;
+    ctx.font = '600 12px ui-sans-serif, system-ui, sans-serif';
+    const room = chartArea.right - x;
+    ctx.textAlign = room > 96 ? 'left' : 'right';
+    ctx.fillText('blocked ≥ ' + cfg.threshold, room > 96 ? x + 6 : x - 6,
+                 chartArea.top + 14);
+    ctx.restore();
+  }
+};
+
+// One resolution for the click and the hover cursor: the nearest segment
+// of the score column under the pointer, within a few pixels of aim.
+// Two things to know about Chart.js here:
+// - getElementsAtEventForMode returns interaction ITEMS — {element,
+//   datasetIndex, index} — the bar's geometry (x, y, base, width) lives
+//   on item.ELEMENT, and the item carries no parsed value at all.
+//   Reading a .parsed score off the item threw on every click, so the
+//   drill went nowhere; reading geometry off the item is NaN and skips
+//   everything.
+// - Exact geometry alone breaks on the thin attack tail — a segment that
+//   spans a handful of requests on top of a tall stack is sub-pixel
+//   geometry on the log axis (the border and hatch still PAINT it, and
+//   the column-wide tooltip promises "click to inspect these requests"),
+//   so the slack resolves the sliver the analyst can see. Off the bars
+//   there is still no cursor and no navigation.
+function resolveSegment(chart, evt) {
+  const column = chart.getElementsAtEventForMode(evt.native, 'index',
+                                                 { intersect: false }, false);
+  let best = null, bestD = 7;             // px of aim slack around a segment
+  for (const item of column) {
+    const el = item.element;               // the bar's geometry
+    const top = Math.min(el.base, el.y), bot = Math.max(el.base, el.y);
+    if (!(bot - top)) continue;           // zero-count series: nothing drawn
+    if (Math.abs(evt.x - el.x) > el.width / 2 + 1) continue;  // off the bar
+    const d = Math.max(top - evt.y, 0, evt.y - bot);
+    if (d < bestD) { bestD = d; best = item; }
+  }
+  return best;
+}
+
+window.fpwbDrawDistChart = function () {
+  const el = document.getElementById('distChart');
+  if (!el) return;
+  if (window.fpwbDistChart) window.fpwbDistChart.destroy();
+  const pal = palette();
+  Chart.defaults.color = pal.muted;
+  Chart.defaults.borderColor = pal.line;
+  window.fpwbDistChart = new Chart(el, {
+    type: 'bar',
+    data: { datasets: VERDICT_SERIES.map((s, i) => ({
+      label: s.label,
+      data: cfg.vfreq.map(row => ({x: row[0], y: row[1 + i]})),
+      backgroundColor: seriesFill(s, pal),
+      borderColor: seriesBorderColor(s), borderWidth: 1, borderRadius: 2,
+      // bars auto-fit the gap between adjacent scores (a fixed 34px bar
+      // painted over its neighbors wherever scores sit closer than ~5
+      // units apart — the 78/79 pair overlapped by ~26px), and cap at 34px
+      // when scores are sparse; category/barPercentage 1 keeps adjacent
+      // scores exactly touching, histogram-style
+      maxBarThickness: 34, categoryPercentage: 1, barPercentage: 1,
+      stack: 'verdicts',
+    })) },
+    options: {
+      maintainAspectRatio: false,
+      // no mount animation: the chart re-mounts on every htmx swap, so a
+      // grow-in would replay on each threshold/filter change — and JS
+      // animations bypass the CSS prefers-reduced-motion rule
+      animation: false,
+      // hovering a score column shows that score's whole verdict breakdown
+      // (the tooltip mirrors the table row); clicks and the pointer cursor
+      // share one resolution — the nearest segment of the column within a
+      // few pixels of aim (see resolveSegment: a sub-pixel TP sliver is
+      // visible but unclickable on its exact geometry), so the drill stays
+      // score + verdict precise even with the column-wide tooltip
+      interaction: { mode: 'index', intersect: false },
+      onHover: (evt, els, chart) => {
+        evt.native.target.style.cursor =
+          resolveSegment(chart, evt) ? 'pointer' : 'default';
+      },
+      onClick: (evt, els, chart) => {
+        const seg = resolveSegment(chart, evt);
+        if (!seg) return;
+        const s = VERDICT_SERIES[seg.datasetIndex];
+        // the score comes from OUR data — the interaction item carries
+        // element/datasetIndex/index only, no parsed value
+        const score = chart.data.datasets[seg.datasetIndex].data[seg.index].x;
+        window.location.href =
+          `/p/${cfg.pid}/explore?view=requests&score=${score}&label=${s.key}`;
+      },
+      scales: {
+        x: { type: 'linear', min: 0,
+             title: { display: true, text: 'incoming anomaly score' },
+             ticks: { maxTicksLimit: 24 }, grid: { color: pal.line } },
+        y: { type: 'logarithmic', stacked: true,
+             title: { display: true, text: 'requests (log scale)' },
+             grid: { color: pal.line } }
+      },
+      plugins: {
+        legend: {
+          position: 'top', align: 'end',
+          // the legend is a key, not a filter: hiding a series would
+          // silently shorten every stack — bar height would no longer
+          // equal the request count. The verdict filter above isolates
+          // one verdict honestly (the page recomputes).
+          onClick: () => {},
+          labels: { boxWidth: 9, boxHeight: 9, padding: 10 }
+        },
+        tooltip: {
+          // zero-count series stay out of the breakdown (every score row
+          // still lists its nonzero verdicts)
+          filter: (item) => item.raw.y > 0,
+          callbacks: {
+            title: (items) => 'score ' + items[0].parsed.x,
+            label: (item) => {
+              const n = item.raw.y;
+              return `${item.dataset.label}: ` +
+                     `${n.toLocaleString()} request${n === 1 ? '' : 's'}`;
+            },
+            afterBody: (items) => {
+              const s = items[0].parsed.x;
+              const n = cfg.freq.find(([fs, fn]) => fs === s);
+              const tot = n ? n[1] : 0;
+              const cumPct = cfg.total ? 100 * cum[s] / cfg.total : 0;
+              return `${tot.toLocaleString()} request${tot === 1 ? '' : 's'} at ` +
+                     `this score · cumulative ${cumPct.toFixed(1)}%\n` +
+                     (s >= cfg.threshold
+                      ? `blocked at threshold ${cfg.threshold}`
+                      : `passes threshold ${cfg.threshold}`) +
+                     '\nclick to inspect these requests';
+            }
+          }
+        }
+      }
+    },
+    plugins: [thresholdZone]
+  });
+};
+
+// Live threshold preview: dragging the slider moves the blocked zone and
+// the "blocked ≥ N" label immediately, and recomputes the blocked count —
+// the client holds the full filtered distribution (cfg.freq), and summing
+// the counts at score ≥ t is exactly the server's blocked-count math.
+// The htmx swap (300ms debounce) then lands the authoritative page; the
+// two agree, so nothing jumps. The listener rides the fresh slider after
+// every swap (this script re-runs with it).
+const fpwbSlider = document.querySelector('input[name="threshold"]');
+if (fpwbSlider) fpwbSlider.addEventListener('input', function () {
+  const t = parseInt(this.value, 10);
+  if (!isFinite(t)) return;
+  cfg.threshold = t;
+  if (window.fpwbDistChart) window.fpwbDistChart.draw();
+  const stat = document.querySelector('[data-stat-blocked]');
+  if (stat) {
+    let n = 0;
+    for (const [s, c] of cfg.freq) if (s >= t) n += c;
+    stat.querySelector('.num').textContent = n.toLocaleString();
+    stat.querySelector('.lbl').textContent = 'Blocked at threshold ' + t;
+  }
+});
+
+// live theme switching: one listener for the page's lifetime, always calling
+// the latest draw function (htmx swaps replace it together with the canvas)
+if (window.matchMedia && !window.fpwbChartThemeWired) {
+  window.fpwbChartThemeWired = true;
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () {
+    if (window.fpwbDrawDistChart) window.fpwbDrawDistChart();
+  });
+}
+window.fpwbDrawDistChart();
+})();
+</script>"#
+}
+
+// -------------------------------------------------------------- overview
+
+/// One <option> of the overview verdict filter, selected when current.
+fn push_voption(mut c: html.Buffer, value: str, label: str, current: str) {
+    c.raw_trusted("<option value=\"")
+    c.text(value)
+    c.raw_trusted("\"")
+    if value == current {
+        c.raw_trusted(" selected")
+    }
+    c.raw_trusted(">")
+    c.text(label)
+    c.raw_trusted("</option>")
+}
+
+/// Where the noise is: score distribution, blocking threshold, and the
+/// ingest verification record (the Python overview route).
+fn handle_overview(req: http.Request, pid: i64) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    let project: Option<fpwb.db.ProjectRow> = fpwb.db.get_project(pid)?
+    if project is .None {
+        return error_page(404u16, "Unknown project ${pid}.", .None, "",
+            "/", "Back to the project list", "error")
+    }
+    let p: fpwb.db.ProjectRow = project ?? fpwb.db.ProjectRow {
+        id: 0, name: "", created_at: "", format: .None }
+    let threshold: i64 = qp_int(req, "threshold", 5)
+    let label_v: str = qp(req, "label")
+    let label_v: str = if label_v == "" { "all" } else { label_v }
+    let suppress: bool = qp(req, "suppress") == "fp"
+    let verify: fpwb.db.IngestStats = fpwb.db.ingest_stats(pid)?
+    let derived: Map<str, fpwb.analysis.ReqStats> =
+        fpwb.analysis.request_stats(pid)?
+    // requests filtered by DERIVED verdict (Python _filter_by_verdict)
+    let want: str = if label_v == "all" {
+        ""
+    } else {
+        if label_v.starts_with("label:") {
+            label_v[6..label_v.len()].clone()
+        } else {
+            label_v.clone()
+        }
+    }
+    let all_rows: Vec<fpwb.db.RequestRow> = fpwb.db.requests_iter(pid)?
+    let rows: Vec<fpwb.db.RequestRow> = Vec.new<fpwb.db.RequestRow>()
+    for r in all_rows {
+        let keep: bool = if want == "" {
+            true
+        } else {
+            let hit: Option<fpwb.analysis.ReqStats> =
+                derived.lookup(r.unique_id.clone())
+            let v: str = if hit is .Some(rs) {
+                rs.verdict.clone()
+            } else {
+                "no-alerts"
+            }
+            v == want
+        }
+        if keep {
+            rows.push(r.clone())
+        }
+    }
+    if suppress {
+        rows = fpwb.analysis.simulate_exclusions(rows,
+            fpwb.analysis.fp_points_per_request(pid)?)
+    }
+    let dist: fpwb.analysis.Distribution = fpwb.analysis.distribution(rows.clone())
+    let blocked: u64 = fpwb.analysis.blocked_count(rows.clone(), threshold)
+    let vfreq: Vec<fpwb.analysis.VerdictScoreRow> =
+        fpwb.analysis.distribution_by_verdict(rows, derived)
+    let dfreq: Vec<(i64, u64)> = dist.freq.clone()
+    let smax: i64 = if dfreq.len() > 0u64 {
+        (dfreq.get_cloned(dfreq.len() - 1u64) ?? (0, 0)).0
+    } else {
+        175
+    }
+    let total_f: f64 = dist.total.to_f64()
+    let c: html.Buffer = html.Buffer.with_capacity(8192)
+    c.raw_trusted("<h1>Overview <span class=\"small\">where the noise is — score distribution and the blocking threshold</span></h1>")
+    if verify.mismatches == 0 {
+        c.raw_trusted("<div class=\"ok\"><b>Data quality:</b> score reconstruction verified — every request's anomaly score equals the sum of its alert points (")
+        c.text(fpwb.analysis.comma_i64(verify.checked))
+        c.raw_trusted(" requests, mass ")
+        c.text(fpwb.analysis.comma_i64(verify.mass_requests))
+        c.raw_trusted(" = ")
+        c.text(fpwb.analysis.comma_i64(verify.mass_alerts))
+        c.raw_trusted(").</div>")
+    } else {
+        c.raw_trusted("<div class=\"warn\"><b>Warning:</b> ")
+        c.text(fpwb.analysis.comma_i64(verify.mismatches))
+        c.raw_trusted(" of ")
+        c.text(fpwb.analysis.comma_i64(verify.checked))
+        c.raw_trusted(" requests do not reconstruct from their alerts. Analysis may be unreliable — check the log format.</div>")
+    }
+    if p.format is .Some(fv) {
+        if fv == "caddy" {
+            c.raw_trusted("<p class=\"small\"><b>Caddy join:</b> ")
+            c.text(fpwb.analysis.comma_i64(verify.joined_by_uri))
+            c.raw_trusted(" transactions joined by the alert's own URI (+ time window), ")
+            c.text(fpwb.analysis.comma_i64(verify.joined_by_time))
+            c.raw_trusted(" by time window only — those are the joins worth eyeballing — and ")
+            c.text(fpwb.analysis.comma_i64(verify.unjoined))
+            c.raw_trusted(" without a matching access entry (kept as synthesized requests, never dropped).</p>")
+        }
+    }
+    if verify.app_host is .Some(hv) {
+        c.raw_trusted("<p class=\"small\"><b>App scope:</b> this project covers only <code>")
+        c.text(hv.clone())
+        c.raw_trusted("</code> — ")
+        c.text(fpwb.analysis.comma_i64(verify.filtered_requests))
+        c.raw_trusted(" requests and ")
+        c.text(fpwb.analysis.comma_i64(verify.filtered_waf))
+        c.raw_trusted(" WAF transactions of other apps were excluded at ingest.</p>")
+    }
+    c.raw_trusted("<div class=\"filterbar card\"><form method=\"get\" action=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("/overview\"><label>Blocking ")
+    push_term(mut c, "threshold")
+    c.raw_trusted(" <input type=\"range\" name=\"threshold\" value=\"")
+    c.text("${threshold}")
+    c.raw_trusted("\" min=\"1\" max=\"")
+    c.text("${smax}")
+    c.raw_trusted("\" hx-get=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("/overview\" hx-include=\"closest form\" hx-trigger=\"input changed delay:300ms\" hx-select=\"main\" hx-target=\"main\" hx-swap=\"outerHTML\" oninput=\"this.nextElementSibling.textContent = this.value\"><output>")
+    c.text("${threshold}")
+    c.raw_trusted("</output></label><label>Verdict filter<select name=\"label\" id=\"label-filter\" hx-get=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("/overview\" hx-include=\"closest form\" hx-trigger=\"change\" hx-select=\"main\" hx-target=\"main\" hx-swap=\"outerHTML\">")
+    push_voption(mut c, "all", "all requests", label_v.clone())
+    push_voption(mut c, "label:false-positive", "confirmed clean (all alerts FP)", label_v.clone())
+    push_voption(mut c, "label:partial", "partial (some alerts confirmed)", label_v.clone())
+    push_voption(mut c, "label:true-positive", "true positives", label_v.clone())
+    push_voption(mut c, "label:unreviewed", "unreviewed", label_v)
+    c.raw_trusted("</select></label><label class=\"small\" title=\"Simulate your FP verdicts: every confirmed-false-positive alert's points are removed from the scores — the distribution your exclusions would leave, before a conf line exists\"><input type=\"checkbox\" name=\"suppress\" value=\"fp\"")
+    if suppress {
+        c.raw_trusted(" checked")
+    }
+    c.raw_trusted(" hx-get=\"/p/")
+    c.text("${pid}")
+    c.raw_trusted("/overview\" hx-include=\"closest form\" hx-trigger=\"change\" hx-select=\"main\" hx-target=\"main\" hx-swap=\"outerHTML\"> suppress confirmed-FP noise</label><button type=\"submit\" class=\"btn-sm\" title=\"Fallback for browsers without JavaScript — the slider and select above already update the page live\">Apply</button></form></div>")
+    if suppress {
+        c.raw_trusted("<div class=\"ok\"><b>Suppressed view:</b> every confirmed-false-positive alert's points are removed from the scores — the distribution your exclusions would leave. <b>")
+        c.text(fpwb.analysis.pc(blocked.to_i64(), "request", .None))
+        c.raw_trusted("</b> would still be blocked at ")
+        push_term(mut c, "threshold")
+        c.raw_trusted(" ")
+        c.text("${threshold}")
+        c.raw_trusted(" — the requests your judgments do not cover yet.</div>")
+    }
+    c.raw_trusted("<div class=\"grid\">")
+    push_stat(mut c, fpwb.analysis.comma_i64(dist.total.to_i64()),
+        "Requests (filtered)", "")
+    c.raw_trusted("<div class=\"stat\" data-stat-blocked><div class=\"num\">")
+    c.text(fpwb.analysis.comma_i64(blocked.to_i64()))
+    c.raw_trusted("</div><div class=\"lbl\">Blocked at threshold ")
+    c.text("${threshold}")
+    c.raw_trusted("</div></div>")
+    push_stat(mut c, fpwb.analysis.comma_i64(dist.sum), "Total inbound score mass", "")
+    let avg_s: str = std.text.fmt_f64_fixed_ties_even(dist.avg ?? 0.0, 2u64)
+    let med_s: str = std.text.fmt_f64_fixed_ties_even(dist.median ?? 0.0, 2u64)
+    let dev_s: str = std.text.fmt_f64_fixed_ties_even(dist.stddev ?? 0.0, 2u64)
+    push_stat(mut c, avg_s, "Average incoming score",
+        "median ${med_s} · σ ${dev_s}")
+    c.raw_trusted("</div>")
+    c.raw_trusted("<div class=\"card\"><h2>Score distribution</h2>")
+    if dfreq.len() > 0u64 {
+        c.raw_trusted("<div class=\"chart-wrap\"><canvas id=\"distChart\" role=\"img\" tabindex=\"0\" aria-label=\"Bar chart of the incoming anomaly-score distribution across ")
+        c.text(fpwb.analysis.comma_i64(dist.total.to_i64()))
+        c.raw_trusted(" filtered requests")
+        if suppress {
+            c.raw_trusted(", with confirmed-FP alert points removed (suppressed view)")
+        }
+        c.raw_trusted("; threshold ")
+        c.text("${threshold}")
+        c.raw_trusted(" blocks ")
+        c.text(fpwb.analysis.comma_i64(blocked.to_i64()))
+        c.raw_trusted(" of them; each bar stacks the requests' analyst judgments; request counts on a logarithmic axis; the distribution table below carries the same numbers, with links to the same requests\"></canvas></div>")
+        c.raw_trusted("<p class=\"small\">")
+        if suppress {
+            c.raw_trusted("<b>Suppressed view</b> — the scores are what your confirmed-false-positive judgments would leave once deployed as exclusions; the request drill links live in the raw view (switch suppression off).")
+        } else {
+            c.raw_trusted("The x-axis is linear — bars sit at their true score positions.")
+        }
+        c.raw_trusted(" The y-axis is <b>logarithmic</b>: the dominant low-score mass and the thin attack tail both stay readable — segment heights are not proportional to their counts, the table below has the exact numbers. The shaded zone marks the blocked side of the threshold ")
+        c.text("${threshold}")
+        c.raw_trusted(". Each bar stacks the analyst's judgments — confirmed clean (green), true positives (red, diagonally hatched), partial (yellow), unreviewed and no-alert requests (greys) — so the score where the clean traffic ends and the judged attacks begin is visible at a glance. Segment outlines and the hatch carry the split without relying on color vision. Click a segment to inspect exactly those requests in Explore; hover for the counts — the whole column's verdict breakdown. The legend is a key, not a filter: use the verdict filter above to isolate one verdict. The table below carries the same links and stays the plain-data view.</p>")
+    } else {
+        c.raw_trusted("<p class=\"small\">No requests match this filter — the chart and the table need at least one. Change the verdict filter above to see the distribution again.</p>")
+    }
+    c.raw_trusted("</div>")
+    c.raw_trusted("<div class=\"card\"><h2>Distribution table</h2><div class=\"table-scroll\"><table><thead><tr><th>Incoming score</th><th class=\"num\">Requests</th><th class=\"num\">% of req.</th><th class=\"num\">Sum %</th>")
+    if suppress {
+        c.raw_trusted("</tr></thead><tbody>")
+    } else {
+        c.raw_trusted("<th></th></tr></thead><tbody>")
+    }
+    let cum: f64 = 0.0
+    if dist.missing > 0u64 {
+        c.raw_trusted("<tr><td>missing / empty</td><td class=\"num\">")
+        c.text(fpwb.analysis.comma_i64(dist.missing.to_i64()))
+        c.raw_trusted("</td><td class=\"num\">")
+        c.text(std.text.fmt_f64_fixed_ties_even(100.0 * (dist.missing.to_f64()) / total_f, 1u64))
+        c.raw_trusted("%</td><td class=\"num\"></td>")
+        if suppress {
+            c.raw_trusted("</tr>")
+        } else {
+            c.raw_trusted("<td></td></tr>")
+        }
+    }
+    for pr in dfreq {
+        let sc: i64 = pr.0
+        let cn: u64 = pr.1
+        cum += 100.0 * (cn.to_f64()) / total_f
+        c.raw_trusted("<tr><td class=\"num\"><b>")
+        c.text("${sc}")
+        c.raw_trusted("</b></td><td class=\"num\">")
+        c.text(fpwb.analysis.comma_i64(cn.to_i64()))
+        c.raw_trusted("</td><td class=\"num\">")
+        c.text(std.text.fmt_f64_fixed_ties_even(100.0 * (cn.to_f64()) / total_f, 1u64))
+        c.raw_trusted("%</td><td class=\"num\">")
+        c.text(std.text.fmt_f64_fixed_ties_even(cum, 1u64))
+        c.raw_trusted("%</td>")
+        if suppress {
+            c.raw_trusted("</tr>")
+        } else {
+            c.raw_trusted("<td><a href=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/explore?view=requests&amp;score=ge:")
+            c.text("${sc}")
+            c.raw_trusted("\">requests ≥ ")
+            c.text("${sc}")
+            c.raw_trusted("</a> · <a href=\"/p/")
+            c.text("${pid}")
+            c.raw_trusted("/explore?view=requests&amp;score=")
+            c.text("${sc}")
+            c.raw_trusted("\">exactly ")
+            c.text("${sc}")
+            c.raw_trusted("</a>")
+            if sc >= threshold {
+                c.raw_trusted(" <span class=\"badge v-red\">blocked</span>")
+            }
+            c.raw_trusted("</td></tr>")
+        }
+    }
+    c.raw_trusted("</tbody></table></div>")
+    if suppress {
+        c.raw_trusted("<p class=\"small\">Suppressed view — these scores simulate your FP exclusions, so the raw drill links above would not match. Switch suppression off to jump into requests.</p>")
+    }
+    c.raw_trusted("</div>")
+    if dfreq.len() > 0u64 {
+        // the score/verdict pairs that feed the Chart.js histogram —
+        // numbers only, so the script insertion stays valid JS
+        let freq_parts: Vec<str> = Vec.new<str>()
+        for pr in dfreq {
+            let sc: i64 = pr.0
+            let cn: u64 = pr.1
+            freq_parts.push("[${sc},${cn}]")
+        }
+        let freq_json: str = "[${std.text.join(freq_parts, ",")}]"
+        let vfreq_parts: Vec<str> = Vec.new<str>()
+        for vr in vfreq {
+            let a: i64 = vr.score
+            let b: u64 = vr.fp
+            let d: u64 = vr.tp
+            let e: u64 = vr.partial
+            let f: u64 = vr.unreviewed
+            let g: u64 = vr.no_alerts
+            vfreq_parts.push("[${a},${b},${d},${e},${f},${g}]")
+        }
+        let vfreq_json: str = "[${std.text.join(vfreq_parts, ",")}]"
+        c.raw_trusted(overview_js_head())
+        c.raw_trusted("const cfg = { pid: ${pid}, threshold: ${threshold},\n             total: ${dist.total}, blocked: ${blocked},\n             freq: ${freq_json},\n             vfreq: ${vfreq_json} };")
+        c.raw_trusted(overview_js_tail())
+    }
+    let ls: fpwb.analysis.LabelSummary = fpwb.analysis.label_summary(pid)?
+    html_ok("Overview — ${p.name}", .Some(pid), p.name.clone(), "overview", .Some(ls), c.to_str())
+}
+
