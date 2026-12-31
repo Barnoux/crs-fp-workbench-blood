@@ -372,6 +372,18 @@ revisit, the file reference takes you to the argument.
     engine's main-file reads no longer pay that cost (`db.keep_wal`,
     `db_tests` "opening an existing database keeps a write-ahead log on
     it", `tools/perf_pages.ps1`).
+70. **[Blood port] One upload carries up to 512 MB of log, all files
+    together.** The HTTP server's default refuses any request body over
+    1 MiB, and a log upload is one request body (the tutorial-8 pair is
+    28 MB; a Caddy access log is larger per request), so no real log
+    could be uploaded — the demo loaded only because its button reads the
+    files inside the server. The workbench serves under a limit of its
+    own (`web.MAX_UPLOAD_BYTES`, `web.serve_config`). The body is
+    buffered whole in memory and a few copies of it are alive while it
+    is parsed and stored, so the limit also bounds what one upload can
+    make the server hold; the upload form states it. A larger set has to
+    be split by time into separate projects (`web_tests` "a log upload
+    larger than the server's default body limit loads").
 
 ---
 

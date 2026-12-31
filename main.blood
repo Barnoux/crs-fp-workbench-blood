@@ -14,7 +14,7 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln("crs-fp-workbench: http://127.0.0.1:8000")
                     std.sys.Stdio.eprintln("(Ctrl+C to stop; the database is crs-fp-workbench.db in this directory)")
                     try {
-                        http.serve(8000)?
+                        http.serve_with(8000, fpwb.web.serve_options(), |_tick: u64| -> http.TickAction { .Continue })?
                         0u8
                     } catch {
                         std.sys.IoError { .. } => {

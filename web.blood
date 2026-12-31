@@ -396,22 +396,23 @@ fn handle_create(req: http.Request) -> http.Response
         mut_name
     }
     let texts: Vec<str> = Vec.new<str>()
-    for p in parts {
+    // the parts' texts move into the upload: the log is not copied again
+    for p in move parts {
         if p.filename is .Some(f) && f != "" && !p.text.trim().is_empty() {
-            texts.push(p.text.clone())
+            texts.push(move p.text)
         }
     }
     let any_caddy: bool = {
         let hit: bool = false
         for t in texts {
-            if fpwb.parsers.is_caddy_log(t.clone()) {
+            if fpwb.parsers.is_caddy_log(t) {
                 hit = true
             }
         }
         hit
     }
     if any_caddy {
-        let apps: Vec<(str, i64)> = fpwb.parsers.caddy_apps(texts.clone())
+        let apps: Vec<(str, i64)> = fpwb.parsers.caddy_apps(texts)
         if apps.len() > 1u64 {
             // a Caddy log serving several apps goes to a host picker
             let token: str = stash_upload(name.clone(), texts.clone())?
@@ -514,7 +515,9 @@ fn handle_home() -> http.Response needs { sql.Db } fails { sql.Error } {
     c.raw_trusted("<p><label>Log files — netnea Apache pair or Caddy JSON<br><input type=\"file\" name=\"access_log\" required></label></p>")
     c.raw_trusted("<p><label>Second log file (netnea error log, or a second Caddy log)<br><input type=\"file\" name=\"error_log\"></label></p>")
     c.raw_trusted("<button type=\"submit\">Ingest &amp; verify</button></form></noscript>")
-    c.raw_trusted("<p class=\"small\">The format is detected per file. netnea pair: the extended Apache access log (with anomaly scores) + the ModSecurity error log. Caddy: the JSON logs of a Coraza WAF (access + WAF entries interleaved — upload several files and they are merged). A Caddy log serving several apps asks you to pick one app — the project is scoped to it. Verification: the per-request anomaly score must equal the sum of its alert contributions (CRITICAL=5, ERROR=4, WARNING=3, NOTICE=2; Coraza scores are checked against the rule 980170 correlation report; monitor-only rules with severity <i>emergency</i> contribute 0).</p></div>")
+    c.raw_trusted("<p class=\"small\">The format is detected per file. netnea pair: the extended Apache access log (with anomaly scores) + the ModSecurity error log. Caddy: the JSON logs of a Coraza WAF (access + WAF entries interleaved — upload several files and they are merged). A Caddy log serving several apps asks you to pick one app — the project is scoped to it. One upload carries up to ")
+    c.text("${MAX_UPLOAD_BYTES / 1048576u64}")
+    c.raw_trusted(" MB of log, all files together; a larger set has to be split by time into separate projects. Verification: the per-request anomaly score must equal the sum of its alert contributions (CRITICAL=5, ERROR=4, WARNING=3, NOTICE=2; Coraza scores are checked against the rule 980170 correlation report; monitor-only rules with severity <i>emergency</i> contribute 0).</p></div>")
     c.raw_trusted("<div class=\"card\"><h2>Load the demo dataset</h2>")
     c.raw_trusted("<p>Tutorial 8 example: 10,000 requests against a Drupal install behind CRS 3.3.0 at Paranoia Level 4 — 28,313 alerts of pure false-positive pain.</p>")
     c.raw_trusted("<form action=\"/projects/demo\" method=\"post\"><button type=\"submit\">Load tutorial-8 demo</button></form></div></div>")
@@ -799,9 +802,28 @@ fn internal_error() -> http.Response {
         .None, "", "/", "Go back", "error")
 }
 
+/// The largest log upload the workbench accepts, in bytes.
+pub const MAX_UPLOAD_BYTES: u64 = 536870912
+
+/// The server limits the workbench serves under.
+///
+/// The server's default refuses any request body over 1 MiB, and a log
+/// upload is one request body (the tutorial-8 pair is 28 MB; a Caddy
+/// access log is larger still per request), so the workbench raises the
+/// body limit. The body is buffered whole in memory and a few copies of
+/// it are alive while it is parsed and stored, so the limit also bounds
+/// what one upload can make the server hold.
+pub fn serve_config() -> http.Config {
+    http.Config { max_body: MAX_UPLOAD_BYTES, ..http.Config {} }
+}
+
+/// The options the workbench serves with.
+pub fn serve_options() -> http.ServeOptions {
+    http.ServeOptions { config: serve_config(), ..http.ServeOptions {} }
+}
+
 /// The workbench app: hand-rendered pages over the shared db.
-pub layer WebApp: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+pub layer WebApp: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs } {    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let rts: Vec<http.Endpoint> = routes()
         for i in 0..rts.len() {
             b.add_endpoint(rts[i], i.to_u32())?
@@ -827,7 +849,7 @@ pub fn main() -> u8 {
                 provide { WebApp } {
                     std.sys.Stdio.eprintln("CRS FP Workbench on http://127.0.0.1:8000")
                     try {
-                        http.serve(8000u16)?
+                        http.serve_with(8000u16, serve_options(), |_tick: u64| -> http.TickAction { .Continue })?
                         0u8
                     } catch {
                         _ => {

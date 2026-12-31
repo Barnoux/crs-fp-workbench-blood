@@ -780,3 +780,57 @@ test "the endpoint worklist reads the evidence once per request" {
         assert allocs < 2_600_000u64
     }
 }
+
+// The workbench loads logs through the browser: the whole log is one
+// request body. The HTTP server's default refuses any body over 1 MiB
+// (413), which no real log fits — the tutorial-8 pair is 28 MB — so the
+// workbench serves under a limit of its own (fpwb.web.serve_config). The
+// raw request goes through the real HTTP/1.1 connection handling and
+// router, with the server limits given.
+
+/// A multipart POST as a browser sends it: one text field, one file.
+fn raw_multipart_post(target: str, boundary: str, field_name: str, field_value: str,
+                      filename: str, file_text: str) -> Vec<u8> {
+    let body: str = std.text.with_capacity(file_text.len() + 256)
+    body.push("--${boundary}\r\n")
+    body.push("Content-Disposition: form-data; name=\"${field_name}\"\r\n\r\n${field_value}\r\n")
+    body.push("--${boundary}\r\n")
+    body.push("Content-Disposition: form-data; name=\"log\"; filename=\"${filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n${file_text}\r\n")
+    body.push("--${boundary}--\r\n")
+    let head: str = "POST ${target} HTTP/1.1\r\nHost: local.test\r\nContent-Type: multipart/form-data; boundary=${boundary}\r\nContent-Length: ${body.len()}\r\n\r\n"
+    std.bytes.of_str("${head}${body}")
+}
+
+/// A Caddy access log of `n` entries (one JSON object per line).
+fn big_caddy_access_log(n: u64) -> str {
+    let lines: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        lines.push("{\"level\":\"info\",\"ts\":1625000000.123,\"logger\":\"http.log.access\",\"msg\":\"handled request\",\"request\":{\"remote_ip\":\"10.0.0.${i % 250u64}\",\"client_ip\":\"10.0.0.${i % 250u64}\",\"proto\":\"HTTP/2.0\",\"method\":\"GET\",\"host\":\"vault.example\",\"uri\":\"/drupal/index.php?q=${i}\",\"headers\":{\"User-Agent\":[\"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0 Safari/537.36\"]}},\"duration\":0.1,\"status\":200}")
+        continue(i + 1u64)
+    }
+    std.text.join(lines, "\n")
+}
+
+@timeout(ms: 180000)
+test "a log upload larger than the server's default body limit loads" {
+    provide { std.sys.Host, sql.sqlite.Memory, WebApp } {
+        fpwb.db.init_db()?
+        let log: str = big_caddy_access_log(4000u64)
+        assert log.len() > 1048576u64
+        let raw: Vec<u8> = raw_multipart_post("/projects/create", "bigbnd", "name", "big caddy log", "access.log", log.clone())
+        // the server's default limit refuses it before any handling
+        let refused: http.TestRes = http.call_raw(raw.view_of(), http.Config {})
+        assert refused.status == 413u16
+        // under the limit the workbench serves with, the log loads whole
+        let res: http.TestRes = http.call_raw(raw.view_of(), fpwb.web.serve_config())
+        assert res.status == 303u16
+        let projects: Vec<fpwb.db.ProjectRow> = fpwb.db.projects()?
+        assert projects.len() == 1u64
+        assert projects[0].format == .Some("caddy")
+        let stats: fpwb.db.IngestStats = fpwb.db.ingest_stats(projects[0].id)?
+        assert stats.requests == 4000i64
+    }
+}

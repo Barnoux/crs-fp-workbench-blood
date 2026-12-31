@@ -803,7 +803,7 @@ pub fn ingest_caddy(texts: Vec<str>, host: Option<str>) -> IngestResult {
     let pair = regex.Matcher.compile(CORAZA_PAIR_PATTERN, regex.CompileOptions {}) catch { _ => return IngestResult {} }
     let client_re = regex.Matcher.compile(CORAZA_CLIENT_PATTERN, regex.CompileOptions {}) catch { _ => return IngestResult {} }
     let ctx = alert_ctx() catch { _ => return IngestResult {} }
-    let (accesses, waf, violation_host, skipped) = caddy_entries(pair, client_re, texts.clone())
+    let (accesses, waf, violation_host, skipped) = caddy_entries(pair, client_re, texts)
 
     let by_uid: Map<str, Vec<CaddyAlert>> = Map.new<str, Vec<CaddyAlert>>()
     for ca in move waf {
