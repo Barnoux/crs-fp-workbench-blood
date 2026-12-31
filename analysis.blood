@@ -2135,104 +2135,172 @@ pub struct IpStat {
 /// traffic.
 pub fn ip_overview(pid: i64, threshold: i64) -> Vec<IpStat>
 needs { sql.Db } fails { sql.Error } {
-    let derived = request_stats(pid)?
-    // flat counters: ip -> i64 fields, (ip, verdict) -> label counts
-    let requests: Map<str, i64> = Map.new<str, i64>()
-    let score_mass: Map<str, i64> = Map.new<str, i64>()
-    let blocked: Map<str, i64> = Map.new<str, i64>()
-    let ip_first: Map<str, u64> = Map.new<str, u64>()
-    let labels: Map<(str, str), i64> = Map.new<(str, str), i64>()
-    let reqs = fpwb.db.requests_iter(pid)?
-    for i in 0..reqs.len() {
-        let r = reqs[i]
-        let ip: str = (r.client_ip ?? "?").clone()
-        if !requests.contains(ip) {
-            ip_first.insert(ip.clone(), i)
+    ip_overview_in(fpwb.db.evidence(pid)?, threshold)
+}
+
+/// One source address, as the fold accumulates it.
+priv struct IpAcc {
+    /// the address's index
+    ip: u64
+    requests: i64
+    score_mass: i64
+    /// requests blocked at the threshold
+    blocked: i64
+    /// CRS alerts on its requests
+    alerts: i64
+    /// verdict index -> requests; verdict index -> first position
+    labels: Map<u64, i64>
+    labels_first: Map<u64, u64>
+}
+
+/// `ip_overview` over evidence the page has loaded.
+///
+/// Each address keeps its own counters, filled in one pass over the
+/// requests; the alerts are counted per request (which also gives each
+/// request's derived verdict, the same rule as `request_stats`), then
+/// attributed to the request's address in one pass. (The first version
+/// keyed its counters by address and verdict text and rescanned them
+/// for every row, and ran a second query for the verdicts.)
+pub fn ip_overview_in(ev: fpwb.db.Evidence, threshold: i64) -> Vec<IpStat> {
+    let uid_index: Map<str, u64> = Map.new<str, u64>()
+    let uid_text: Vec<str> = Vec.new<str>()
+    // per request (by index): the address slot, and the CRS alert counts
+    // the derived verdict is computed from
+    let uid_slot: Vec<u64> = Vec.new<u64>()
+    let uid_total: Vec<i64> = Vec.new<i64>()
+    let uid_tp: Vec<i64> = Vec.new<i64>()
+    let uid_fp: Vec<i64> = Vec.new<i64>()
+    let ip_index: Map<str, u64> = Map.new<str, u64>()
+    let ip_text: Vec<str> = Vec.new<str>()
+    let slot_of: Map<u64, u64> = Map.new<u64, u64>()
+    let ips: Vec<IpAcc> = Vec.new<IpAcc>()
+    for r in ev.requests {
+        let ipi: u64 = if r.client_ip is .Some(c) {
+            intern(mut ip_index, mut ip_text, c)
+        } else {
+            intern(mut ip_index, mut ip_text, "?")
         }
-        requests.insert(ip.clone(), ((requests.lookup(ip) ?? 0) + 1))
-        score_mass.insert(ip.clone(), ((score_mass.lookup(ip) ?? 0) + (r.score_in ?? 0)))
-        if ((r.score_in ?? 0) >= threshold) {
-            blocked.insert(ip.clone(), ((blocked.lookup(ip) ?? 0) + 1))
+        let found: Option<u64> = .None
+        if slot_of.get_view(ipi) is .Some(sl) {
+            found = .Some(sl.to_owned())
         }
-        let verdict: str = match derived.lookup(r.unique_id.clone()) {
-            .Some(st) => st.verdict.clone(),
-            .None => "no-alerts",
+        let slot: u64 = match found {
+            .Some(sl) => sl,
+            .None => {
+                let sl: u64 = ips.len()
+                let _ = slot_of.insert(ipi, sl)
+                ips.push(IpAcc {
+                    ip: ipi,
+                    requests: 0,
+                    score_mass: 0,
+                    blocked: 0,
+                    alerts: 0,
+                    labels: Map.new<u64, i64>(),
+                    labels_first: Map.new<u64, u64>(),
+                })
+                sl
+            },
         }
-        labels.insert((ip.clone(), verdict.clone()), ((labels.lookup((ip, verdict)) ?? 0) + 1))
-    }
-    // attribute each alert to its request's source IP
-    let alerts_per_uid: Map<str, i64> = Map.new<str, i64>()
-    let alerts = fpwb.db.alerts_iter(pid, .None, true)?
-    for a in alerts {
-        alerts_per_uid.insert(a.unique_id.clone(), ((alerts_per_uid.lookup(a.unique_id) ?? 0) + 1))
-    }
-    let uid_ip: Map<str, str> = Map.new<str, str>()
-    for r in reqs {
-        uid_ip.insert(r.unique_id.clone(), (r.client_ip ?? "?").clone())
-    }
-    let alert_counts: Map<str, i64> = Map.new<str, i64>()
-    for pair in alerts_per_uid.entries() {
-        let ip: Option<str> = uid_ip.lookup(pair.0)
-        if ip is .Some(v) {
-            alert_counts.insert(v.clone(), ((alert_counts.lookup(v) ?? 0) + pair.1))
+        let u: u64 = intern(mut uid_index, mut uid_text, r.unique_id)
+        if u >= uid_total.len() {
+            uid_slot.push(slot)
+            uid_total.push(0)
+            uid_tp.push(0)
+            uid_fp.push(0)
+        }
+        let score: i64 = r.score_in ?? 0
+        ips[slot].requests += 1
+        ips[slot].score_mass += score
+        if score >= threshold {
+            ips[slot].blocked += 1
         }
     }
-    // assemble rows, sorted by (-score_mass, -requests); ties keep
-    // first-seen order (Python's stable sorted over insertion order)
-    let entries: Vec<(i64, i64, u64, str)> = Vec.new<(i64, i64, u64, str)>()
-    for pair in requests.entries() {
-        let ip: str = pair.0.clone()
-        let mass: i64 = (score_mass.lookup(ip) ?? 0).clone()
-        let nreq: i64 = pair.1
-        let first: u64 = ip_first.lookup(ip) ?? 0u64
-        entries.push((0 - mass, 0 - nreq, first, ip))
+    for a in ev.alerts {
+        if fpwb.parsers.is_custom_rule(a.rule_id) {
+            continue
+        }
+        let u: u64 = interned(uid_index, a.unique_id) ?? continue
+        if u < uid_total.len() {
+            uid_total[u] += 1
+            let lab: Option<str> = a.label
+            if lab == .Some(TP) {
+                uid_tp[u] += 1
+            }
+            if lab == .Some(FP) {
+                uid_fp[u] += 1
+            }
+        }
+    }
+    // each request's derived verdict (the rule of request_stats), its
+    // alerts, and its label under its address
+    let lab_index: Map<str, u64> = Map.new<str, u64>()
+    let lab_text: Vec<str> = Vec.new<str>()
+    loop (u: u64 = 0) {
+        if u >= uid_total.len() {
+            break
+        }
+        let total: i64 = uid_total[u]
+        let unreviewed: i64 = total - uid_tp[u] - uid_fp[u]
+        let verdict: str = if uid_tp[u] > 0 {
+            TP
+        } else {
+            if total > 0 && unreviewed == 0 {
+                FP
+            } else {
+                if uid_fp[u] > 0 {
+                    "partial"
+                } else {
+                    if total == 0 {
+                        "no-alerts"
+                    } else {
+                        "unreviewed"
+                    }
+                }
+            }
+        }
+        let slot: u64 = uid_slot[u]
+        ips[slot].alerts += total
+        let lab: u64 = intern(mut lab_index, mut lab_text, verdict)
+        count_label(mut ips[slot].labels, mut ips[slot].labels_first, lab, u)
+        continue(u + 1u64)
+    }
+    // rows by (-score mass, -requests); ties keep first-seen order
+    let entries: Vec<(u64, i64, i64, u64)> = Vec.new<(u64, i64, i64, u64)>()
+    for slot in 0..ips.len() {
+        entries.push((slot, 0 - ips[slot].score_mass, 0 - ips[slot].requests, slot))
     }
     entries.sort_by { a, b =>
-        if a.0 < b.0 {
+        if a.1 < b.1 {
             std.Ordering.Less
         } else {
-            if a.0 > b.0 {
+            if a.1 > b.1 {
                 std.Ordering.Greater
             } else {
-                if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
+                if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else {
+                    if a.3 < b.3 { std.Ordering.Less } else if a.3 > b.3 { std.Ordering.Greater } else { std.Ordering.Equal }
+                }
             }
         }
     }
     let out: Vec<IpStat> = Vec.new<IpStat>()
-    for ei in 0..entries.len() {
-        let e = entries[ei]
-        let ip: str = e.3.clone()
-        let label_rows: Vec<(str, i64, u64)> = Vec.new<(str, i64, u64)>()
-        let label_first: Map<str, u64> = Map.new<str, u64>()
-        for pair in labels.entries() {
-            if pair.0.0 == ip {
-                if !label_first.contains(pair.0.1) {
-                    label_first.insert(pair.0.1.clone(), label_rows.len())
-                }
-                label_rows.push((pair.0.1.clone(), pair.1, (label_first.lookup(pair.0.1) ?? 0u64)))
-            }
+    for e in entries {
+        let slot: u64 = e.0
+        // the verdicts in the order they were first met on this address
+        let label_order: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+        for pair in ips[slot].labels.entries() {
+            label_order.push((pair.0, (ips[slot].labels_first.lookup(pair.0) ?? 0u64)))
         }
-        label_rows.sort_by { a, b =>
-            if a.2 < b.2 {
-                std.Ordering.Less
-            } else {
-                if a.2 > b.2 {
-                    std.Ordering.Greater
-                } else {
-                    std.Ordering.Equal
-                }
-            }
-        }
+        label_order.sort_by { a, b => if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal } }
         let label_counts: Vec<(str, u64)> = Vec.new<(str, u64)>()
-        for lr in label_rows {
-            label_counts.push((lr.0.clone(), lr.1.to_u64()))
+        for lo in label_order {
+            label_counts.push((lab_text[lo.0].clone(), (ips[slot].labels.lookup(lo.0) ?? 0i64).to_u64()))
         }
         out.push(IpStat {
-            ip: ip,
-            requests: (requests.lookup(ip) ?? 0).to_u64(),
-            score_mass: (score_mass.lookup(ip) ?? 0),
-            alerts: (alert_counts.lookup(ip) ?? 0).to_u64(),
-            blocked: (blocked.lookup(ip) ?? 0).to_u64(),
+            ip: ip_text[ips[slot].ip].clone(),
+            requests: ips[slot].requests.to_u64(),
+            score_mass: ips[slot].score_mass,
+            alerts: ips[slot].alerts.to_u64(),
+            blocked: ips[slot].blocked.to_u64(),
             labels: label_counts,
         })
     }
@@ -2356,30 +2424,122 @@ pub struct DuplicatesReport {
 /// that order — same answers, no per-request Vec accumulator.
 pub fn duplicates_report(pid: i64) -> DuplicatesReport
 needs { sql.Db } fails { sql.Error } {
-    let alerts = fpwb.db.alerts_iter(pid, .None, true)?
-    let entries: Vec<(str, i64, str, str, str)> = Vec.new<(str, i64, str, str, str)>()
-    for ai in 0..alerts.len() {
-        let a: fpwb.db.Alert = alerts[ai]
-        entries.push((a.unique_id.clone(), a.rule_id, (a.target ?? "").clone(),
-            (a.matched_value ?? "").clone(), (a.full_value ?? "").clone()))
+    duplicates_report_in(fpwb.db.evidence(pid)?)
+}
+
+/// One (rule, target) of the identical-alert half, as the report
+/// accumulates it.
+priv struct IdentAcc {
+    rule: i64
+    /// the target's index
+    target: u64
+    /// position of its first run in the sorted order
+    first: u64
+    groups: i64
+    max_instances: i64
+    alerts: i64
+    /// request indexes carrying such a group
+    uids: Set<u64>
+}
+
+/// One parameter of the parameter-pollution half.
+priv struct HppAcc {
+    /// the parameter name's index
+    param: u64
+    /// position of its first qualifying run in the sorted order
+    first: u64
+    /// requests carrying several distinct values of it
+    uids: Set<u64>
+    /// value indexes: the smallest distinct values of each such request
+    values: Set<u64>
+    /// requests where rule 921180 flagged the parameter's counter
+    rule_uids: Set<u64>
+}
+
+/// `duplicates_report` over evidence the page has loaded.
+///
+/// Every text is indexed once; the counters live per (rule, target) and
+/// per parameter (IdentAcc, HppAcc), with space reserved per row. The
+/// alerts are still sorted by request (in text order) and rule and the
+/// groups read off as runs of equal neighbours, exactly as before —
+/// which neighbours line up depends on that sort, so its comparison and
+/// its input order are kept. (The first version keyed its sets by text,
+/// counted each row's requests by rescanning them, and read the
+/// cross-linked rule with a second query.)
+pub fn duplicates_report_in(ev: fpwb.db.Evidence) -> DuplicatesReport {
+    let uid_index: Map<str, u64> = Map.new<str, u64>()
+    let uid_text: Vec<str> = Vec.new<str>()
+    let tgt_index: Map<str, u64> = Map.new<str, u64>()
+    let tgt_text: Vec<str> = Vec.new<str>()
+    let val_index: Map<str, u64> = Map.new<str, u64>()
+    let val_text: Vec<str> = Vec.new<str>()
+    // 1. identical: byte-identical alerts on one request.
+    // entries: (rule, request, target, matched value, full value)
+    let entries: Vec<(i64, u64, u64, u64, u64)> = Vec.new<(i64, u64, u64, u64, u64)>()
+    for a in ev.alerts {
+        if fpwb.parsers.is_custom_rule(a.rule_id) {
+            continue
+        }
+        let uid: u64 = intern(mut uid_index, mut uid_text, a.unique_id)
+        let tgt: u64 = if a.target is .Some(t) {
+            intern(mut tgt_index, mut tgt_text, t)
+        } else {
+            intern(mut tgt_index, mut tgt_text, "")
+        }
+        let mv: u64 = if a.matched_value is .Some(v) {
+            intern(mut val_index, mut val_text, v)
+        } else {
+            intern(mut val_index, mut val_text, "")
+        }
+        let fv: u64 = if a.full_value is .Some(v) {
+            intern(mut val_index, mut val_text, v)
+        } else {
+            intern(mut val_index, mut val_text, "")
+        }
+        entries.push((a.rule_id, uid, tgt, mv, fv))
     }
-    entries.sort_by { a, b =>
-        if a.0 < b.0 {
+    // each request's position in the text order of the request ids
+    let by_text: Vec<u64> = Vec.new<u64>()
+    loop (i: u64 = 0) {
+        if i >= uid_text.len() {
+            break
+        }
+        by_text.push(i)
+        continue(i + 1u64)
+    }
+    by_text.sort_by { a, b =>
+        if uid_text[a] < uid_text[b] {
             std.Ordering.Less
         } else {
-            if a.0 > b.0 {
+            if uid_text[a] > uid_text[b] {
                 std.Ordering.Greater
             } else {
-                if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal }
+                std.Ordering.Equal
             }
         }
     }
-    // 1. identical: byte-identical alerts on one request
-    let ident_groups: Map<(i64, str), i64> = Map.new<(i64, str), i64>()
-    let ident_requests: Set<(i64, str, str)> = Set.new<(i64, str, str)>()
-    let ident_max: Map<(i64, str), i64> = Map.new<(i64, str), i64>()
-    let ident_alerts: Map<(i64, str), i64> = Map.new<(i64, str), i64>()
-    let ident_first: Map<(i64, str), u64> = Map.new<(i64, str), u64>()
+    let rank: Vec<u64> = Vec.filled<u64>(uid_text.len(), 0u64)
+    loop (pos: u64 = 0) {
+        if pos >= by_text.len() {
+            break
+        }
+        rank[by_text[pos]] = pos
+        continue(pos + 1u64)
+    }
+    // sorted by request (text order), then rule — and by nothing else
+    entries.sort_by { a, b =>
+        if rank[a.1] < rank[b.1] {
+            std.Ordering.Less
+        } else {
+            if rank[a.1] > rank[b.1] {
+                std.Ordering.Greater
+            } else {
+                if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    let ident_slot: Map<(i64, u64), u64> = Map.new<(i64, u64), u64>()
+    let idents: Vec<IdentAcc> = Vec.new<IdentAcc>()
     loop (i: u64 = 0) {
         if i >= entries.len() {
             break
@@ -2397,82 +2557,131 @@ needs { sql.Db } fails { sql.Error } {
         }
         let count: u64 = k - i
         if count > 1u64 {
-            let key: (i64, str) = (e.1, e.2.clone())
-            if !ident_groups.contains(key) {
-                ident_first.insert(key.clone(), i)
+            let key: (i64, u64) = (e.0, e.2)
+            let found: Option<u64> = .None
+            if ident_slot.get_view(key) is .Some(sl) {
+                found = .Some(sl.to_owned())
             }
-            ident_groups.insert(key.clone(), ((ident_groups.lookup(key) ?? 0) + 1))
-            let _ = ident_requests.insert((e.1, e.2.clone(), e.0.clone()))
-            let mx: i64 = ident_max.lookup(key) ?? 0
-            if count.to_i64() > mx {
-                ident_max.insert(key.clone(), count.to_i64())
+            let slot: u64 = match found {
+                .Some(sl) => sl,
+                .None => {
+                    let sl: u64 = idents.len()
+                    let _ = ident_slot.insert(key, sl)
+                    idents.push(IdentAcc {
+                        rule: e.0,
+                        target: e.2,
+                        first: i,
+                        groups: 0,
+                        max_instances: 0,
+                        alerts: 0,
+                        uids: Set.new<u64>(),
+                    })
+                    sl
+                },
             }
-            ident_alerts.insert(key.clone(), ((ident_alerts.lookup(key) ?? 0) + count.to_i64()))
+            idents[slot].groups += 1
+            if count.to_i64() > idents[slot].max_instances {
+                idents[slot].max_instances = count.to_i64()
+            }
+            idents[slot].alerts += count.to_i64()
+            let _ = idents[slot].uids.insert(e.1)
         }
         continue(k)
     }
-    let ident_rows: Vec<(i64, u64, u64, (i64, str))> = Vec.new<(i64, u64, u64, (i64, str))>()
-    for pair in ident_alerts.entries() {
-        ident_rows.push((0 - pair.1, (ident_first.lookup(pair.0) ?? 0u64), 0u64, pair.0.clone()))
+    // rows by alert count (most first); ties keep first-seen order
+    let ident_order: Vec<(u64, i64, u64)> = Vec.new<(u64, i64, u64)>()
+    for slot in 0..idents.len() {
+        ident_order.push((slot, 0 - idents[slot].alerts, idents[slot].first))
     }
-    ident_rows.sort_by { a, b =>
-        if a.0 < b.0 {
+    ident_order.sort_by { a, b =>
+        if a.1 < b.1 {
             std.Ordering.Less
         } else {
-            if a.0 > b.0 {
+            if a.1 > b.1 {
                 std.Ordering.Greater
             } else {
-                if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal }
+                if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
             }
         }
     }
     let identical: Vec<IdenticalDup> = Vec.new<IdenticalDup>()
-    for r in ident_rows {
-        let key: (i64, str) = r.3.clone()
-        let reqs: u64 = 0u64
-        for pr in ident_requests.items_view() {
-            if pr.0 == key.0 && pr.1 == key.1 {
-                reqs += 1u64
-            }
-        }
+    for o in ident_order {
+        let slot: u64 = o.0
         identical.push(IdenticalDup {
-            rule_id: key.0,
-            target: key.1,
-            groups: (ident_groups.lookup(key) ?? 0).to_u64(),
-            requests: reqs,
-            max_instances: (ident_max.lookup(key) ?? 0).to_u64(),
-            alerts: (ident_alerts.lookup(key) ?? 0).to_u64(),
+            rule_id: idents[slot].rule,
+            target: tgt_text[idents[slot].target].clone(),
+            groups: idents[slot].groups.to_u64(),
+            requests: idents[slot].uids.len(),
+            max_instances: idents[slot].max_instances.to_u64(),
+            alerts: idents[slot].alerts.to_u64(),
         })
     }
-    DuplicatesReport { identical: identical, hpp: hpp_rows(pid, alerts)? }
-}
 
-/// The hpp half of the duplicates report: the same ARGS param with
-/// distinct values in one request, from the sorted alert entries.
-priv fn hpp_rows(pid: i64, alerts: Vec<fpwb.db.Alert>) -> Vec<HppDup>
-needs { sql.Db } fails { sql.Error } {
-    // (uid, param) runs, sorted; within a run the distinct full_values
-    let keys: Vec<(str, str, str)> = Vec.new<(str, str, str)>()
-    for a in alerts {
-        let target: str = (a.target ?? "").clone()
-        if target.starts_with("ARGS:") {
-            keys.push((a.unique_id.clone(), target[5..].clone(), (a.full_value ?? "").clone()))
+    // 2. hpp: the same ARGS:<name> target with several distinct values
+    // within one request. keys: (request, parameter, full value)
+    let prm_index: Map<str, u64> = Map.new<str, u64>()
+    let prm_text: Vec<str> = Vec.new<str>()
+    let keys: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
+    for a in ev.alerts {
+        if fpwb.parsers.is_custom_rule(a.rule_id) {
+            continue
         }
-    }
-    keys.sort_by { a, b =>
-        if a.0 < b.0 {
-            std.Ordering.Less
-        } else {
-            if a.0 > b.0 {
-                std.Ordering.Greater
-            } else {
-                if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal }
+        if a.target is .Some(t) {
+            if t.starts_with("ARGS:") {
+                let prm: u64 = intern(mut prm_index, mut prm_text, t[5..t.len()].clone())
+                let fv: u64 = if a.full_value is .Some(v) {
+                    interned(val_index, v) ?? 0u64
+                } else {
+                    interned(val_index, "") ?? 0u64
+                }
+                let uid: u64 = interned(uid_index, a.unique_id) ?? 0u64
+                keys.push((uid, prm, fv))
             }
         }
     }
-    let hpp_requests: Set<(str, str)> = Set.new<(str, str)>()
-    let hpp_values: Set<(str, str)> = Set.new<(str, str)>()
-    let hpp_first: Map<str, u64> = Map.new<str, u64>()
+    // the parameters' positions in text order (the sort compares names)
+    let prm_by_text: Vec<u64> = Vec.new<u64>()
+    loop (i: u64 = 0) {
+        if i >= prm_text.len() {
+            break
+        }
+        prm_by_text.push(i)
+        continue(i + 1u64)
+    }
+    prm_by_text.sort_by { a, b =>
+        if prm_text[a] < prm_text[b] {
+            std.Ordering.Less
+        } else {
+            if prm_text[a] > prm_text[b] {
+                std.Ordering.Greater
+            } else {
+                std.Ordering.Equal
+            }
+        }
+    }
+    let prm_rank: Vec<u64> = Vec.filled<u64>(prm_text.len(), 0u64)
+    loop (pos: u64 = 0) {
+        if pos >= prm_by_text.len() {
+            break
+        }
+        prm_rank[prm_by_text[pos]] = pos
+        continue(pos + 1u64)
+    }
+    let empty_value: u64 = interned(val_index, "") ?? 0u64
+    // sorted by request (text order), then parameter (text order)
+    keys.sort_by { a, b =>
+        if rank[a.0] < rank[b.0] {
+            std.Ordering.Less
+        } else {
+            if rank[a.0] > rank[b.0] {
+                std.Ordering.Greater
+            } else {
+                if prm_rank[a.1] < prm_rank[b.1] { std.Ordering.Less } else if prm_rank[a.1] > prm_rank[b.1] { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    let hpp_slot: Map<u64, u64> = Map.new<u64, u64>()
+    let hpps: Vec<HppAcc> = Vec.new<HppAcc>()
     loop (i: u64 = 0) {
         if i >= keys.len() {
             break
@@ -2488,102 +2697,108 @@ needs { sql.Db } fails { sql.Error } {
             }
             break k
         }
-        let distinct: Set<str> = Set.new<str>()
+        let distinct: Set<u64> = Set.new<u64>()
         loop (j: u64 = i) {
             if j >= k {
                 break
             }
-            let f = keys[j]
-            if !f.2.is_empty() {
-                let _ = distinct.insert(f.2.clone())
+            let v: u64 = keys[j].2
+            if v != empty_value {
+                let _ = distinct.insert(v)
             }
             continue(j + 1u64)
         }
         if distinct.len() > 1u64 {
-            if !hpp_first.contains(e.1) {
-                hpp_first.insert(e.1.clone(), i)
+            let found: Option<u64> = .None
+            if hpp_slot.get_view(e.1) is .Some(sl) {
+                found = .Some(sl.to_owned())
             }
-            let _ = hpp_requests.insert((e.1.clone(), e.0.clone()))
-            let sorted_vals: Vec<str> = Vec.new<str>()
+            let slot: u64 = match found {
+                .Some(sl) => sl,
+                .None => {
+                    let sl: u64 = hpps.len()
+                    let _ = hpp_slot.insert(e.1, sl)
+                    hpps.push(HppAcc {
+                        param: e.1,
+                        first: i,
+                        uids: Set.new<u64>(),
+                        values: Set.new<u64>(),
+                        rule_uids: Set.new<u64>(),
+                    })
+                    sl
+                },
+            }
+            let _ = hpps[slot].uids.insert(e.0)
+            // the request's smallest distinct values, by text
+            let smallest: Vec<str> = Vec.new<str>()
             for v in distinct.items_view() {
-                sorted_vals.push(v.clone())
+                smallest.push(val_text[v].clone())
             }
-            sorted_vals.sort()
-            let lim: u64 = if sorted_vals.len() < 5u64 { sorted_vals.len() } else { 5u64 }
+            smallest.sort()
+            let lim: u64 = if smallest.len() < 5u64 { smallest.len() } else { 5u64 }
             loop (vi: u64 = 0) {
                 if vi >= lim {
                     break
                 }
-                let _ = hpp_values.insert((e.1.clone(), sorted_vals[vi].clone()))
+                if interned(val_index, smallest[vi]) is .Some(v) {
+                    let _ = hpps[slot].values.insert(v)
+                }
                 continue(vi + 1u64)
             }
         }
         continue(k)
     }
-    // cross-link: rule 921180 detections per parameter name
-    let hpp_rule: Set<(str, str)> = Set.new<(str, str)>()
-    for a in fpwb.db.alerts_iter(pid, .Some(921180), true)? {
-        let target: str = (a.target ?? "").clone()
-        if target.starts_with("TX:paramcounter_ARGS_NAMES:") {
-            let at: u64 = (target.find("ARGS_NAMES:") ?? 0u64) + "ARGS_NAMES:".len()
-            let name: str = target[at..].clone()
-            let _ = hpp_rule.insert((name, a.unique_id.clone()))
+    // cross-link: rule 921180 detections per parameter name, from the
+    // same alerts
+    for a in ev.alerts {
+        if a.rule_id != 921180 {
+            continue
         }
-    }
-    // assemble, sorted by -requests (ties: first-seen)
-    let params: Set<str> = Set.new<str>()
-    for pr in hpp_requests.items_view() {
-        let _ = params.insert(pr.0.clone())
-    }
-    let rows: Vec<(i64, u64, str)> = Vec.new<(i64, u64, str)>()
-    for p in params.items_view() {
-        let pc: str = p.clone()
-        let reqs: u64 = 0
-        for pr in hpp_requests.items_view() {
-            if pr.0 == pc {
-                reqs += 1u64
+        if a.target is .Some(t) {
+            if t.starts_with("TX:paramcounter_ARGS_NAMES:") {
+                let at: u64 = (t.find("ARGS_NAMES:") ?? 0u64) + "ARGS_NAMES".len() + 1u64
+                let name: u64 = intern(mut prm_index, mut prm_text, t[at..t.len()].clone())
+                let uid: u64 = interned(uid_index, a.unique_id) ?? 0u64
+                let found: Option<u64> = .None
+                if hpp_slot.get_view(name) is .Some(sl) {
+                    found = .Some(sl.to_owned())
+                }
+                if found is .Some(sl) {
+                    let _ = hpps[sl].rule_uids.insert(uid)
+                }
             }
         }
-        rows.push((0 - reqs.to_i64(), (hpp_first.lookup(pc) ?? 0u64), pc))
     }
-    rows.sort_by { a, b =>
-        if a.0 < b.0 {
+    // rows by request count (most first); ties keep first-seen order
+    let hpp_order: Vec<(u64, i64, u64)> = Vec.new<(u64, i64, u64)>()
+    for slot in 0..hpps.len() {
+        hpp_order.push((slot, 0 - hpps[slot].uids.len().to_i64(), hpps[slot].first))
+    }
+    hpp_order.sort_by { a, b =>
+        if a.1 < b.1 {
             std.Ordering.Less
         } else {
-            if a.0 > b.0 {
+            if a.1 > b.1 {
                 std.Ordering.Greater
             } else {
-                if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal }
+                if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
             }
         }
     }
-    let out: Vec<HppDup> = Vec.new<HppDup>()
-    for ri in 0..rows.len() {
-        let r = rows[ri]
-        let name: str = r.2.clone()
-        let values: Vec<str> = Vec.new<str>()
-        for pv in hpp_values.items_view() {
-            if pv.0 == name {
-                values.push(pv.1.clone())
-            }
-        }
-        values.sort()
+    let hpp: Vec<HppDup> = Vec.new<HppDup>()
+    for o in hpp_order {
+        let slot: u64 = o.0
+        let values: Vec<str> = sorted_texts(val_text, hpps[slot].values)
         let lim: u64 = if values.len() < 4u64 { values.len() } else { 4u64 }
         let top_values: Vec<str> = values.slice(0, lim)
-        let rule_reqs: u64 = 0
-        for pr in hpp_rule.items_view() {
-            if pr.0 == name {
-                rule_reqs += 1u64
-            }
-        }
-        out.push(HppDup {
-            param: name,
-            requests: (0 - r.0).to_u64(),
+        hpp.push(HppDup {
+            param: prm_text[hpps[slot].param].clone(),
+            requests: hpps[slot].uids.len(),
             values: top_values,
-            hpp_rule_requests: rule_reqs,
+            hpp_rule_requests: hpps[slot].rule_uids.len(),
         })
     }
-    out
+    DuplicatesReport { identical: identical, hpp: hpp }
 }
 
 // ------------------------------------------------------------- pivot / hunt

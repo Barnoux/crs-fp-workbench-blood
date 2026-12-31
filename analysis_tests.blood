@@ -1502,3 +1502,132 @@ test "the pivot fold allocates only for new keys" {
         assert allocs < 60_000u64
     }
 }
+
+// ---------------------------------------------------------- source IPs: pins
+//
+// The source-IP view is restructured for speed (the same method as the
+// pivot): each address keeps its own counters, and the requests' verdicts
+// are derived from the loaded alerts instead of a second query. The whole
+// view is pinned as one hash at two thresholds, and in a state with both
+// false-positive and true-positive judgments so every verdict appears.
+
+/// Every field of the source-IP view, as one text.
+fn ip_digest(rows: Vec<IpStat>) -> str {
+    let out: str = std.text.with_capacity(2048)
+    for r in rows {
+        out.push("${r.ip}|${r.requests}|${r.score_mass}|${r.alerts}|${r.blocked}|")
+        for l in r.labels {
+            out.push("${l.0}:${l.1},")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// The web layer's broad true-positive action: record the verdict, then
+/// fill only the unreviewed alerts matching the pattern.
+fn apply_tp_pattern(pid: i64, kind: str, value: str, note: str)
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let vid: i64 = fpwb.db.add_verdict(pid, kind.clone(), value.clone(), TP, .Some(note.clone()))?
+    let matched: Vec<fpwb.db.Alert> = alerts_for_pattern(pid, kind, value, .None)?
+    let ids: Vec<i64> = Vec.new<i64>()
+    for a in matched {
+        if a.label is .None {
+            ids.push(a.id)
+        }
+    }
+    fpwb.db.bulk_set_alert_label(pid, ids, .Some(TP), .Some(note.clone()), .Some("verdict:${vid}"))?
+}
+
+@timeout(ms: 180000)
+test "the source-IP view matches the reference hashes" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let at5: u64 = fnv1a(ip_digest(ip_overview(pid, 5)?))
+        let at40: u64 = fnv1a(ip_digest(ip_overview(pid, 40)?))
+        apply_fp_pattern(pid, "param", "fields[]", "n1")?
+        apply_tp_pattern(pid, "payload", "union select * from users", "n2")?
+        let judged: u64 = fnv1a(ip_digest(ip_overview(pid, 5)?))
+        // the hashes of the demo's source-IP view as the first port computed them
+        assert at5 == 3156230752865829411u64
+        assert at40 == 3378514103179954852u64
+        assert judged == 13474622842522460016u64
+    }
+}
+
+// The source-IP view allocates for what it keeps — an address, a request
+// or a verdict seen for the first time — and not several copies of each
+// text per request. The budget is heap allocations for the view at
+// threshold 5 over the demo's evidence, already loaded.
+
+@timeout(ms: 180000)
+test "the source-IP view allocates only for new keys" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let ev = fpwb.db.evidence(pid)?
+        let warm = ip_overview_in(ev, 5)
+        assert warm.len() > 0u64
+        let allocs0: u64 = std.perf.heap_allocs()
+        let rows = ip_overview_in(ev, 5)
+        let allocs: u64 = std.perf.heap_allocs() - allocs0
+        let _ = dbg(allocs)
+        assert rows.len() == warm.len()
+        assert allocs < 30_000u64
+    }
+}
+
+// ------------------------------------------------------- duplicates: pins
+//
+// The duplicates report keeps its counters per (rule, target) and per
+// parameter instead of rescanning sets keyed by text for every row, and
+// takes the one rule it cross-links from the loaded alerts instead of a
+// second query. The whole report is pinned as one hash.
+
+/// Every field of the duplicates report, as one text.
+fn duplicates_digest(d: DuplicatesReport) -> str {
+    let out: str = std.text.with_capacity(2048)
+    for r in d.identical {
+        out.push("I${r.rule_id}|${r.target}|${r.groups}|${r.requests}|${r.max_instances}|${r.alerts}\n")
+    }
+    out.push("|\n")
+    for r in d.hpp {
+        out.push("H${r.param}|${r.requests}|${r.hpp_rule_requests}|")
+        for v in r.values {
+            out.push("${v},")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+@timeout(ms: 180000)
+test "the duplicates report matches the reference hash" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let h: u64 = fnv1a(duplicates_digest(duplicates_report(pid)?))
+        // the hash of the demo's report as the first port computed it
+        assert h == 2630620978895536067u64
+    }
+}
+
+// The duplicates report allocates for what it keeps — a request, a
+// target or a value seen for the first time — and not several copies of
+// each text per alert. The budget is heap allocations for the report
+// over the demo's evidence, already loaded.
+
+@timeout(ms: 180000)
+test "the duplicates report allocates only for new keys" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let ev = fpwb.db.evidence(pid)?
+        let warm = duplicates_report_in(ev)
+        assert warm.identical.len() > 0u64 && warm.hpp.len() > 0u64
+        let allocs0: u64 = std.perf.heap_allocs()
+        let d = duplicates_report_in(ev)
+        let allocs: u64 = std.perf.heap_allocs() - allocs0
+        let _ = dbg(allocs)
+        assert d.identical.len() == warm.identical.len()
+        assert d.hpp.len() == warm.hpp.len()
+        assert allocs < 40_000u64
+    }
+}
