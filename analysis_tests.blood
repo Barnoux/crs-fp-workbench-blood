@@ -1248,3 +1248,184 @@ test "the endpoint queue's fold allocates only for new keys" {
         assert allocs < 60_000u64
     }
 }
+
+// ----------------------------------------------- cluster detail: pins
+//
+// The cluster page's hunt tables are restructured for speed (the scan's
+// string-keyed collections become indexed once per distinct text, and
+// each payload and sub-split keeps its own collections instead of every
+// row rescanning the flat sets). The whole detail of the five largest
+// clusters is pinned as one hash per cluster, every field included, in
+// two states: the fresh demo, and after three judgment patterns (so the
+// verdict fields are exercised).
+
+/// FNV-1a over a text's UTF-8 bytes (the multiplication wraps).
+@overflow(wrap)
+fn fnv1a(text: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let b: [u8] = text
+    for i in 0..b.len() {
+        h = (h ^ b[i].to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+/// A verdict's id, or -1 when there is none.
+fn vid(v: Option<fpwb.db.Verdict>) -> i64 {
+    if v is .Some(x) {
+        x.id
+    } else {
+        -1
+    }
+}
+
+/// Every field of a cluster detail, as one text (order-independent
+/// collections sorted).
+fn cluster_digest(d: ClusterDetail) -> str {
+    let out: str = std.text.with_capacity(8192)
+    out.push("${d.rule_id}|${d.msg}|${d.pl ?? -1}|${d.attack_class ?? ""}|${d.severity ?? ""}|${d.n}|${d.mass}|${d.reqs}|${d.n_fp}|${d.n_tp}|${d.n_unreviewed}|${d.mass_fp}|${d.n_unique_matches}|${d.n_duplicate_alerts}|")
+    for t in d.tags {
+        out.push("${t},")
+    }
+    out.push("|")
+    let uids: Vec<str> = Vec.new<str>()
+    for u in d.uids.items_view() {
+        uids.push(u.clone())
+    }
+    uids.sort()
+    for u in uids {
+        out.push("${u},")
+    }
+    out.push("|")
+    for x in d.uris {
+        out.push("${x.0}:${x.1},")
+    }
+    out.push("|")
+    for x in d.targets {
+        out.push("${x.0}:${x.1},")
+    }
+    out.push("|")
+    for p in d.payloads {
+        out.push("P${p.value}|${p.count}|${p.reqs}|")
+        for x in p.labels {
+            out.push("${x.0}:${x.1},")
+        }
+        out.push("|${vid(p.verdict)}|${p.verdict_open}|${p.x_reqs}|")
+        for r in p.x_rules {
+            out.push("${r},")
+        }
+        out.push("|${p.is_param}|")
+        for x in p.params {
+            out.push("${x},")
+        }
+        out.push("|")
+        for x in p.body_params {
+            out.push("${x},")
+        }
+        out.push("|${p.tx_param ?? ""}|${vid(p.tx_param_verdict)}|")
+        for x in p.samples {
+            out.push("${x},")
+        }
+        out.push("\n")
+    }
+    out.push("|")
+    for c in d.combos {
+        out.push("C${c.uri}|${c.target}|${c.count}|${c.reqs}|")
+        for x in c.labels {
+            out.push("${x.0}:${x.1},")
+        }
+        out.push("|${vid(c.verdict)}|${c.verdict_open}|${c.x_reqs}|")
+        for r in c.x_rules {
+            out.push("${r},")
+        }
+        out.push("|${c.n_uris}|")
+        for x in c.uri_examples {
+            out.push("${x},")
+        }
+        out.push("|")
+        for x in c.uri_list {
+            out.push("${x},")
+        }
+        out.push("|")
+        for x in c.body_params {
+            out.push("${x},")
+        }
+        out.push("|")
+        for x in c.covered_body_params {
+            out.push("${x},")
+        }
+        out.push("\n")
+    }
+    out.push("|")
+    let keys: Vec<(str, str)> = Vec.new<(str, str)>()
+    for k in d.combo_keys.items_view() {
+        keys.push((k.0.clone(), k.1.clone()))
+    }
+    keys.sort()
+    for k in keys {
+        out.push("${k.0}\t${k.1};")
+    }
+    out.push("|${d.n_exact_combos}|")
+    for k in d.exact_combos {
+        out.push("${k.0}\t${k.1};")
+    }
+    out.push("|")
+    for r in d.residual_rules {
+        out.push("${r.0}:${r.1},")
+    }
+    out
+}
+
+/// Hash every field of the five largest clusters' details.
+fn cluster_hashes(pid: i64, alerts: Vec<fpwb.db.Alert>) -> Vec<u64> needs { sql.Db } fails { sql.Error } {
+    let rules: Vec<i64> = [920273i64, 942432i64, 942450i64, 921180i64, 942431i64]
+    let out: Vec<u64> = Vec.new<u64>()
+    for r in rules {
+        let d: ClusterDetail = cluster_detail(pid, r, .Some(alerts.view_of()))? ?? return out
+        out.push(fnv1a(cluster_digest(d)))
+    }
+    out
+}
+
+@timeout(ms: 180000)
+test "the five largest clusters' details match the reference hashes" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let alerts: Vec<fpwb.db.Alert> = fpwb.db.alerts_iter(pid, .None, true)?
+        let fresh: Vec<u64> = cluster_hashes(pid, alerts.clone())?
+        // three judgment patterns: a parameter, a payload, and the
+        // parameter behind the HPP rule's name echo
+        apply_fp_pattern(pid, "param", "fields[]", "n1")?
+        apply_fp_pattern(pid, "payload", "0x034", "n2")?
+        apply_fp_pattern(pid, "param", "keys", "n3")?
+        let alerts2: Vec<fpwb.db.Alert> = fpwb.db.alerts_iter(pid, .None, true)?
+        let judged: Vec<u64> = cluster_hashes(pid, alerts2)?
+        assert fresh.len() == 5u64
+        assert judged.len() == 5u64
+        // the hashes of the demo clusters as the first port computed them
+        assert fresh == [1173664006431923213u64, 16897944362718115381u64, 15105759807421318266u64, 6187676290790034915u64, 14777719630900971438u64]
+        assert judged == [1093145509832803711u64, 5806080679327700864u64, 14277898016886483077u64, 15078979265509267223u64, 14777719630900971438u64]
+    }
+}
+
+// The cluster scan allocates for what it keeps — a request, a URI, a
+// target or a payload value seen for the first time — and not several
+// copies of each per alert. The budget is heap allocations for the
+// detail of the largest cluster (12,961 alerts) over the project's
+// alerts, already loaded.
+
+@timeout(ms: 180000)
+test "the cluster scan allocates only for new keys" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = seed_demo()?
+        let alerts: Vec<fpwb.db.Alert> = fpwb.db.alerts_iter(pid, .None, true)?
+        let warm = cluster_detail(pid, 920273, .Some(alerts.view_of()))?
+        assert warm is .Some(_)
+        let allocs0: u64 = std.perf.heap_allocs()
+        let d = cluster_detail(pid, 920273, .Some(alerts.view_of()))?
+        let allocs: u64 = std.perf.heap_allocs() - allocs0
+        let _ = dbg(allocs)
+        assert d is .Some(_)
+        assert allocs < 300_000u64
+    }
+}
