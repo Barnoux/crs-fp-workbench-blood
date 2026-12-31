@@ -257,44 +257,34 @@ test "a log line is read in a few passes" {
                 break
             }
         }
-        assert parse_access_line(a_line.clone()) is .Some(_)
+        assert parse_access_line(a_line) is .Some(_)
         let ctx: AlertCtx = alert_ctx()?
-        assert parse_error_line_ctx(ctx, e_line.clone()) is .Some(_)
+        assert parse_error_line_ctx(ctx, e_line) is .Some(_)
         let n: u64 = 0
         let a0: u64 = std.perf.heap_allocs()
         loop (i: u64 = 0) {
             if i >= 1000u64 {
                 break
             }
-            if parse_access_line(a_line.clone()) is .Some(r) {
+            if parse_access_line(a_line) is .Some(r) {
                 n += r.unique_id.len()
             }
             continue(i + 1u64)
         }
         let allocs_a: u64 = (std.perf.heap_allocs() - a0) / 1000u64
-        // how much of that is the record itself: eleven owned text fields
-        let fields: Vec<str> = Vec.new<str>()
-        loop (i: u64 = 0) {
-            if i >= 11u64 {
-                break
-            }
-            fields.push("YOLwPjVthd6oCpPp2VVvSQAAAAU".clone())
-            continue(i + 1u64)
-        }
-        let a1: u64 = std.perf.heap_allocs()
         let a1: u64 = std.perf.heap_allocs()
         loop (i: u64 = 0) {
             if i >= 1000u64 {
                 break
             }
-            if parse_error_line_ctx(ctx, e_line.clone()) is .Some(r) {
+            if parse_error_line_ctx(ctx, e_line) is .Some(r) {
                 n += r.unique_id.len()
             }
             continue(i + 1u64)
         }
         let allocs_e: u64 = (std.perf.heap_allocs() - a1) / 1000u64
-        dbg(allocs_a)
-        dbg(allocs_e)
+        let _ = dbg(allocs_a)
+        let _ = dbg(allocs_e)
         assert n > 0u64
         assert allocs_a < 12u64
         assert allocs_e < 20u64

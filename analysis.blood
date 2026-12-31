@@ -576,12 +576,8 @@ pub struct WorklistSummary {
     pub blind_spot_requests: u64
 }
 
-pub fn worklist_summary(pid: i64, threshold: i64) -> WorklistSummary
-needs { sql.Db } fails { sql.Error } {
-    worklist_summary_in(fpwb.db.evidence(pid)?, threshold)
-}
-
-/// `worklist_summary` over evidence the page has loaded.
+/// The Worklist page's headline counters, over the evidence the page has
+/// loaded.
 pub fn worklist_summary_in(ev: fpwb.db.Evidence, threshold: i64) -> WorklistSummary {
     let scores: Map<str, i64> = Map.new<str, i64>()
     for r in ev.requests {
@@ -3373,11 +3369,6 @@ pub struct HotspotRow {
 /// are still unreviewed. Then tuples with unreviewed mass (the
 /// worklist, heaviest first). Fully labeled tuples sort last and are
 /// 'ok'.
-pub fn hotspots(pid: i64, threshold: i64) -> Vec<HotspotRow>
-needs { sql.Db } fails { sql.Error } {
-    hotspots_in(fpwb.db.evidence(pid)?, threshold)
-}
-
 /// A label class of the endpoint queue: 0 unreviewed, 1 false positive,
 /// 2 true positive (any other stored label reads as unreviewed).
 priv fn label_class(a: fpwb.db.Alert) -> u64 {
@@ -3457,7 +3448,7 @@ priv struct TupleAcc {
     values_first: Map<u64, u64>
 }
 
-/// `hotspots` over evidence the page has loaded.
+/// The endpoint queue, over the evidence the page has loaded.
 ///
 /// One pass over the CRS alerts indexes every request, tuple, rule, label
 /// and payload value once; the rows are then read off each tuple's own
@@ -3740,13 +3731,8 @@ pub struct CustomRuleRow {
 /// benign. Per endpoint, `crs_alerts` is the honest check: if CRS
 /// still fires where the custom rule does, the rule monitors the
 /// traffic but silences nothing — or the exclusion it carries is too
-/// narrow to cover those parameters.
-pub fn custom_rules(pid: i64, threshold: i64) -> Vec<CustomRuleRow>
-needs { sql.Db } fails { sql.Error } {
-    custom_rules_in(fpwb.db.evidence(pid)?, threshold)
-}
-
-/// `custom_rules` over evidence the page has loaded.
+/// narrow to cover those parameters. Over the evidence the page has
+/// loaded.
 pub fn custom_rules_in(ev: fpwb.db.Evidence, threshold: i64) -> Vec<CustomRuleRow> {
     let alerts: [fpwb.db.Alert] = ev.alerts.view_of()
     // custom-rule alerts per rule, endpoints as flat counters
@@ -3948,13 +3934,8 @@ pub struct CoverageGap {
 /// touches. When a covered endpoint keeps scoring, the exclusion it
 /// carries is too narrow — or it is a monitor that silences nothing.
 /// Endpoints where a custom rule fires on a TP request come first:
-/// that is the wrong-custom-rule case, a live blind spot.
-pub fn coverage_gaps(pid: i64) -> Vec<CoverageGap>
-needs { sql.Db } fails { sql.Error } {
-    coverage_gaps_in(fpwb.db.evidence(pid)?)
-}
-
-/// `coverage_gaps` over evidence the page has loaded.
+/// that is the wrong-custom-rule case, a live blind spot. Over the
+/// evidence the page has loaded.
 pub fn coverage_gaps_in(ev: fpwb.db.Evidence) -> Vec<CoverageGap> {
     // endpoint pattern -> requests a custom rule fired on
     let covered_eps: Set<(str, str)> = Set.new<(str, str)>()

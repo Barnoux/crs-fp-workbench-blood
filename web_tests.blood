@@ -820,7 +820,7 @@ test "a log upload larger than the server's default body limit loads" {
         fpwb.db.init_db()?
         let log: str = big_caddy_access_log(4000u64)
         assert log.len() > 1048576u64
-        let raw: Vec<u8> = raw_multipart_post("/projects/create", "bigbnd", "name", "big caddy log", "access.log", log.clone())
+        let raw: Vec<u8> = raw_multipart_post("/projects/create", "bigbnd", "name", "big caddy log", "access.log", log)
         // the server's default limit refuses it before any handling
         let refused: http.TestRes = http.call_raw(raw.view_of(), http.Config {})
         assert refused.status == 413u16

@@ -502,15 +502,15 @@ priv fn insert_request_rows(rows: [(i64, fpwb.parsers.AccessRecord)]) needs { sq
             let r: fpwb.parsers.AccessRecord = row.1
             out.push(.Int(row.0))
             out.push(.Text(r.unique_id.clone()))
-            push_opt_text(mut out, r.client_ip.clone())
-            push_opt_text(mut out, r.ts.clone())
-            push_opt_text(mut out, r.method.clone())
-            push_opt_text(mut out, r.uri.clone())
-            push_opt_text(mut out, r.protocol.clone())
+            push_opt_text(mut out, r.client_ip)
+            push_opt_text(mut out, r.ts)
+            push_opt_text(mut out, r.method)
+            push_opt_text(mut out, r.uri)
+            push_opt_text(mut out, r.protocol)
             push_opt_int(mut out, r.status)
-            push_opt_text(mut out, r.referer.clone())
-            push_opt_text(mut out, r.user_agent.clone())
-            push_opt_text(mut out, r.content_type.clone())
+            push_opt_text(mut out, r.referer)
+            push_opt_text(mut out, r.user_agent)
+            push_opt_text(mut out, r.content_type)
             push_opt_int(mut out, r.score_in)
             push_opt_int(mut out, r.score_out)
         })?
@@ -526,7 +526,7 @@ priv fn insert_rule_rows(rows: [(i64, i64, str, Option<i64>, Option<str>)]) need
             out.push(.Int(row.1))
             out.push(.Text(row.2.clone()))
             push_opt_int(mut out, row.3)
-            push_opt_text(mut out, row.4.clone())
+            push_opt_text(mut out, row.4)
         })?
 }
 

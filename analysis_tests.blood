@@ -76,7 +76,7 @@ test "clusters rank by mass with the reference numbers" {
 test "worklist and derived verdicts count the unlabeled demo" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         let pid = seed_demo()?
-        let ws = worklist_summary(pid, 5)?
+        let ws = worklist_summary_in(fpwb.db.evidence(pid)?, 5)
         assert ws.unreviewed_alerts == 28313u64
         assert ws.unreviewed_mass == 126065i64
         assert ws.fp_alerts == 0u64
@@ -397,7 +397,8 @@ test "signature siblings share the exact (rule, uri, target, value)" {
 test "hotspots rank blind spots first with reference numbers" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         let pid = seed_demo()?
-        let hs = hotspots(pid, 5)?
+        let ev = fpwb.db.evidence(pid)?
+        let hs = hotspots_in(ev, 5)
         assert hs.len() == 123u64
         let first = hs[0]
         assert first.uri == "/drupal/sites/default/files/css/{id}"
@@ -421,9 +422,9 @@ test "hotspots rank blind spots first with reference numbers" {
         assert third.target == "ARGS_NAMES:fields[]"
         assert third.alerts == 6650u64
         // the demo carries no custom (900-series) rules
-        let crs = custom_rules(pid, 5)?
+        let crs = custom_rules_in(ev, 5)
         assert crs.len() == 0u64
-        let gaps = coverage_gaps(pid)?
+        let gaps = coverage_gaps_in(ev)
         assert gaps.len() == 0u64
     }
 }
