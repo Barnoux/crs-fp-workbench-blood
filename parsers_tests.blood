@@ -177,3 +177,126 @@ test "CRLF line endings parse identically" {
     assert a0.target == "ARGS:keys"
     assert res.mismatch_uids.is_empty()
 }
+
+// ------------------------------------------------------ whole-output pins
+//
+// The log readers are restructured for speed (fewer passes and allocations
+// per line). Line-by-line examples and the ingest totals cannot prove such
+// a change kept every record, so the whole ingest is pinned: every field
+// of every request and alert, in output order, reduced to one 64-bit
+// FNV-1a hash.
+
+/// FNV-1a over a text's UTF-8 bytes (the multiplication wraps).
+@overflow(wrap)
+fn fnv1a(text: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let b: [u8] = text
+    for i in 0..b.len() {
+        h = (h ^ b[i].to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+/// Every request record, in order, one line each.
+fn requests_digest(reqs: Vec<AccessRecord>) -> str {
+    let out: str = std.text.with_capacity(4096)
+    for r in reqs {
+        out.push("${r.unique_id}|${r.client_ip ?? ""}|${r.ts ?? ""}|${r.method ?? ""}|${r.uri ?? ""}|${r.protocol ?? ""}|${r.status ?? -1}|${r.referer ?? ""}|${r.user_agent ?? ""}|${r.content_type ?? ""}|${r.score_in ?? -1}|${r.score_out ?? -1}\n")
+    }
+    out
+}
+
+/// Every alert record, in order, one line each.
+fn alerts_digest(alerts: Vec<AlertRecord>) -> str {
+    let out: str = std.text.with_capacity(4096)
+    for a in alerts {
+        out.push("${a.unique_id}|${a.rule_id}|${a.msg}|${a.severity}|${a.uri}|${a.target}|${a.matched_value ?? ""}|${a.full_value ?? ""}|${a.data}|${a.pl ?? -1}|${a.attack_class ?? ""}|")
+        for t in a.tags {
+            out.push("${t},")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+test "the netnea ingest's every record matches the reference hash" {
+    provide { std.sys.Host } {
+        let access = std.sys.Fs.read_text("demo/tutorial-8-example-access.log")?
+        let error = std.sys.Fs.read_text("demo/tutorial-8-example-error.log")?
+        let res = ingest_netnea(access, error)
+        let hr: u64 = fnv1a(requests_digest(res.requests))
+        let ha: u64 = fnv1a(alerts_digest(res.alerts))
+        assert res.requests.len() == 10000u64
+        assert res.alerts.len() == 28313u64
+        // the hashes of the demo ingest as the first port read it
+        assert hr == 10449426677524524695u64
+        assert ha == 2858387182819409616u64
+    }
+}
+
+// A log line is read in a few passes. The first version of the access
+// reader split the line on quotes, split four of the pieces into words,
+// split the whole line once more for the two scores, and compiled a
+// regular expression per line to read its timestamp — 123 heap
+// allocations per demo line, 100 of them the timestamp's regular
+// expression. The reader now locates the quote pieces in one pass over
+// the bytes, reads words as views, and finds the timestamp's brackets
+// with a scan. The budget is heap allocations per line, over a warm
+// cache, for one line of each demo log.
+
+@timeout(ms: 120000)
+test "a log line is read in a few passes" {
+    provide { std.sys.Host } {
+        let access: Vec<str> = std.sys.Fs.read_text("demo/tutorial-8-example-access.log")?.lines()
+        let error: Vec<str> = std.sys.Fs.read_text("demo/tutorial-8-example-error.log")?.lines()
+        let a_line: str = access[0].clone()
+        let e_line: str = ""
+        for l in error {
+            if l.contains("ModSecurity: Warning") {
+                e_line = l.clone()
+                break
+            }
+        }
+        assert parse_access_line(a_line.clone()) is .Some(_)
+        let ctx: AlertCtx = alert_ctx()?
+        assert parse_error_line_ctx(ctx, e_line.clone()) is .Some(_)
+        let n: u64 = 0
+        let a0: u64 = std.perf.heap_allocs()
+        loop (i: u64 = 0) {
+            if i >= 1000u64 {
+                break
+            }
+            if parse_access_line(a_line.clone()) is .Some(r) {
+                n += r.unique_id.len()
+            }
+            continue(i + 1u64)
+        }
+        let allocs_a: u64 = (std.perf.heap_allocs() - a0) / 1000u64
+        // how much of that is the record itself: eleven owned text fields
+        let fields: Vec<str> = Vec.new<str>()
+        loop (i: u64 = 0) {
+            if i >= 11u64 {
+                break
+            }
+            fields.push("YOLwPjVthd6oCpPp2VVvSQAAAAU".clone())
+            continue(i + 1u64)
+        }
+        let a1: u64 = std.perf.heap_allocs()
+        let a1: u64 = std.perf.heap_allocs()
+        loop (i: u64 = 0) {
+            if i >= 1000u64 {
+                break
+            }
+            if parse_error_line_ctx(ctx, e_line.clone()) is .Some(r) {
+                n += r.unique_id.len()
+            }
+            continue(i + 1u64)
+        }
+        let allocs_e: u64 = (std.perf.heap_allocs() - a1) / 1000u64
+        dbg(allocs_a)
+        dbg(allocs_e)
+        assert n > 0u64
+        assert allocs_a < 12u64
+        assert allocs_e < 20u64
+    }
+}

@@ -113,79 +113,172 @@ pub fn AccessRecord.raw(r: AccessRecord) -> str {
     s
 }
 
+/// Is this byte one `words` splits on (ASCII whitespace)?
+fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 12u8 || b == 11u8
+}
+
+/// The first word of `text` (leading whitespace skipped); empty when none.
+/// A view of the text: nothing is copied until a field is kept.
+fn first_word(text: str) -> view str {
+    let n: u64 = text.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            return ""
+        }
+        if !is_space(text.byte(i)) {
+            let start: u64 = i
+            loop (j: u64 = start) {
+                if j >= n || is_space(text.byte(j)) {
+                    return text[start..j]
+                }
+                continue(j + 1u64)
+            }
+        }
+        continue(i + 1u64)
+    }
+    ""
+}
+
+/// The last word of `text` (trailing whitespace skipped); empty when none.
+/// A view of the text.
+fn last_word(text: str) -> view str {
+    let n: u64 = text.len()
+    loop (i: u64 = n) {
+        if i == 0u64 {
+            return ""
+        }
+        if !is_space(text.byte(i - 1u64)) {
+            let end: u64 = i
+            loop (j: u64 = end) {
+                if j == 0u64 || is_space(text.byte(j - 1u64)) {
+                    return text[j..end]
+                }
+                continue(j - 1u64)
+            }
+        }
+        continue(i - 1u64)
+    }
+    ""
+}
+
+/// The first and the last word of the request line, and its second word
+/// (the URI), each empty when the text has fewer words than that. Views
+/// of the text.
+fn request_words(req: str) -> (view str, view str, view str) {
+    // skip the first word and the spaces after it, then read the second
+    let n: u64 = req.len()
+    let i: u64 = 0
+    while i < n && is_space(req.byte(i)) {
+        i += 1u64
+    }
+    while i < n && !is_space(req.byte(i)) {
+        i += 1u64
+    }
+    while i < n && is_space(req.byte(i)) {
+        i += 1u64
+    }
+    let start: u64 = i
+    while i < n && !is_space(req.byte(i)) {
+        i += 1u64
+    }
+    let first: view str = first_word(req)
+    let second: view str = req[start..i]
+    let last: view str = last_word(req)
+    (first, second, last)
+}
+
 /// Parse one access log line in netnea extended format.
 ///
 /// Returns .None for lines that do not match the expected structure: the line
 /// splits on '"' into 11 pieces ([1]=request, [3]=referer, [5]=user-agent,
 /// [7]=content-type), the unique_id is the first token of the tail piece and
 /// the incoming/outgoing scores are the last two whitespace tokens.
+///
+/// One pass over the bytes locates the quote pieces; only the fields the
+/// record keeps are copied out. (The first version split the line on
+/// quotes, split four of the pieces into words, and split the whole line
+/// once more for the two scores: 123 heap allocations per demo line.)
 pub fn parse_access_line(line: str) -> Option<AccessRecord> {
     let line: str = line.trim()
     if line.is_empty() {
         return .None
     }
-    let pieces: Vec<str> = line.split("\"")
-    if pieces.len() < 11u64 {
+    let n: u64 = line.len()
+    // bounds of the quote pieces: piece i runs in [piece_lo[i], piece_hi[i])
+    let piece_lo: Vec<u64> = Vec.with_capacity<u64>(12)
+    let piece_hi: Vec<u64> = Vec.with_capacity<u64>(12)
+    piece_lo.push(0)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if line.byte(i) == 34u8 {
+            piece_hi.push(i)
+            piece_lo.push(i + 1u64)
+        }
+        continue(i + 1u64)
+    }
+    piece_hi.push(n)
+    if piece_lo.len() < 11u64 {
         return .None
     }
-    let reqline: str = pieces[1]
-    let rp: Vec<str> = words(reqline)
-    if rp.len() < 3u64 {
+    // the request line: first, second and last word
+    let (method, uri, protocol) = request_words(line[piece_lo[1]..piece_hi[1]])
+    if method == "" || uri == "" || protocol == "" {
         return .None
     }
-    let method: str = rp[0].clone()
-    let uri: str = rp[1].clone()
-    let protocol: str = rp[rp.len() - 1].clone()
-
-    let status_tail: Vec<str> = words(pieces[2])
-    let status: Option<i64> = if status_tail.is_empty() { .None } else { int_or_none(status_tail[0]) }
-
-    let tail: Vec<str> = words(pieces[10])
-    if tail.is_empty() {
+    let status_word: view str = first_word(line[piece_lo[2]..piece_hi[2]])
+    let status: Option<i64> = if status_word == "" {
+        .None
+    } else {
+        int_or_none(status_word.to_owned())
+    }
+    let uid_word: view str = first_word(line[piece_lo[10]..piece_hi[10]])
+    if uid_word == "" {
         return .None
     }
-    let unique_id: str = tail[0].clone()
-
-    let head: str = pieces[0]
-    let head_words: Vec<str> = words(head)
-    let client_ip: Option<str> = if head_words.is_empty() { .None } else { .Some(head_words[0].clone()) }
-    let ts: Option<str> = find_ts(head)
-
-    let tokens: Vec<str> = words(line)
-    if tokens.len() < 3u64 {
+    let head: view str = line[piece_lo[0]..piece_hi[0]]
+    let ip_word: view str = first_word(head)
+    let client_ip: Option<str> = if ip_word == "" { .None } else { .Some(ip_word.to_owned()) }
+    let ts: Option<str> = find_ts(head.clone())
+    // the two scores: the last two words of the trimmed line
+    let out_word: view str = last_word(line)
+    if out_word == "" {
         return .None
     }
-    let score_in: Option<i64> = int_or_none(tokens[tokens.len() - 2])
-    let score_out: Option<i64> = int_or_none(tokens[tokens.len() - 1])
-
+    let in_word: view str = last_word(line[..(n - out_word.len())].trim_end())
+    if in_word == "" {
+        return .None
+    }
     .Some(AccessRecord {
-        unique_id,
+        unique_id: uid_word.to_owned(),
         client_ip,
         ts,
-        method: .Some(method),
-        uri: .Some(uri),
-        protocol: .Some(protocol),
+        method: .Some(method.to_owned()),
+        uri: .Some(uri.to_owned()),
+        protocol: .Some(protocol.to_owned()),
         status,
-        referer: quoted(pieces, 3u64),
-        user_agent: quoted(pieces, 5u64),
-        content_type: quoted(pieces, 7u64),
-        score_in,
-        score_out,
+        referer: .Some(line[piece_lo[3]..piece_hi[3]].clone()),
+        user_agent: .Some(line[piece_lo[5]..piece_hi[5]].clone()),
+        content_type: .Some(line[piece_lo[7]..piece_hi[7]].clone()),
+        score_in: int_or_none(in_word.to_owned()),
+        score_out: int_or_none(out_word.to_owned()),
     })
 }
 
-fn quoted(pieces: Vec<str>, idx: u64) -> Option<str> {
-    if pieces.len() > idx {
-        .Some(pieces[idx].clone())
-    } else {
-        .None
-    }
-}
-
+/// The bracketed timestamp of an access line's head: the first run
+/// between "[" and the next "]". (The first version compiled and ran a
+/// regular expression per line: 100 heap allocations for every one of
+/// the demo's 10,000 lines.)
 fn find_ts(head: str) -> Option<str> {
-    let m = regex.Matcher.compile(r#"\[([^\]]+)\]"#, regex.CompileOptions {}) catch { _ => return .None }
-    let caps = m.captures(head) ?? return .None
-    group_str(caps, head, 1u64)
+    let open: u64 = head.find("[") ?? return .None
+    let close: u64 = head.find_from("]", open + 1u64) ?? return .None
+    // the pattern required at least one character between the brackets
+    if close == open + 1u64 {
+        return .None
+    }
+    .Some(head[(open + 1u64)..close].clone())
 }
 
 // ---------------------------------------------------------------- error log
@@ -238,10 +331,6 @@ pub fn AlertRecord.param_name(a: AlertRecord) -> str {
     }
 }
 
-/// The alert line regex: id/msg/data/severity/uri/unique_id; msg and data
-/// may contain escaped quotes.
-pub const ALERT_PATTERN: str = r#"ModSecurity: Warning\. (.*) \[file "[^"]*"\] \[line "[0-9]+"\] \[id "(\d+)"\] \[msg "((?:[^"\\]|\\.)*)"\](?: \[data "((?:[^"\\]|\\.)*)"\])? \[severity "([A-Z]+)"\].*?\[uri "([^"]*)"\] \[unique_id "([^"]*)"\]"#
-
 /// Target extraction from the message text, in order of preference.
 pub const TARGET_AT_PATTERN: str = r#" at ([A-Z_]+(?::[^.\s]+)?)\.(?: \[|$)"#
 
@@ -260,7 +349,6 @@ pub const TAG_PATTERN: str = r#"\[tag "([^"]+)"\]"#
 /// Precompiled alert-line matchers — the Blood equivalent of the Python
 /// module-level compiled regexes. Compile once per batch, not once per line.
 pub struct AlertCtx {
-    alert: regex.Matcher
     tag: regex.Matcher
     target_at: regex.Matcher
     target_in: regex.Matcher
@@ -271,7 +359,6 @@ pub struct AlertCtx {
 
 pub fn alert_ctx() -> AlertCtx fails { regex.Refused } {
     AlertCtx {
-        alert: regex.Matcher.compile(ALERT_PATTERN, regex.CompileOptions {})?,
         tag: regex.Matcher.compile(TAG_PATTERN, regex.CompileOptions {})?,
         target_at: regex.Matcher.compile(TARGET_AT_PATTERN, regex.CompileOptions {})?,
         target_in: regex.Matcher.compile(TARGET_IN_PATTERN, regex.CompileOptions {})?,
@@ -426,6 +513,161 @@ fn match_evidence(ctx: AlertCtx, data: str, uri: str, target: str) -> (str, Opti
     }
 }
 
+/// The position just past the marker `text` at or after `from`.
+fn after_marker(line: str, marker: str, from: u64) -> Option<u64> {
+    let at: u64 = line.find_from(marker, from) ?? return .None
+    .Some(at + marker.len())
+}
+
+/// The alert line's fields, read in log order: file, line, id, msg,
+/// data (when present), severity, uri, unique_id.
+///
+/// The alert pattern matched the whole line in one regular expression
+/// whose leading `(.*)`, optional `[data "..."]` group and `.*?` made the
+/// engine try and undo long spans: 141 microseconds per line, 4 s for the
+/// demo's 28,313 alerts. The line has a fixed layout — each field follows
+/// its own literal marker and ends at its closing quote — so the fields
+/// are located in order, each after the previous one.
+struct AlertFields {
+    msgtext: str
+    rule_id: str
+    msg: str
+    data: Option<str>
+    severity: str
+    uri: str
+    unique_id: str
+}
+
+fn read_alert_fields(line: str) -> Option<AlertFields> {
+    let head: str = "ModSecurity: Warning. "
+    let start: u64 = after_marker(line, head, 0u64) ?? return .None
+    // the message text runs up to the [file "..."] bracket
+    let file_at: u64 = line.find_from(" [file \"", start) ?? return .None
+    let msgtext: str = line[start..file_at].clone()
+    // the fields follow each other directly: a field's closing quote, then
+    // `] [name "` and the next field. Reading each one exactly where the
+    // previous one ended keeps a marker-like text inside a field
+    // (ARGS:sqlite[database]=...) from being taken for a field start.
+    let (file, p1): (str, u64) = field_at(line, " [file \"", file_at) ?? return .None
+    let (line_no, p2): (str, u64) = field_at(line, "] [line \"", p1) ?? return .None
+    if !all_digits(line_no) {
+        return .None
+    }
+    let (rule_id, p3): (str, u64) = field_at(line, "] [id \"", p2) ?? return .None
+    if !all_digits(rule_id) {
+        return .None
+    }
+    let (msg, p4): (str, u64) = field_at(line, "] [msg \"", p3) ?? return .None
+    // [data "..."] is optional, right after the message like any other field
+    let data: Option<str> = .None
+    let data_marker: str = "] [data \""
+    let has_data: bool = p4 + data_marker.len() <= line.len() && line[p4..(p4 + data_marker.len())] == data_marker
+    let p5: u64 = if has_data {
+        let (d, p): (str, u64) = field_at(line, data_marker, p4) ?? return .None
+        data = .Some(d)
+        p
+    } else {
+        p4
+    }
+    let (severity, p6): (str, u64) = field_at(line, "] [severity \"", p5) ?? return .None
+    if !all_upper(severity) {
+        return .None
+    }
+    // between severity and uri the line carries [ver] and [tag] brackets
+    let uri_at: u64 = line.find_from(" [uri \"", p6) ?? return .None
+    let (uri, p7): (str, u64) = field_at(line, " [uri \"", uri_at) ?? return .None
+    let (unique_id, p8): (str, u64) = field_at(line, "] [unique_id \"", p7) ?? return .None
+    let _ = file.len() + line_no.len() + p8
+    .Some(AlertFields {
+        msgtext,
+        rule_id,
+        msg,
+        data,
+        severity,
+        uri,
+        unique_id,
+    })
+}
+
+/// The quoted field whose opening quote is at `open`: its text, up to the
+/// first quote not preceded by a backslash (the alert pattern allowed an
+/// escaped quote inside a field), and the position just past that quote.
+fn quoted_field_from(line: str, open: u64) -> Option<(str, u64)> {
+    if open >= line.len() || line.byte(open) != 34u8 {
+        return .None
+    }
+    let n: u64 = line.len()
+    let i: u64 = open + 1u64
+    while i < n {
+        let b: u8 = line.byte(i)
+        if b == 92u8 {
+            i += 2u64
+            continue
+        }
+        if b == 34u8 {
+            return .Some((line[(open + 1u64)..i].clone(), i + 1u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// The bracketed, quoted field that starts exactly at position `from`
+/// with `marker`, whose last character is the opening quote.
+///
+/// Returns the field's text and the position just past its closing quote.
+fn field_at(line: str, marker: str, from: u64) -> Option<(str, u64)> {
+    let n: u64 = line.len()
+    let m: u64 = marker.len()
+    if from + m > n {
+        return .None
+    }
+    if line[from..(from + m)] != marker {
+        return .None
+    }
+    quoted_field_from(line, from + m - 1u64)
+}
+
+/// Is every character of `text` an ASCII digit (the alert pattern's
+/// `[0-9]+` / `\d+`, for the line number and the rule id)?
+fn all_digits(text: str) -> bool {
+    let n: u64 = text.len()
+    if n == 0u64 {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= n {
+            return true
+        }
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        continue(i + 1u64)
+    }
+    true
+}
+
+/// Is every character of `text` an ASCII uppercase letter (the alert
+/// pattern's `[A-Z]+`, for the severity)?
+fn all_upper(text: str) -> bool {
+    let n: u64 = text.len()
+    if n == 0u64 {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= n {
+            return true
+        }
+        let b: u8 = text.byte(i)
+        if b < 65u8 || b > 90u8 {
+            return false
+        }
+        continue(i + 1u64)
+    }
+    true
+}
+
 /// Parse one ModSecurity alert line from the error log.
 pub fn parse_error_line(line: str) -> Option<AlertRecord> {
     let ctx = alert_ctx() catch { _ => return .None }
@@ -439,14 +681,14 @@ pub fn parse_error_line_ctx(ctx: AlertCtx, line: str) -> Option<AlertRecord> {
     if !line.contains("ModSecurity: Warning") {
         return .None
     }
-    let caps = ctx.alert.captures(line) ?? return .None
-    let msgtext: str = group_str(caps, line, 1u64) ?? ""
-    let rid: str = group_str(caps, line, 2u64) ?? ""
-    let msg: str = group_str(caps, line, 3u64) ?? ""
-    let data: str = group_str(caps, line, 4u64) ?? ""
-    let sev: str = group_str(caps, line, 5u64) ?? ""
-    let uri: str = group_str(caps, line, 6u64) ?? ""
-    let uid: str = group_str(caps, line, 7u64) ?? ""
+    let f: AlertFields = read_alert_fields(line) ?? return .None
+    let msgtext: str = f.msgtext
+    let rid: str = f.rule_id
+    let msg: str = f.msg
+    let data: str = f.data ?? ""
+    let sev: str = f.severity
+    let uri: str = f.uri
+    let uid: str = f.unique_id
 
     let msg_target: str = target_from_msg(ctx, msgtext, data)
     let (target, matched_value, full_value) = match_evidence(ctx, data, uri, msg_target)
