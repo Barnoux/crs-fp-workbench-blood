@@ -1853,8 +1853,11 @@ priv fn pattern_hit(p: Pattern, a: fpwb.db.Alert) -> bool {
     false
 }
 
-/// Alert predicate for a generalizable verdict pattern (see Pattern).
-pub fn pattern_matches_alert(kind: str, value: str, a: fpwb.db.Alert) -> bool {
+/// Alert predicate for a generalizable verdict pattern (see Pattern):
+/// the pattern prepared on each call. The folds prepare a pattern once
+/// and test it with `pattern_hit`; this form is the plain statement of
+/// the rule that the property test checks that fast path against.
+priv fn pattern_matches_alert(kind: str, value: str, a: fpwb.db.Alert) -> bool {
     pattern_hit(compile_pattern(kind, value), a)
 }
 

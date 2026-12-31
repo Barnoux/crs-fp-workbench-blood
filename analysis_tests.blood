@@ -1698,3 +1698,413 @@ test "the coverage analyses match the reference hash on a richer project" {
         assert h == 15862631359400485196u64
     }
 }
+
+// ------------------------------------------------------ property tests
+//
+// Laws that must hold for any input. Each test generates its inputs from
+// its seed; the runner sweeps seeds 0 to 7 (`blood test --seeds 0:N`
+// runs more). The expected answer is always computed a second way, from
+// the evidence or from a plain statement of the rule, never by calling
+// the code under test again.
+
+/// A small deterministic generator for the generated inputs
+/// (splitmix64: every seed gives its own sequence).
+priv struct Prng {
+    /// one number, held in a vector: the generator is an owner its caller lends as mutable
+    state: Vec<u64>
+}
+
+@overflow(wrap)
+fn Prng.next(mut r: Prng) -> u64 {
+    r.state[0] += 0x9E3779B97F4A7C15u64
+    let z: u64 = r.state[0]
+    let a: u64 = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let b: u64 = (a ^ (a >> 27u64)) * 0x94D049BB133111EBu64
+    b ^ (b >> 31u64)
+}
+
+/// A number below `n` (0 when `n` is 0).
+fn Prng.below(mut r: Prng, n: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    r.next() % n
+}
+
+/// One of the items.
+fn Prng.one_of(mut r: Prng, items: Vec<str>) -> str {
+    items[r.below(items.len())].clone()
+}
+
+/// One of the numbers.
+fn Prng.one_of_i64(mut r: Prng, items: Vec<i64>) -> i64 {
+    items[r.below(items.len())]
+}
+
+/// Text of `len` ASCII characters drawn from `alphabet`.
+fn Prng.text(mut r: Prng, alphabet: str, len: u64) -> str {
+    let out: str = std.text.with_capacity(len + 8u64)
+    let n: u64 = alphabet.len()
+    loop (i: u64 = 0) {
+        if i >= len {
+            break
+        }
+        let k: u64 = r.below(n)
+        out.push(alphabet[k..(k + 1u64)])
+        continue(i + 1u64)
+    }
+    out
+}
+
+/// A project of generated requests and alerts: 40 requests, 120 alerts
+/// under four rules (one of them a custom rule), each on 1 to 11 points;
+/// a third of the CRS alerts carry a label (false positive, true
+/// positive, or an unknown one).
+fn random_project(mut r: Prng, name: str) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let pid = seed_blank(name)?
+    let reqs: Vec<fpwb.parsers.AccessRecord> = Vec.new<fpwb.parsers.AccessRecord>()
+    let uris: Vec<str> = ["/a", "/b?x=1", "/c/8f14e45f-ceea-467f-a8d2-000000000001", "/d/1", "/d/2"]
+    loop (i: u64 = 0) {
+        if i >= 40u64 {
+            break
+        }
+        reqs.push(fpwb.parsers.AccessRecord {
+            unique_id: "u${i}",
+            client_ip: .Some("10.0.${r.below(3u64)}.${r.below(5u64)}"),
+            ts: .Some("2026-01-01 00:00:00"),
+            method: .Some("GET"),
+            uri: .Some(r.one_of(uris)),
+            protocol: .Some("HTTP/1.1"),
+            status: .Some(200),
+            score_in: .Some(r.below(12u64).to_i64()),
+        })
+        continue(i + 1u64)
+    }
+    let alerts: Vec<fpwb.parsers.AlertRecord> = Vec.new<fpwb.parsers.AlertRecord>()
+    loop (i: u64 = 0) {
+        if i >= 120u64 {
+            break
+        }
+        let severity: str = r.one_of(["CRITICAL", "ERROR", "WARNING", "NOTICE", "critical"])
+        let uri: str = r.one_of(["/a", "/b", "/c/8f14e45f-ceea-467f-a8d2-000000000002", "/d/3"])
+        let target: str = r.one_of(["ARGS:x", "ARGS_NAMES:x", "REQUEST_BODY", "ARGS:y", "ARGS_NAMES:y"])
+        let full: str = r.one_of(["v1", "v2", "v3"])
+        alerts.push(fpwb.parsers.AlertRecord {
+            unique_id: "u${r.below(40u64)}",
+            rule_id: r.one_of_i64([920273i64, 942100i64, 942432i64, 899001i64]),
+            msg: "generated rule",
+            severity: severity,
+            uri: uri,
+            target: target,
+            matched_value: .Some("m"),
+            full_value: .Some(full),
+            data: "generated data",
+            pl: .Some(1),
+            attack_class: .Some("attack-sqli"),
+        })
+        continue(i + 1u64)
+    }
+    fpwb.db.insert_dataset(pid, reqs, alerts)?
+    let all: Vec<fpwb.db.Alert> = fpwb.db.alerts_iter(pid, .None, false)?
+    let fp_ids: Vec<i64> = Vec.new<i64>()
+    let tp_ids: Vec<i64> = Vec.new<i64>()
+    let other_ids: Vec<i64> = Vec.new<i64>()
+    for a in all {
+        let draw: u64 = r.below(3u64)
+        if draw == 0u64 {
+            let which: u64 = r.below(3u64)
+            if which == 0u64 {
+                fp_ids.push(a.id)
+            } else {
+                if which == 1u64 {
+                    tp_ids.push(a.id)
+                } else {
+                    other_ids.push(a.id)
+                }
+            }
+        }
+    }
+    fpwb.db.bulk_set_alert_label(pid, fp_ids, .Some(FP), .None, .None)?
+    fpwb.db.bulk_set_alert_label(pid, tp_ids, .Some(TP), .None, .None)?
+    fpwb.db.bulk_set_alert_label(pid, other_ids, .Some("unknown-label"), .None, .None)?
+    pid
+}
+
+test "property: the endpoint pattern is the same when computed twice" (seed: u64) {
+    let r: Prng = Prng { state: [seed + 1u64].to_vec() }
+    let plain: str = "abcxyz019._~-"
+    loop (t: u64 = 0) {
+        if t >= 200u64 {
+            break
+        }
+        // a path of 1 to 5 segments: plain, numeric, uuid-like, long
+        // hex, or a long token
+        let path: str = ""
+        let nseg: u64 = 1u64 + r.below(5u64)
+        loop (s: u64 = 0) {
+            if s >= nseg {
+                break
+            }
+            let kind: u64 = r.below(5u64)
+            let seg: str = if kind == 0u64 {
+                r.text(plain, 1u64 + r.below(8u64))
+            } else {
+                if kind == 1u64 {
+                    "${r.below(100000u64)}"
+                } else {
+                    if kind == 2u64 {
+                        "8f14e45f-ceea-467f-a8d2-${fpwb.parsers.pad_i64(r.below(1000000000000u64).to_i64(), 12u64)}"
+                    } else {
+                        if kind == 3u64 {
+                            r.text("0123456789abcdef", 12u64 + r.below(20u64))
+                        } else {
+                            r.text("abcdefghijklmnopqrst", 20u64 + r.below(10u64))
+                        }
+                    }
+                }
+            }
+            path.push("/")
+            path.push(seg)
+            continue(s + 1u64)
+        }
+        let query: str = if r.below(2u64) == 0u64 {
+            ""
+        } else {
+            "?${r.text(plain, 1u64 + r.below(10u64))}"
+        }
+        let uri: str = "${path}${query}"
+        let once: str = uri_pattern(.Some(uri))
+        assert uri_pattern(.Some(once.clone())) == once
+        continue(t + 1u64)
+    }
+}
+
+test "property: the label class gives the label the first rule gave" (seed: u64) {
+    let r: Prng = Prng { state: [seed + 2u64].to_vec() }
+    let labels: Vec<str> = ["false-positive", "true-positive", "unreviewed", "", "FALSE-POSITIVE", "false-positive ", "true positive", "x"]
+    loop (t: u64 = 0) {
+        if t >= 200u64 {
+            break
+        }
+        let a: fpwb.db.Alert = fpwb.db.Alert {
+            id: 1,
+            project_id: 1,
+            unique_id: "u",
+            rule_id: 920273,
+            severity: .Some("CRITICAL"),
+            msg: "m",
+            uri: "/x",
+            label: if r.below(4u64) == 0u64 { .None } else { .Some(r.one_of(labels)) },
+            points: 5,
+        }
+        assert label_text(label_class(a)) == label_of(a)
+        continue(t + 1u64)
+    }
+}
+
+test "property: the index helpers give each text one index" (seed: u64) {
+    let r: Prng = Prng { state: [seed + 3u64].to_vec() }
+    let table: Map<str, u64> = Map.new<str, u64>()
+    let names: Vec<str> = Vec.new<str>()
+    let seen: Set<str> = Set.new<str>()
+    loop (t: u64 = 0) {
+        if t >= 300u64 {
+            break
+        }
+        // a third of the texts repeat one seen before
+        let text: str = if names.len() > 0u64 && r.below(3u64) == 0u64 {
+            names[r.below(names.len())].clone()
+        } else {
+            r.text("abcde0123_", 1u64 + r.below(6u64))
+        }
+        let i: u64 = intern(mut table, mut names, text)
+        assert names[i] == text
+        assert interned(table, text) == .Some(i)
+        let _ = seen.insert(text)
+        continue(t + 1u64)
+    }
+    assert names.len() == seen.len()
+}
+
+test "property: a pattern matches exactly the alerts the plain rule says" (seed: u64) {
+    let r: Prng = Prng { state: [seed + 4u64].to_vec() }
+    let values: Vec<str> = ["a", "b", "ab", "", "x y"]
+    let targets: Vec<str> = ["ARGS:a", "ARGS_NAMES:a", "ARGS:b", "ARGS_NAMES:b", "ARGS:c", "REQUEST_BODY", "ARGS:a:b"]
+    loop (t: u64 = 0) {
+        if t >= 300u64 {
+            break
+        }
+        let fv: Option<str> = if r.below(4u64) == 0u64 { .None } else { .Some(r.one_of(values)) }
+        let mv: Option<str> = if r.below(4u64) == 0u64 { .None } else { .Some(r.one_of(values)) }
+        let v: str = r.one_of(values)
+        let tgt: str = r.one_of(targets)
+        // a payload pattern: the alert's full value, or else its matched
+        // value, is the pattern's value
+        let want_payload: bool = if fv is .Some(x) {
+            x == v
+        } else {
+            if mv is .Some(y) {
+                y == v
+            } else {
+                false
+            }
+        }
+        // a parameter pattern: the target is that parameter's value or
+        // its name echo
+        let want_param: bool = tgt == "ARGS:${v}" || tgt == "ARGS_NAMES:${v}"
+        let a: fpwb.db.Alert = fpwb.db.Alert {
+            id: 1,
+            project_id: 1,
+            unique_id: "u",
+            rule_id: 920273,
+            msg: "m",
+            uri: "/x",
+            target: .Some(tgt),
+            matched_value: mv,
+            full_value: fv,
+            points: 5,
+        }
+        assert pattern_matches_alert("payload", v, a) == want_payload
+        assert pattern_matches_alert("param", v, a) == want_param
+        continue(t + 1u64)
+    }
+}
+
+test "property: the pivot totals are the counts over the evidence" (seed: u64) {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let r: Prng = Prng { state: [seed + 5u64].to_vec() }
+        let pid = random_project(mut r, "pivot-property")?
+        let ev = fpwb.db.evidence(pid)?
+        let threshold: i64 = 5
+        // the expected totals, counted straight over the evidence
+        let scores: Map<str, i64> = Map.new<str, i64>()
+        for rq in ev.requests {
+            scores.insert(rq.unique_id.clone(), rq.score_in ?? 0)
+        }
+        let n: u64 = 0
+        let mass: i64 = 0
+        let uids: Set<str> = Set.new<str>()
+        let blocked_uids: Set<str> = Set.new<str>()
+        for a in ev.alerts {
+            if fpwb.parsers.is_custom_rule(a.rule_id) {
+                continue
+            }
+            n += 1u64
+            mass += a.points
+            let _ = uids.insert(a.unique_id.clone())
+            if (scores.lookup(a.unique_id) ?? 0) >= threshold {
+                let _ = blocked_uids.insert(a.unique_id.clone())
+            }
+        }
+        for dim in ["rule_id", "target", "value"] {
+            let p = pivot_in(ev, dim, .None, threshold)
+            assert p.alerts == n
+            assert p.mass == mass
+            assert p.requests == uids.len()
+            assert p.blocked == blocked_uids.len()
+            // and the rows add up to the totals
+            let sum_n: u64 = 0
+            let sum_mass: i64 = 0
+            for row in p.rows {
+                sum_n += row.n
+                sum_mass += row.mass
+                assert row.n >= row.reqs
+                assert row.blocked <= row.reqs
+                assert row.samples.len() <= SAMPLE_REQUESTS
+            }
+            assert sum_n == n
+            assert sum_mass == mass
+        }
+    }
+}
+
+test "property: the source-IP verdict counts equal the per-request verdict query" (seed: u64) {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let r: Prng = Prng { state: [seed + 6u64].to_vec() }
+        let pid = random_project(mut r, "ips-property")?
+        let ev = fpwb.db.evidence(pid)?
+        let derived = request_stats(pid)?
+        // the query's verdict for every request (no CRS alerts: no-alerts)
+        let want: Map<str, u64> = Map.new<str, u64>()
+        for rq in ev.requests {
+            let v: str = if derived.lookup(rq.unique_id) is .Some(st) {
+                st.verdict.clone()
+            } else {
+                "no-alerts"
+            }
+            let n: u64 = want.lookup(v) ?? 0
+            let _ = want.insert(v, n + 1u64)
+        }
+        let got: Map<str, u64> = Map.new<str, u64>()
+        let requests: u64 = 0
+        for row in ip_overview_in(ev, 5) {
+            assert row.blocked <= row.requests
+            requests += row.requests
+            for l in row.labels {
+                let n: u64 = got.lookup(l.0) ?? 0
+                let _ = got.insert(l.0.clone(), n + l.1)
+            }
+        }
+        assert requests == ev.requests.len()
+        // every verdict the query yields, with exactly as many requests
+        for pair in want.entries() {
+            assert got.lookup(pair.0) == .Some(pair.1)
+        }
+        let total: u64 = 0
+        for pair in got.entries() {
+            total += pair.1
+        }
+        assert total == ev.requests.len()
+    }
+}
+
+test "property: the endpoint queue and the cluster tables account for every alert" (seed: u64) {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let r: Prng = Prng { state: [seed + 7u64].to_vec() }
+        let pid = random_project(mut r, "queue-property")?
+        let ev = fpwb.db.evidence(pid)?
+        let per_rule: Map<i64, u64> = Map.new<i64, u64>()
+        let n: u64 = 0
+        let mass: i64 = 0
+        for a in ev.alerts {
+            if fpwb.parsers.is_custom_rule(a.rule_id) {
+                continue
+            }
+            n += 1u64
+            mass += a.points
+            let k: u64 = per_rule.lookup(a.rule_id) ?? 0
+            let _ = per_rule.insert(a.rule_id, k + 1u64)
+        }
+        // the endpoint queue: every CRS alert in exactly one tuple
+        let rows = hotspots_in(ev, 5)
+        let sum: u64 = 0
+        let sum_mass: i64 = 0
+        let keys: Set<(str, str)> = Set.new<(str, str)>()
+        for row in rows {
+            sum += row.alerts
+            sum_mass += row.mass
+            assert row.alerts >= row.reqs
+            assert row.reqs >= row.blocked
+            assert row.blocked >= row.blocked_unrev
+            assert row.n_unrev <= row.alerts
+            assert keys.insert((row.uri.clone(), row.target.clone()))
+        }
+        assert sum == n
+        assert sum_mass == mass
+        // each rule's cluster: its alerts, each in exactly one sub-split
+        for pair in per_rule.entries() {
+            let d: ClusterDetail = cluster_detail(pid, pair.0, .Some(ev.alerts.view_of()))? ?? {
+                assert false
+                return ()
+            }
+            assert d.n == pair.1
+            assert d.reqs <= d.n
+            let combo_sum: u64 = 0
+            for c in d.combos {
+                combo_sum += c.count
+                assert c.count >= c.reqs
+            }
+            assert combo_sum == d.n
+        }
+    }
+}

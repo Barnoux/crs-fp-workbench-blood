@@ -290,3 +290,275 @@ test "a log line is read in a few passes" {
         assert allocs_e < 20u64
     }
 }
+
+// ------------------------------------------------------ property tests
+//
+// Laws that must hold for any input. Each test generates its inputs from
+// its seed; the runner sweeps seeds 0 to 7 (`blood test --seeds 0:N`
+// runs more). The generated log lines are built from known parts, and
+// the reader must return exactly those parts.
+
+/// A small deterministic generator for the generated inputs
+/// (splitmix64: every seed gives its own sequence).
+priv struct Prng {
+    /// one number, held in a vector: the generator is an owner its caller lends as mutable
+    state: Vec<u64>
+}
+
+@overflow(wrap)
+fn Prng.next(mut r: Prng) -> u64 {
+    r.state[0] += 0x9E3779B97F4A7C15u64
+    let z: u64 = r.state[0]
+    let a: u64 = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let b: u64 = (a ^ (a >> 27u64)) * 0x94D049BB133111EBu64
+    b ^ (b >> 31u64)
+}
+
+/// A number below `n` (0 when `n` is 0).
+fn Prng.below(mut r: Prng, n: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    r.next() % n
+}
+
+/// One of the items.
+fn Prng.one_of(mut r: Prng, items: Vec<str>) -> str {
+    items[r.below(items.len())].clone()
+}
+
+/// Text of `len` ASCII characters drawn from `alphabet`.
+fn Prng.text(mut r: Prng, alphabet: str, len: u64) -> str {
+    let out: str = std.text.with_capacity(len + 8u64)
+    let n: u64 = alphabet.len()
+    loop (i: u64 = 0) {
+        if i >= len {
+            break
+        }
+        let k: u64 = r.below(n)
+        out.push(alphabet[k..(k + 1u64)])
+        continue(i + 1u64)
+    }
+    out
+}
+
+/// A timestamp as the logs carry it: [YYYY-MM-DD hh:mm:ss.ffffff].
+fn Prng.stamp(mut r: Prng) -> str {
+    "2026-01-${1u64 + r.below(28u64)} ${r.below(24u64)}:${r.below(60u64)}:${r.below(60u64)}.${r.below(1000000u64)}"
+}
+
+/// A bracketed field's text: random characters, with an escaped quote
+/// (a backslash and a quote, as the logs write it) every few parts.
+fn Prng.field(mut r: Prng, alphabet: str) -> str {
+    let out: str = ""
+    let parts: u64 = r.below(4u64)
+    loop (p: u64 = 0) {
+        if p >= parts {
+            break
+        }
+        out.push(r.text(alphabet, 1u64 + r.below(8u64)))
+        if r.below(4u64) == 0u64 {
+            out.push("\\\"")
+        }
+        continue(p + 1u64)
+    }
+    out
+}
+
+test "property: an access line comes back from its reader with the same fields" (seed: u64) {
+    let r: Prng = Prng { state: [seed + 22u64].to_vec() }
+    let alphabet: str = "abcXYZ019._~:/;=@&()[]-"
+    let uids: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    loop (t: u64 = 0) {
+        if t >= 200u64 {
+            break
+        }
+        let ip: str = "10.${r.below(250u64)}.${r.below(250u64)}.${r.below(250u64)}"
+        let ts: str = r.stamp()
+        let method: str = r.one_of(["GET", "POST", "PUT"])
+        let path: str = "/${r.text(alphabet, 1u64 + r.below(12u64))}"
+        let query: str = if r.below(2u64) == 0u64 {
+            ""
+        } else {
+            "?q=${r.text(alphabet, 1u64 + r.below(6u64))}"
+        }
+        let uri: str = "${path}${query}"
+        let protocol: str = "HTTP/1.${r.below(2u64)}"
+        let status: i64 = 200i64 + r.below(600u64).to_i64()
+        let referer: str = if r.below(2u64) == 0u64 {
+            "-"
+        } else {
+            "https://example/${r.text(alphabet, 1u64 + r.below(6u64))}"
+        }
+        let agent: str = if r.below(3u64) == 0u64 {
+            "-"
+        } else {
+            "${r.text(alphabet, 3u64 + r.below(20u64))}/1.0"
+        }
+        let ctype: str = r.one_of(["-", "text/html", "application/json"])
+        let uid: str = r.text(uids, 27u64)
+        let score_in: i64 = r.below(60u64).to_i64()
+        let score_out: i64 = r.below(10u64).to_i64()
+        let line: str = "${ip} - - [${ts}] \"${method} ${uri} ${protocol}\" ${status} ${r.below(5000u64)} \"${referer}\" \"${agent}\" \"${ctype}\" ${r.below(99999u64)} localhost 127.0.0.1 80 - - + \"${r.one_of(["-", "x", "0"])}\" ${uid} - - ${r.below(9999u64)} ${r.below(9999u64)} -% ${r.below(9999u64)} ${score_in} ${score_out}"
+        let rec: fpwb.parsers.AccessRecord = parse_access_line(line) ?? {
+            assert false
+            return ()
+        }
+        assert rec.unique_id == uid
+        assert rec.client_ip == .Some(ip)
+        assert rec.ts == .Some(ts)
+        assert rec.method == .Some(method)
+        assert rec.uri == .Some(uri)
+        assert rec.protocol == .Some(protocol)
+        assert rec.status == .Some(status)
+        assert rec.referer == .Some(referer)
+        assert rec.user_agent == .Some(agent)
+        assert rec.content_type == .Some(ctype)
+        assert rec.score_in == .Some(score_in)
+        assert rec.score_out == .Some(score_out)
+        continue(t + 1u64)
+    }
+}
+
+test "property: an alert line comes back from its reader with the same fields" (seed: u64) {
+    let r: Prng = Prng { state: [seed + 23u64].to_vec() }
+    // no quotes and no backslashes in the generated fields: a quote
+    // would end the field, and comes in only as the escaped form
+    let alphabet: str = "abcXYZ019 ._~:/;=@&()[]{}',|!?<>+*^#"
+    let uids: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let ctx: AlertCtx = alert_ctx()?
+    loop (t: u64 = 0) {
+        if t >= 150u64 {
+            break
+        }
+        let ts: str = r.stamp()
+        let ip: str = "10.${r.below(250u64)}.${r.below(250u64)}"
+        let port: u64 = 10000u64 + r.below(50000u64)
+        let uid: str = r.text(uids, 27u64)
+        let msgtext: str = r.field(alphabet)
+        let msg: str = r.field(alphabet)
+        let has_data: bool = r.below(4u64) != 0u64
+        let data: str = if has_data {
+            r.field(alphabet)
+        } else {
+            ""
+        }
+        let severity: str = r.one_of(["CRITICAL", "ERROR", "WARNING", "NOTICE"])
+        let rule_id: i64 = 1i64 + r.below(9999998u64).to_i64()
+        let uri: str = "/${r.text(alphabet, 1u64 + r.below(10u64))}"
+        let tags: Vec<str> = Vec.new<str>()
+        let ntags: u64 = r.below(7u64)
+        loop (k: u64 = 0) {
+            if k >= ntags {
+                break
+            }
+            tags.push("tag${r.below(5u64)}/${r.text("abc0123.-", 1u64 + r.below(6u64))}")
+            continue(k + 1u64)
+        }
+        let tags_part: str = ""
+        for tg in tags {
+            tags_part.push(" [tag \"${tg}\"]")
+        }
+        let data_part: str = if has_data {
+            " [data \"${data}\"]"
+        } else {
+            ""
+        }
+        let line: str = "[${ts}] [-:error] ${ip}:${port} ${uid} [client ${ip}] ModSecurity: Warning. ${msgtext} [file \"/opt/coraza/rules.d/R${r.below(99u64)}.conf\"] [line \"${1u64 + r.below(5000u64)}\"] [id \"${rule_id}\"] [msg \"${msg}\"]${data_part} [severity \"${severity}\"] [ver \"OWASP_CRS/3.3.0\"]${tags_part} [hostname \"localhost\"] [uri \"${uri}\"] [unique_id \"${uid}\"]"
+        let a: AlertRecord = parse_error_line_ctx(ctx, line) ?? {
+            assert false
+            return ()
+        }
+        assert a.unique_id == uid
+        assert a.rule_id == rule_id
+        assert a.severity == severity
+        assert a.uri == uri
+        assert a.msg == msg
+        assert a.data == data
+        assert a.tags.len() == ntags
+        loop (k: u64 = 0) {
+            if k >= ntags {
+                break
+            }
+            assert a.tags[k] == tags[k]
+            continue(k + 1u64)
+        }
+        continue(t + 1u64)
+    }
+}
+
+/// Percent-encoding as a browser sends a form: unreserved characters as
+/// they are, a space as '+', any other byte as %HH (uppercase hex).
+fn percent_encode(text: str) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out: str = std.text.with_capacity(text.len() * 3u64)
+    let n: u64 = text.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b: u8 = text.byte(i)
+        let unreserved: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if unreserved {
+            out.push(text[i..(i + 1u64)])
+        } else {
+            if b == 32u8 {
+                out.push("+")
+            } else {
+                let v: u64 = b.to_u64()
+                out.push("%")
+                out.push(hex[(v / 16u64)..((v / 16u64) + 1u64)])
+                out.push(hex[(v % 16u64)..((v % 16u64) + 1u64)])
+            }
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+test "property: percent-decoding undoes percent-encoding" (seed: u64) {
+    let r: Prng = Prng { state: [seed + 21u64].to_vec() }
+    let pieces: Vec<str> = ["a", "Z", "0", "-", ".", "_", "~", " ", "%", "+", "&", "=", "?", "/", "é", "ü", "中", "%2", "%zz", "+x"]
+    loop (t: u64 = 0) {
+        if t >= 200u64 {
+            break
+        }
+        let text: str = ""
+        let n: u64 = r.below(10u64)
+        loop (k: u64 = 0) {
+            if k >= n {
+                break
+            }
+            text.push(r.one_of(pieces))
+            continue(k + 1u64)
+        }
+        let encoded: str = percent_encode(text)
+        assert percent_decode(encoded) == text
+        continue(t + 1u64)
+    }
+}
+
+test "property: formatted numbers parse back to themselves" (seed: u64) {
+    let r: Prng = Prng { state: [seed + 24u64].to_vec() }
+    loop (t: u64 = 0) {
+        if t >= 300u64 {
+            break
+        }
+        let magnitude: u64 = r.below(1000000000000u64)
+        let n: i64 = if r.below(2u64) == 0u64 {
+            magnitude.to_i64()
+        } else {
+            0i64 - magnitude.to_i64()
+        }
+        let digits: str = fpwb.analysis.comma_i64(n).replace(",", "")
+        assert (std.num.parse_i64(digits) ?? 1i64) == n
+        let width: u64 = 1u64 + r.below(12u64)
+        let padded: str = pad_i64(n, width)
+        assert (std.num.parse_i64(padded) ?? 1i64) == n
+        if n >= 0i64 {
+            assert padded.len() >= width
+        }
+        continue(t + 1u64)
+    }
+}
