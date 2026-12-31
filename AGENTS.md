@@ -6,12 +6,14 @@ Run `blood guide` for syntax and laws, `blood guide std` for typed stdlib
 signatures, and `blood guide list` for all topics.
 
 - `blood check` — type- and convention-check the package; run after edits.
-- `blood test` — the full suite (~4.5 min; the web tests load the
+- `blood test` — the full suite (~3.5 min; the web tests load the
   tutorial-8 demo). `blood test -k "text"` picks by name.
-- `blood run` — build natively and serve on http://127.0.0.1:8000.
-  Run from the repository root: the app reads `static/` and `demo/`
-  relative to the working directory, and persists to
-  `crs-fp-workbench.db` (gitignored).
+- `blood run --release` — build natively and serve on http://127.0.0.1:8000
+  (`run.bat` / `run.sh` do the same; the debug build serves every page
+  1.3–1.6× slower). Run from the repository root: the app reads `static/`
+  and `demo/` relative to the working directory, and persists to
+  `crs-fp-workbench.db` (gitignored). `tools/perf_pages.ps1` (and its sh
+  twin) time the analysis pages against a running server.
 
 Layout: one file per module (`db`, `parsers`, `analysis`, `kb`,
 `seclang`, `condition_eval`, `web`, `main`), each declaring its

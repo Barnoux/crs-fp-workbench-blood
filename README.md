@@ -31,7 +31,7 @@ in the [Blood language](https://github.com/anomalyco/blood). The Python
 application is the parity oracle: every route (all 34), every analysis
 number, and every deliberate behavioral rule in
 [`docs/decisions.md`](docs/decisions.md) carries over, pinned by an
-oracle-derived test suite (119 tests) that runs green. Where the two
+oracle-derived test suite (141 tests) that runs green. Where the two
 languages' toolchains differ the divergence is honest and recorded in
 the decision log — e.g. the sandbox's never-guess parser replaces
 msc_pyparser, and the export's hard gate is a structural SecRule shape
@@ -41,7 +41,7 @@ Run it with the Blood toolchain:
 
 ```
 blood check        # type- and convention-check the whole workspace
-blood test         # the 119-test suite (demo data, loopback HTTP)
+blood test         # the 141-test suite (demo data, loopback HTTP)
 ```
 
 ## Log formats
