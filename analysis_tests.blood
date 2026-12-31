@@ -1631,3 +1631,70 @@ test "the duplicates report allocates only for new keys" {
         assert allocs < 40_000u64
     }
 }
+
+// ----------------------------------------------------- coverage: pins
+//
+// Both coverage analyses keep their counters per rule and per endpoint
+// instead of rescanning flat collections for every row. Their whole
+// output on a richer project (three custom rules over several endpoints,
+// a judged attack and a confirmed benign alert among the CRS evidence)
+// is pinned as one hash.
+
+/// A project with three custom rules over several endpoints. Rule 899001
+/// fires on u1-u4, 899002 on u3, u5 and u6; the CRS rule 942100 fires on
+/// u1 (judged a true positive), u2, u4 (confirmed benign), u5. Every
+/// request is blocked at threshold 5 (one critical alert).
+fn coverage_project() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let pid = seed_blank("coverage-rich")?
+    carrier(pid, "u1", 942100, "ARGS:keys", "k", "union select", "/site/login", "attack-sqli")?
+    carrier(pid, "u1", 899001, "ARGS:own", "a", "b", "/site/login", "attack-protocol")?
+    carrier(pid, "u2", 942100, "ARGS:keys", "k", "union select", "/site/login", "attack-sqli")?
+    carrier(pid, "u2", 899001, "ARGS:own", "a", "b", "/site/login", "attack-protocol")?
+    carrier(pid, "u3", 899001, "ARGS:own", "a", "b", "/site/login", "attack-protocol")?
+    carrier(pid, "u3", 899002, "ARGS:x", "x", "y", "/api/x", "attack-protocol")?
+    carrier(pid, "u4", 899001, "ARGS:own", "a", "b", "/api/x/8f14e45f-ceea-467f-a8d2-4b2b1e1c0e00", "attack-protocol")?
+    carrier(pid, "u4", 942100, "ARGS:q", "q", "select 1", "/api/x/8f14e45f-ceea-467f-a8d2-4b2b1e1c0e00", "attack-sqli")?
+    carrier(pid, "u5", 899002, "ARGS:x", "x", "y", "/site/login", "attack-protocol")?
+    carrier(pid, "u5", 942100, "ARGS:keys", "k", "union select", "/site/login", "attack-sqli")?
+    carrier(pid, "u6", 899002, "ARGS:x", "x", "y", "/other", "attack-protocol")?
+    for a in fpwb.db.alerts_iter(pid, .Some(942100), true)? {
+        if a.unique_id == "u1" {
+            fpwb.db.bulk_set_alert_label(pid, [a.id], .Some(TP), .None, .None)?
+        }
+        if a.unique_id == "u4" {
+            fpwb.db.bulk_set_alert_label(pid, [a.id], .Some(FP), .None, .None)?
+        }
+    }
+    pid
+}
+
+/// Every field of both coverage analyses, as one text.
+fn coverage_digest(rules: Vec<CustomRuleRow>, gaps: Vec<CoverageGap>) -> str {
+    let out: str = std.text.with_capacity(2048)
+    for r in rules {
+        out.push("R${r.rule_id}|${r.msg}|${r.severity ?? ""}|${r.alerts}|${r.reqs}|${r.tp_alerts}|${r.tp_reqs}|${r.blocked_reqs}|${r.verdict}|")
+        for e in r.endpoints {
+            out.push("${e.endpoint}:${e.alerts}:${e.crs_alerts}:${e.crs_reqs};")
+        }
+        out.push("\n")
+    }
+    for g in gaps {
+        out.push("G${g.endpoint}|${g.alerts}|${g.mass}|${g.mass_fp}|${g.covered_alerts}|${g.covered_mass}|${g.tuples}|${g.covered_tuples}|${g.tp_alerts}|${g.reqs}|")
+        for t in g.top_tuples {
+            out.push("${t.0}:${t.1};")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+@timeout(ms: 180000)
+test "the coverage analyses match the reference hash on a richer project" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pid = coverage_project()?
+        let ev = fpwb.db.evidence(pid)?
+        let h: u64 = fnv1a(coverage_digest(custom_rules_in(ev, 5), coverage_gaps_in(ev)))
+        // the hash of the richer project's coverage analyses as the first port computed them
+        assert h == 15862631359400485196u64
+    }
+}

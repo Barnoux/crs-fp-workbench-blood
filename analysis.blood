@@ -4183,19 +4183,46 @@ pub struct CustomRuleRow {
 /// traffic but silences nothing — or the exclusion it carries is too
 /// narrow to cover those parameters. Over the evidence the page has
 /// loaded.
+/// One custom rule, as the coverage analysis accumulates it.
+priv struct RuleAcc {
+    rule: i64
+    alerts: i64
+    msg: str
+    severity: Option<str>
+    /// distinct requests it fired on
+    reqs: u64
+    tp_alerts: u64
+    tp_reqs: u64
+    blocked_reqs: u64
+    /// (endpoint index, alerts, first position), most common first
+    endpoints: Vec<(u64, i64, u64)>
+}
+
+/// The analyst's own (900-series) rules, judged against the CRS evidence,
+/// over the evidence the page has loaded.
+///
+/// Each rule keeps its own counters; the endpoint, request and risk
+/// counts are filled in one pass each over pairs keyed by small indexes.
+/// (The first version rescanned its flat collections for every rule and
+/// every endpoint.)
 pub fn custom_rules_in(ev: fpwb.db.Evidence, threshold: i64) -> Vec<CustomRuleRow> {
     let alerts: [fpwb.db.Alert] = ev.alerts.view_of()
-    // custom-rule alerts per rule, endpoints as flat counters
-    let cr_alerts: Map<i64, i64> = Map.new<i64, i64>()
-    let cr_msg: Map<i64, str> = Map.new<i64, str>()
-    let cr_sev: Map<i64, Option<str>> = Map.new<i64, Option<str>>()
-    let cr_reqs: Set<(i64, str)> = Set.new<(i64, str)>()
-    let cr_eps: Map<(i64, str), i64> = Map.new<(i64, str), i64>()
-    let cr_eps_first: Map<(i64, str), u64> = Map.new<(i64, str), u64>()
+    let uid_index: Map<str, u64> = Map.new<str, u64>()
+    let uid_text: Vec<str> = Vec.new<str>()
+    let uri_ep: Map<str, u64> = Map.new<str, u64>()
+    let ep_index: Map<str, u64> = Map.new<str, u64>()
+    let ep_text: Vec<str> = Vec.new<str>()
+    let slot_of: Map<i64, u64> = Map.new<i64, u64>()
+    let rules: Vec<RuleAcc> = Vec.new<RuleAcc>()
+    // (rule slot, request index): the requests each rule fired on
+    let fired: Set<(u64, u64)> = Set.new<(u64, u64)>()
     // the requests and endpoint patterns a custom rule fired on: the only
     // CRS evidence the rows below read
-    let custom_uids: Set<str> = Set.new<str>()
-    let custom_eps: Set<str> = Set.new<str>()
+    let custom_uids: Set<u64> = Set.new<u64>()
+    let custom_eps: Set<u64> = Set.new<u64>()
+    // (rule slot, endpoint index) -> alerts, and first position
+    let ep_count: Map<(u64, u64), i64> = Map.new<(u64, u64), i64>()
+    let ep_first: Map<(u64, u64), u64> = Map.new<(u64, u64), u64>()
     let seq: u64 = 0
     for ai in 0..alerts.len() {
         let a: fpwb.db.Alert = alerts[ai]
@@ -4203,162 +4230,187 @@ pub fn custom_rules_in(ev: fpwb.db.Evidence, threshold: i64) -> Vec<CustomRuleRo
             continue
         }
         let rid: i64 = a.rule_id
-        if !cr_alerts.contains(rid) {
-            cr_msg.insert(rid, a.msg.clone())
-            cr_sev.insert(rid, a.severity.clone())
+        let found: Option<u64> = .None
+        if slot_of.get_view(rid) is .Some(sl) {
+            found = .Some(sl.to_owned())
         }
-        cr_alerts.insert(rid, ((cr_alerts.lookup(rid) ?? 0) + 1))
-        let _ = cr_reqs.insert((rid, a.unique_id.clone()))
-        let _ = custom_uids.insert(a.unique_id.clone())
-        let ek: (i64, str) = (rid, uri_pattern(.Some(a.uri.clone())))
-        if !cr_eps.contains(ek) {
-            cr_eps_first.insert(ek.clone(), seq)
+        let slot: u64 = match found {
+            .Some(sl) => sl,
+            .None => {
+                let sl: u64 = rules.len()
+                let _ = slot_of.insert(rid, sl)
+                rules.push(RuleAcc {
+                    rule: rid,
+                    alerts: 0,
+                    msg: a.msg.clone(),
+                    severity: a.severity.clone(),
+                    reqs: 0,
+                    tp_alerts: 0,
+                    tp_reqs: 0,
+                    blocked_reqs: 0,
+                    endpoints: Vec.new<(u64, i64, u64)>(),
+                })
+                sl
+            },
         }
-        let _ = custom_eps.insert(ek.1.clone())
-        cr_eps.insert(ek.clone(), ((cr_eps.lookup(ek) ?? 0) + 1))
+        rules[slot].alerts += 1
+        let uid: u64 = intern(mut uid_index, mut uid_text, a.unique_id)
+        let _ = custom_uids.insert(uid)
+        if fired.insert((slot, uid)) {
+            rules[slot].reqs += 1u64
+        }
+        let ep: u64 = intern_pattern(mut uri_ep, mut ep_index, mut ep_text, a.uri)
+        let _ = custom_eps.insert(ep)
+        let ek: (u64, u64) = (slot, ep)
+        if !ep_count.contains(ek) {
+            let _ = ep_first.insert(ek, seq)
+        }
+        let n_ep: i64 = ep_count.lookup(ek) ?? 0
+        let _ = ep_count.insert(ek, n_ep + 1)
         seq += 1u64
     }
     // no custom rule fired anywhere: there is nothing to judge, and the
     // CRS evidence stays unread
-    if cr_alerts.len() == 0u64 {
+    if rules.len() == 0u64 {
         return Vec.new<CustomRuleRow>()
     }
-    // CRS evidence per endpoint and per uid — only where a custom rule fired
-    let crs_by_endpoint: Map<str, i64> = Map.new<str, i64>()
-    let crs_reqs_by_endpoint: Set<(str, str)> = Set.new<(str, str)>()
-    let crs_by_uid: Map<str, Vec<fpwb.db.Alert>> = Map.new<str, Vec<fpwb.db.Alert>>()
+    // CRS evidence per endpoint and per request — only where a custom
+    // rule fired
+    let crs_alerts_ep: Map<u64, i64> = Map.new<u64, i64>()
+    let crs_seen: Set<(u64, u64)> = Set.new<(u64, u64)>()
+    let crs_reqs_ep: Map<u64, u64> = Map.new<u64, u64>()
+    // per custom request: its true-positive CRS alerts, its unreviewed ones
+    let tp_of: Map<u64, u64> = Map.new<u64, u64>()
+    let unrev_of: Set<u64> = Set.new<u64>()
     for a in ev.alerts {
         if fpwb.parsers.is_custom_rule(a.rule_id) {
             continue
         }
-        let ep: str = uri_pattern(.Some(a.uri.clone()))
+        let uid: u64 = intern(mut uid_index, mut uid_text, a.unique_id)
+        if custom_uids.contains(uid) {
+            if a.label == .Some(TP) {
+                let n_tp: u64 = tp_of.lookup(uid) ?? 0
+                let _ = tp_of.insert(uid, n_tp + 1u64)
+            }
+            if a.label == .None {
+                let _ = unrev_of.insert(uid)
+            }
+        }
+        let ep: u64 = intern_pattern(mut uri_ep, mut ep_index, mut ep_text, a.uri)
         if custom_eps.contains(ep) {
-            crs_by_endpoint.insert(ep.clone(), ((crs_by_endpoint.lookup(ep) ?? 0) + 1))
-            let _ = crs_reqs_by_endpoint.insert((ep.clone(), a.unique_id.clone()))
-        }
-        if custom_uids.contains(a.unique_id) {
-            let list: Vec<fpwb.db.Alert> = crs_by_uid.lookup(a.unique_id.clone()) ?? Vec.new<fpwb.db.Alert>()
-            list.push(a.clone())
-            crs_by_uid.insert(a.unique_id.clone(), list)
+            let n_ep: i64 = crs_alerts_ep.lookup(ep) ?? 0
+            let _ = crs_alerts_ep.insert(ep, n_ep + 1)
+            if crs_seen.insert((ep, uid)) {
+                let n_reqs: u64 = crs_reqs_ep.lookup(ep) ?? 0
+                let _ = crs_reqs_ep.insert(ep, n_reqs + 1u64)
+            }
         }
     }
-    let scores: Map<str, i64> = Map.new<str, i64>()
+    // each request's incoming score, by request index
+    let score_of: Vec<i64> = Vec.new<i64>()
     for r in ev.requests {
-        scores.insert(r.unique_id.clone(), (r.score_in ?? 0))
+        let u: u64 = intern(mut uid_index, mut uid_text, r.unique_id)
+        if u >= score_of.len() {
+            score_of.push(r.score_in ?? 0)
+        }
     }
-    // assemble, sorted by rule id, then rows sorted by -alerts
-    let rids: Set<i64> = Set.new<i64>()
-    for pair in cr_alerts.entries() {
-        let _ = rids.insert(pair.0)
+    // the risk counts, one pass over the (rule, request) pairs
+    for pair in fired.items_view() {
+        let slot: u64 = pair.0
+        let uid: u64 = pair.1
+        let tp: u64 = tp_of.lookup(uid) ?? 0
+        rules[slot].tp_alerts += tp
+        if tp > 0u64 {
+            rules[slot].tp_reqs += 1u64
+        } else {
+            let score: i64 = if uid < score_of.len() {
+                score_of[uid]
+            } else {
+                0
+            }
+            if score >= threshold && unrev_of.contains(uid) {
+                rules[slot].blocked_reqs += 1u64
+            }
+        }
     }
-    let rid_sorted: Vec<i64> = Vec.new<i64>()
-    for r in rids.items_view() {
-        rid_sorted.push(r)
+    // each rule's endpoints, one pass over the counted pairs
+    for pair in ep_count.entries() {
+        rules[pair.0.0].endpoints.push((pair.0.1, pair.1, (ep_first.lookup(pair.0) ?? 0u64)))
     }
-    rid_sorted.sort()
+    for slot in 0..rules.len() {
+        sort_endpoints(mut rules[slot].endpoints)
+    }
+    // rows by rule id, then sorted by alert count (most first)
+    let by_rule: Vec<(i64, u64)> = Vec.new<(i64, u64)>()
+    for slot in 0..rules.len() {
+        by_rule.push((rules[slot].rule, slot))
+    }
+    by_rule.sort_by { a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal } }
     let out: Vec<(i64, CustomRuleRow)> = Vec.new<(i64, CustomRuleRow)>()
-    for rid in rid_sorted {
-        // endpoints most_common
-        let ep_rows: Vec<(str, i64, u64)> = Vec.new<(str, i64, u64)>()
-        for pair in cr_eps.entries() {
-            if pair.0.0 == rid {
-                ep_rows.push((pair.0.1.clone(), pair.1, (cr_eps_first.lookup(pair.0) ?? 0u64)))
-            }
-        }
-        ep_rows.sort_by { a, b =>
-            if a.1 > b.1 { std.Ordering.Less } else if a.1 < b.1 { std.Ordering.Greater } else {
-                if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
-            }
-        }
+    for br in by_rule {
+        let slot: u64 = br.1
         let endpoints: Vec<CustomEndpoint> = Vec.new<CustomEndpoint>()
-        for e in ep_rows {
-            let ep: str = e.0.clone()
-            let crs_reqs: u64 = 0u64
-            for pr in crs_reqs_by_endpoint.items_view() {
-                if pr.0 == ep {
-                    crs_reqs += 1u64
-                }
-            }
+        for e in rules[slot].endpoints {
             endpoints.push(CustomEndpoint {
-                endpoint: e.0.clone(),
+                endpoint: ep_text[e.0].clone(),
                 alerts: e.1.to_u64(),
-                crs_alerts: (crs_by_endpoint.lookup(ep) ?? 0).to_u64(),
-                crs_reqs: crs_reqs,
+                crs_alerts: (crs_alerts_ep.lookup(e.0) ?? 0).to_u64(),
+                crs_reqs: crs_reqs_ep.lookup(e.0) ?? 0,
             })
         }
-        // risk: what does the rule fire ON?
-        let tp_alerts: u64 = 0
-        let tp_reqs: u64 = 0
-        let blocked_reqs: u64 = 0
-        for pr in cr_reqs.items_view() {
-            if pr.0 != rid {
-                continue
-            }
-            let uid: str = pr.1.clone()
-            let list: Vec<fpwb.db.Alert> = crs_by_uid.lookup(uid) ?? Vec.new<fpwb.db.Alert>()
-            let tp: u64 = 0
-            for a in list {
-                if a.label == .Some(TP) {
-                    tp += 1u64
-                }
-            }
-            tp_alerts += tp
-            if tp > 0u64 {
-                tp_reqs += 1u64
-            } else {
-                if ((scores.lookup(uid) ?? 0) >= threshold) {
-                    let has_unrev = false
-                    for a in list {
-                        if a.label == .None {
-                            has_unrev = true
-                        }
-                    }
-                    if has_unrev {
-                        blocked_reqs += 1u64
-                    }
-                }
-            }
-        }
-        let reqs: u64 = 0u64
-        for pr in cr_reqs.items_view() {
-            if pr.0 == rid {
-                reqs += 1u64
-            }
-        }
-        let verdict: str = if tp_reqs > 0u64 {
+        let verdict: str = if rules[slot].tp_reqs > 0u64 {
             "red"
         } else {
-            if blocked_reqs > 0u64 {
+            if rules[slot].blocked_reqs > 0u64 {
                 "amber"
             } else {
                 "green"
             }
         }
-        let n_alerts: i64 = cr_alerts.lookup(rid) ?? 0
-        out.push((0 - n_alerts, CustomRuleRow {
-            rule_id: rid,
-            msg: (cr_msg.lookup(rid) ?? "").clone(),
-            severity: cr_sev.lookup(rid) ?? .None,
-            alerts: n_alerts.to_u64(),
-            reqs: reqs,
+        out.push((0 - rules[slot].alerts, CustomRuleRow {
+            rule_id: rules[slot].rule,
+            msg: rules[slot].msg.clone(),
+            severity: rules[slot].severity.clone(),
+            alerts: rules[slot].alerts.to_u64(),
+            reqs: rules[slot].reqs,
             endpoints: endpoints,
-            tp_alerts: tp_alerts,
-            tp_reqs: tp_reqs,
-            blocked_reqs: blocked_reqs,
+            tp_alerts: rules[slot].tp_alerts,
+            tp_reqs: rules[slot].tp_reqs,
+            blocked_reqs: rules[slot].blocked_reqs,
             verdict: verdict,
         }))
     }
     out.sort_by { a, b =>
-        if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else {
-            if a.1.rule_id < b.1.rule_id { std.Ordering.Less } else if a.1.rule_id > b.1.rule_id { std.Ordering.Greater } else { std.Ordering.Equal }
+        if a.0 < b.0 {
+            std.Ordering.Less
+        } else {
+            if a.0 > b.0 {
+                std.Ordering.Greater
+            } else {
+                if a.1.rule_id < b.1.rule_id { std.Ordering.Less } else if a.1.rule_id > b.1.rule_id { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
         }
     }
     let rows: Vec<CustomRuleRow> = Vec.new<CustomRuleRow>()
     for oi in 0..out.len() {
-        let e = out[oi]
-        rows.push(e.1.clone())
+        rows.push(out[oi].1.clone())
     }
     rows
+}
+
+/// A rule's endpoints, most common first (count desc, first-seen ties).
+fn sort_endpoints(mut endpoints: Vec<(u64, i64, u64)>) {
+    endpoints.sort_by { a, b =>
+        if a.1 > b.1 {
+            std.Ordering.Less
+        } else {
+            if a.1 < b.1 {
+                std.Ordering.Greater
+            } else {
+                if a.2 < b.2 { std.Ordering.Less } else if a.2 > b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
 }
 
 /// One covered endpoint with its tuple-level coverage verdict.
@@ -4386,82 +4438,159 @@ pub struct CoverageGap {
 /// Endpoints where a custom rule fires on a TP request come first:
 /// that is the wrong-custom-rule case, a live blind spot. Over the
 /// evidence the page has loaded.
+/// One endpoint of the coverage gaps, as the analysis accumulates it.
+priv struct EpAcc {
+    /// the endpoint pattern's index
+    ep: u64
+    /// position of its first CRS alert in the evidence
+    first: u64
+    alerts: i64
+    mass: i64
+    mass_fp: i64
+    tp: i64
+    /// distinct requests carrying its CRS alerts
+    reqs: u64
+    /// alerts (and mass) on requests a custom rule fired on
+    covered_alerts: i64
+    covered_mass: i64
+    /// its (endpoint, target) tuples: target index -> mass
+    tuple_mass: Map<u64, i64>
+    /// the tuples with an alert on a request a custom rule fired on
+    tuple_covered: Set<u64>
+}
+
+/// Endpoints where the analyst's own rules fire, judged tuple by tuple,
+/// over the evidence the page has loaded.
+///
+/// Each endpoint keeps its own counters, filled in one pass over the CRS
+/// alerts; a row is read straight off its endpoint. (The first version
+/// rescanned the flat tuple and request collections for every row.)
 pub fn coverage_gaps_in(ev: fpwb.db.Evidence) -> Vec<CoverageGap> {
-    // endpoint pattern -> requests a custom rule fired on
-    let covered_eps: Set<(str, str)> = Set.new<(str, str)>()
-    for a in ev.alerts {
+    let alerts: [fpwb.db.Alert] = ev.alerts.view_of()
+    let uid_index: Map<str, u64> = Map.new<str, u64>()
+    let uid_text: Vec<str> = Vec.new<str>()
+    let uri_ep: Map<str, u64> = Map.new<str, u64>()
+    let ep_index: Map<str, u64> = Map.new<str, u64>()
+    let ep_text: Vec<str> = Vec.new<str>()
+    let tgt_index: Map<str, u64> = Map.new<str, u64>()
+    let tgt_text: Vec<str> = Vec.new<str>()
+    // (endpoint index, request index): where a custom rule fired
+    let covered: Set<(u64, u64)> = Set.new<(u64, u64)>()
+    let covered_eps: Set<u64> = Set.new<u64>()
+    // the covered endpoints, in first-seen order
+    let covered_list: Vec<u64> = Vec.new<u64>()
+    for a in alerts {
         if fpwb.parsers.is_custom_rule(a.rule_id) {
-            let _ = covered_eps.insert((uri_pattern(.Some(a.uri.clone())), a.unique_id.clone()))
+            let ep: u64 = intern_pattern(mut uri_ep, mut ep_index, mut ep_text, a.uri)
+            let uid: u64 = intern(mut uid_index, mut uid_text, a.unique_id)
+            let _ = covered.insert((ep, uid))
+            if covered_eps.insert(ep) {
+                covered_list.push(ep)
+            }
         }
-    }
-    let covered_endpoints: Set<str> = Set.new<str>()
-    for ce in covered_eps.items_view() {
-        let _ = covered_endpoints.insert(ce.0.clone())
     }
     // no custom rule covers any request: there is no gap to report, and
     // the CRS evidence stays unread
-    if covered_eps.len() == 0u64 {
+    if covered.len() == 0u64 {
         return Vec.new<CoverageGap>()
     }
-    // CRS alert stats per endpoint + tuple stats (ep\ttarget keys)
-    let ep_alerts: Map<str, i64> = Map.new<str, i64>()
-    let ep_mass: Map<str, i64> = Map.new<str, i64>()
-    let ep_mass_fp: Map<str, i64> = Map.new<str, i64>()
-    let ep_covered_alerts: Map<str, i64> = Map.new<str, i64>()
-    let ep_covered_mass: Map<str, i64> = Map.new<str, i64>()
-    let ep_tp: Map<str, i64> = Map.new<str, i64>()
-    let ep_reqs: Set<(str, str)> = Set.new<(str, str)>()
-    let ep_first: Map<str, u64> = Map.new<str, u64>()
-    let tuple_mass: Map<(str, str), i64> = Map.new<(str, str), i64>()
-    let tuple_covered: Set<(str, str)> = Set.new<(str, str)>()
-    let alerts: [fpwb.db.Alert] = ev.alerts.view_of()
+    // CRS stats per endpoint and per (endpoint, target) tuple
+    let slot_of: Map<u64, u64> = Map.new<u64, u64>()
+    let eps: Vec<EpAcc> = Vec.new<EpAcc>()
+    let ep_seen: Set<(u64, u64)> = Set.new<(u64, u64)>()
+    // every covered endpoint has a row, also where the CRS never fired
+    for ep in covered_list {
+        if slot_of.get_view(ep) is .None {
+            let sl: u64 = eps.len()
+            let _ = slot_of.insert(ep, sl)
+            eps.push(EpAcc {
+                ep: ep,
+                first: 0,
+                alerts: 0,
+                mass: 0,
+                mass_fp: 0,
+                tp: 0,
+                reqs: 0,
+                covered_alerts: 0,
+                covered_mass: 0,
+                tuple_mass: Map.new<u64, i64>(),
+                tuple_covered: Set.new<u64>(),
+            })
+        }
+    }
     for ai in 0..alerts.len() {
         let a: fpwb.db.Alert = alerts[ai]
         if fpwb.parsers.is_custom_rule(a.rule_id) {
             continue
         }
-        let ep: str = uri_pattern(.Some(a.uri.clone()))
-        let tgt: str = (a.target ?? "").clone()
-        let uid: str = a.unique_id.clone()
-        if !ep_alerts.contains(ep) {
-            ep_first.insert(ep.clone(), ai)
+        let ep: u64 = intern_pattern(mut uri_ep, mut ep_index, mut ep_text, a.uri)
+        let tgt: u64 = if a.target is .Some(t) {
+            intern(mut tgt_index, mut tgt_text, t)
+        } else {
+            intern(mut tgt_index, mut tgt_text, "")
         }
-        ep_alerts.insert(ep.clone(), ((ep_alerts.lookup(ep) ?? 0) + 1))
-        ep_mass.insert(ep.clone(), ((ep_mass.lookup(ep) ?? 0) + a.points))
+        let uid: u64 = intern(mut uid_index, mut uid_text, a.unique_id)
+        let found: Option<u64> = .None
+        if slot_of.get_view(ep) is .Some(sl) {
+            found = .Some(sl.to_owned())
+        }
+        let slot: u64 = match found {
+            .Some(sl) => sl,
+            .None => {
+                let sl: u64 = eps.len()
+                let _ = slot_of.insert(ep, sl)
+                eps.push(EpAcc {
+                    ep: ep,
+                    first: 0,
+                    alerts: 0,
+                    mass: 0,
+                    mass_fp: 0,
+                    tp: 0,
+                    reqs: 0,
+                    covered_alerts: 0,
+                    covered_mass: 0,
+                    tuple_mass: Map.new<u64, i64>(),
+                    tuple_covered: Set.new<u64>(),
+                })
+                sl
+            },
+        }
+        if eps[slot].alerts == 0 {
+            eps[slot].first = ai
+        }
+        eps[slot].alerts += 1
+        eps[slot].mass += a.points
         if a.label == .Some(FP) {
-            ep_mass_fp.insert(ep.clone(), ((ep_mass_fp.lookup(ep) ?? 0) + a.points))
+            eps[slot].mass_fp += a.points
         }
         if a.label == .Some(TP) {
-            ep_tp.insert(ep.clone(), ((ep_tp.lookup(ep) ?? 0) + 1))
+            eps[slot].tp += 1
         }
-        let _ = ep_reqs.insert((ep.clone(), uid.clone()))
-        let covered_here = covered_eps.contains((ep.clone(), uid.clone()))
-        if covered_here {
-            ep_covered_alerts.insert(ep.clone(), ((ep_covered_alerts.lookup(ep) ?? 0) + 1))
-            ep_covered_mass.insert(ep.clone(), ((ep_covered_mass.lookup(ep) ?? 0) + a.points))
+        if ep_seen.insert((slot, uid)) {
+            eps[slot].reqs += 1u64
         }
-        let tk: (str, str) = (ep.clone(), tgt.clone())
-        tuple_mass.insert(tk.clone(), ((tuple_mass.lookup(tk) ?? 0) + a.points))
+        let covered_here: bool = covered.contains((ep, uid))
         if covered_here {
-            let _ = tuple_covered.insert(tk)
+            eps[slot].covered_alerts += 1
+            eps[slot].covered_mass += a.points
+        }
+        let n_t: i64 = eps[slot].tuple_mass.lookup(tgt) ?? 0
+        let _ = eps[slot].tuple_mass.insert(tgt, n_t + a.points)
+        if covered_here {
+            let _ = eps[slot].tuple_covered.insert(tgt)
         }
     }
-    // assemble covered endpoints only
+    // the covered endpoints' rows: endpoints with a judged attack first,
+    // then by mass (heaviest first), ties in first-seen order
     let out: Vec<(i64, i64, u64, CoverageGap)> = Vec.new<(i64, i64, u64, CoverageGap)>()
-    for ep in covered_endpoints.items_view() {
-        let epc: str = ep.clone()
-        // tuples on this endpoint
-        let tuples: u64 = 0
-        let covered_tuples: u64 = 0
+    for ep in covered_list {
+        let slot: u64 = slot_of.lookup(ep) ?? continue
+        let tuples: u64 = eps[slot].tuple_mass.len()
+        let covered_tuples: u64 = eps[slot].tuple_covered.len()
         let top: Vec<(str, i64)> = Vec.new<(str, i64)>()
-        for tm in tuple_mass.entries() {
-            if tm.0.0 == epc {
-                tuples += 1u64
-                if tuple_covered.contains(tm.0) {
-                    covered_tuples += 1u64
-                } else {
-                    top.push((tm.0.1.clone(), tm.1))
-                }
+        for pair in eps[slot].tuple_mass.entries() {
+            if !eps[slot].tuple_covered.contains(pair.0) {
+                top.push((tgt_text[pair.0].clone(), pair.1))
             }
         }
         top.sort_by { a, b =>
@@ -4469,25 +4598,19 @@ pub fn coverage_gaps_in(ev: fpwb.db.Evidence) -> Vec<CoverageGap> {
                 if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal }
             }
         }
-        let reqs: u64 = 0
-        for pr in ep_reqs.items_view() {
-            if pr.0 == epc {
-                reqs += 1u64
-            }
-        }
-        let tp: i64 = ep_tp.lookup(epc) ?? 0
-        let mass: i64 = ep_mass.lookup(epc) ?? 0
-        out.push((if tp > 0 { 0 } else { 1 }, 0 - mass, (ep_first.lookup(epc) ?? 0u64), CoverageGap {
-            endpoint: epc,
-            alerts: (ep_alerts.lookup(epc) ?? 0).to_u64(),
+        let tp: i64 = eps[slot].tp
+        let mass: i64 = eps[slot].mass
+        out.push((if tp > 0 { 0 } else { 1 }, 0 - mass, eps[slot].first, CoverageGap {
+            endpoint: ep_text[ep].clone(),
+            alerts: eps[slot].alerts.to_u64(),
             mass: mass,
-            mass_fp: (ep_mass_fp.lookup(epc) ?? 0),
-            covered_alerts: (ep_covered_alerts.lookup(epc) ?? 0).to_u64(),
-            covered_mass: (ep_covered_mass.lookup(epc) ?? 0),
+            mass_fp: eps[slot].mass_fp,
+            covered_alerts: eps[slot].covered_alerts.to_u64(),
+            covered_mass: eps[slot].covered_mass,
             tuples: tuples,
             covered_tuples: covered_tuples,
             tp_alerts: tp.to_u64(),
-            reqs: reqs,
+            reqs: eps[slot].reqs,
             top_tuples: top,
         }))
     }
