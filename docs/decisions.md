@@ -384,6 +384,25 @@ revisit, the file reference takes you to the argument.
     make the server hold; the upload form states it. A larger set has to
     be split by time into separate projects (`web_tests` "a log upload
     larger than the server's default body limit loads").
+71. **[Blood port] The overview chart's program is a static file; the
+    page carries only its numbers.** The chart's script was built into
+    every overview page as two text blocks glued around one line of
+    per-request numbers, and the first block ended in a comment with no
+    line break after it: the numbers line was appended to that comment,
+    the browser refused the whole script, and the chart was never drawn
+    - from the first day of the port (the test looked for the numbers'
+    text, which was still there, inside the comment). The drawing
+    program now lives in `static/overview-chart.js`, unchanged, loaded
+    once and deferred like the other scripts; the page emits one data
+    line that starts right after the script tag (nothing can swallow
+    it), holds numbers only, and calls the program. The overview page
+    went from 24,389 to 11,872 bytes. Proved by `web_tests` "overview
+    shows the distribution and filters by verdict" (the data line, the
+    program's address, and that the program is no longer inline) and
+    "static serves css and refuses traversal" (the program is served as
+    a script), and in a headless browser: the chart is drawn on load,
+    drawn again after the threshold slider's live re-render and after a
+    filter change, follows the dark theme, with no page errors.
 
 ---
 

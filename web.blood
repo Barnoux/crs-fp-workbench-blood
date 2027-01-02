@@ -135,6 +135,7 @@ fn page(title: str, pid: Option<i64>, pname: str, active: str,
     b.raw_trusted("<script src=\"/static/htmx.min.js\"></script>")
     b.raw_trusted("<script src=\"/static/chart.umd.min.js\"></script>")
     b.raw_trusted("<script src=\"/static/undo.js\" defer></script>")
+    b.raw_trusted("<script src=\"/static/overview-chart.js\" defer></script>")
     b.raw_trusted("</head><body>")
     match pid {
         .Some(p) => push_nav(mut b, p, pname, active, ls),

@@ -30,6 +30,15 @@ test "static serves css and refuses traversal" {
         let r: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test/static/style.css"))?
         assert r.status == 200u16
         assert r.header("content-type") == .Some("text/css; charset=utf-8")
+        // the overview chart's program: a script, holding the drawing
+        // function the page calls after every render
+        let js: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test/static/overview-chart.js"))?
+        assert js.status == 200u16
+        assert js.header("content-type") == .Some("text/javascript; charset=utf-8")
+        let program: str = body_text(js)
+        assert program.contains("function fpwbRunOverviewChart()")
+        assert program.contains("window.fpwbDrawDistChart = function")
+        assert program.contains("window.fpwbChartCfg")
         let missing: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test/static/nope.css"))?
         assert missing.status == 404u16
         // an encoded traversal attempt is refused by the router (400)
@@ -179,10 +188,17 @@ test "overview shows the distribution and filters by verdict" {
         assert t.contains("Requests (filtered)")
         assert t.contains("10,000")
         assert t.contains("4,986")
-        assert t.contains("const cfg = { pid:")
+        // the chart's numbers: a data line that starts right after the
+        // script tag, so nothing can swallow it (a comment without a line
+        // break once did, and the chart was never drawn)
+        assert t.contains("<script>window.fpwbChartCfg = { pid:")
         assert t.contains("total: 10000")
         assert t.contains("blocked: 4986")
         assert t.contains("distChart")
+        // the drawing program is a static file, loaded once with the
+        // shell, not repeated inside every overview page
+        assert t.contains("src=\"/static/overview-chart.js\"")
+        assert !t.contains("fpwbDrawDistChart = function")
         // a verdict filter that matches nothing: no chart, no rows
         let nr: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test${loc}/overview?label=bogus"))?
         assert nr.status == 200u16
