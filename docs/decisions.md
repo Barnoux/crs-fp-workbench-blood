@@ -403,6 +403,40 @@ revisit, the file reference takes you to the argument.
     a script), and in a headless browser: the chart is drawn on load,
     drawn again after the threshold slider's live re-render and after a
     filter change, follows the dark theme, with no page errors.
+72. **[Blood port] The page shell loads the original shell's scripts
+    again.** The port's shell loaded htmx, the chart library and
+    `undo.js` only. The original's shell also loads `pivot.js` (the
+    menu on any payload value, URI or address), `quickjump.js`
+    (Ctrl+K), `labelkeys.js` (the F / T / C verdict keys) and its own
+    inline script (scroll kept across live updates, focus moved to the
+    re-rendered region, the progress bar, the error box for a refused
+    action), and its home page loads `dropzone.js`. No port page ever
+    loaded them, and the page parts they read were missing too (the
+    project's id on `<body>`, the quick-jump dialog, the progress-bar
+    element): clicking a value, the verdict keys, the quick jump and
+    the drag-and-drop upload did nothing, and a refused action looked
+    like no reaction. All of it is back as in the original - the
+    scripts are the original's own files, unchanged; the shell script
+    is its inline script moved into `static/shell.js` as it was written
+    (only the template's indentation is left out). Proved by `web_tests`
+    "home renders the create form and the demo button", "overview shows
+    the distribution and filters by verdict" and "static serves css and
+    refuses traversal", and in a headless browser with real clicks and
+    key presses: the menu opens on a value and closes on Escape, F
+    opens the cluster Label form with the verdict chosen, F labels a
+    request's match group at once, a refused action shows its message
+    under the form while the progress bar follows the request, Ctrl+K
+    finds a rule and Enter opens it, and choosing two log files enables
+    the upload, which lands on the new project. Two behaviours are the
+    original's own, with the same files, and are left as they are:
+    after F on the request page, focus lands on the re-rendered region
+    and not on the next row, because the swap event of the bundled htmx
+    does not name the form that sent the verdict; and Escape does
+    nothing while the cursor is in the note field, because the keys
+    script leaves text fields alone. One gap is left for its own
+    change: the undo notice after a plain form post (the path of a
+    browser without JavaScript) is not rendered - the port redirects
+    with the same one-time parameters, but no page reads them yet.
 
 ---
 

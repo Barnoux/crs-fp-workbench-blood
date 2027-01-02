@@ -20,6 +20,21 @@ test "home renders the create form and the demo button" {
         assert t.contains("Load tutorial-8 demo")
         assert t.contains("No projects yet")
         assert t.contains("CRS FP Workbench")
+        // the upload page loads its script: without it the drop zone does
+        // nothing and the upload button stays disabled
+        assert t.contains("src=\"/static/dropzone.js\"")
+        // the shell every page shares: the progress bar, and the scripts
+        // for the pivot menu, the quick jump, keyboard labeling, undo and
+        // the live-update behaviour (scroll, focus, error boxes)
+        assert t.contains("id=\"fpwb-busy\"")
+        assert t.contains("src=\"/static/pivot.js\"")
+        assert t.contains("src=\"/static/quickjump.js\"")
+        assert t.contains("src=\"/static/labelkeys.js\"")
+        assert t.contains("src=\"/static/undo.js\"")
+        assert t.contains("src=\"/static/shell.js\"")
+        // no project is open: no project id on the body, no quick-jump dialog
+        assert !t.contains("data-pid=")
+        assert !t.contains("id=\"fpwb-jump\"")
     }
 }
 
@@ -39,6 +54,14 @@ test "static serves css and refuses traversal" {
         assert program.contains("function fpwbRunOverviewChart()")
         assert program.contains("window.fpwbDrawDistChart = function")
         assert program.contains("window.fpwbChartCfg")
+        // the other page scripts are served as scripts too
+        let names: Vec<str> = ["pivot.js", "quickjump.js", "labelkeys.js", "undo.js", "shell.js", "dropzone.js"]
+        for name in names {
+            let s: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test/static/${name}"))?
+            assert s.status == 200u16
+            assert s.header("content-type") == .Some("text/javascript; charset=utf-8")
+            assert body_text(s).len() > 0u64
+        }
         let missing: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local.test/static/nope.css"))?
         assert missing.status == 404u16
         // an encoded traversal attempt is refused by the router (400)
@@ -181,6 +204,14 @@ test "overview shows the distribution and filters by verdict" {
         assert or.status == 200u16
         let t: str = body_text(or)
         assert t.contains("<h1>Overview")
+        // a project is open: its id on the page body (the pivot menu and
+        // the quick jump build their links from it) and the quick-jump
+        // dialog the Ctrl+K script opens
+        assert t.contains("<body data-pid=\"")
+        assert t.contains("id=\"fpwb-jump\"")
+        assert t.contains("id=\"fpwb-jump-input\"")
+        assert t.contains("id=\"fpwb-jump-results\"")
+        assert t.contains("id=\"fpwb-jump-btn\"")
         assert t.contains("Data quality:")
         assert t.contains("Score distribution")
         assert t.contains("Distribution table")

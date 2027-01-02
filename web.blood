@@ -132,18 +132,37 @@ fn page(title: str, pid: Option<i64>, pname: str, active: str,
     b.text(title)
     b.raw_trusted("</title>")
     b.raw_trusted("<link rel=\"stylesheet\" href=\"/static/style.css\">")
+    // the scripts every page loads, in the order the original shell loads
+    // them: the pivot menu, the quick jump, keyboard labeling and undo
+    // once each (deferred), then the live-update behaviour (scroll, focus,
+    // error boxes), then the overview chart's program
     b.raw_trusted("<script src=\"/static/htmx.min.js\"></script>")
     b.raw_trusted("<script src=\"/static/chart.umd.min.js\"></script>")
+    b.raw_trusted("<script src=\"/static/pivot.js\" defer></script>")
+    b.raw_trusted("<script src=\"/static/quickjump.js\" defer></script>")
+    b.raw_trusted("<script src=\"/static/labelkeys.js\" defer></script>")
     b.raw_trusted("<script src=\"/static/undo.js\" defer></script>")
+    b.raw_trusted("<script src=\"/static/shell.js\" defer></script>")
     b.raw_trusted("<script src=\"/static/overview-chart.js\" defer></script>")
-    b.raw_trusted("</head><body>")
+    // the project's id on the body: the pivot menu and the quick jump
+    // build their links from it; the progress bar shows requests in flight
+    match pid {
+        .Some(p) => b.raw_trusted("</head><body data-pid=\"${p}\"><div id=\"fpwb-busy\" aria-hidden=\"true\"></div>"),
+        .None => b.raw_trusted("</head><body><div id=\"fpwb-busy\" aria-hidden=\"true\"></div>"),
+    }
     match pid {
         .Some(p) => push_nav(mut b, p, pname, active, ls),
         .None => b.raw_trusted("<nav class=\"topnav\"><a class=\"brand\" href=\"/\">CRS&nbsp;FP&nbsp;Workbench</a></nav>"),
     }
     b.raw_trusted("<main>")
     b.raw_trusted(content)
-    b.raw_trusted("</main></body></html>")
+    b.raw_trusted("</main>")
+    // the quick-jump dialog (Ctrl+K): hidden until its script runs
+    match pid {
+        .Some(_) => b.raw_trusted("<div id=\"fpwb-jump\" class=\"jump-overlay\" hidden><div class=\"jump-box\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Quick jump\"><input type=\"text\" id=\"fpwb-jump-input\" autocomplete=\"off\" spellcheck=\"false\" placeholder=\"Rule ID, URI, payload value, request ID.\" aria-label=\"Quick jump search query\"><div id=\"fpwb-jump-results\" class=\"jump-results\"></div><p id=\"fpwb-jump-status\" class=\"vh\" role=\"status\"></p><p class=\"jump-hint small\">↑↓ navigate · Enter open · Esc close</p></div></div>"),
+        .None => { }
+    }
+    b.raw_trusted("</body></html>")
     b.to_str()
 }
 
@@ -516,6 +535,9 @@ fn handle_home() -> http.Response needs { sql.Db } fails { sql.Error } {
     c.raw_trusted("<p><label>Log files — netnea Apache pair or Caddy JSON<br><input type=\"file\" name=\"access_log\" required></label></p>")
     c.raw_trusted("<p><label>Second log file (netnea error log, or a second Caddy log)<br><input type=\"file\" name=\"error_log\"></label></p>")
     c.raw_trusted("<button type=\"submit\">Ingest &amp; verify</button></form></noscript>")
+    // the drop zone's script: drag and drop, the file chips, and the
+    // upload itself (without it the upload button stays disabled)
+    c.raw_trusted("<script src=\"/static/dropzone.js\" defer></script>")
     c.raw_trusted("<p class=\"small\">The format is detected per file. netnea pair: the extended Apache access log (with anomaly scores) + the ModSecurity error log. Caddy: the JSON logs of a Coraza WAF (access + WAF entries interleaved — upload several files and they are merged). A Caddy log serving several apps asks you to pick one app — the project is scoped to it. One upload carries up to ")
     c.text("${MAX_UPLOAD_BYTES / 1048576u64}")
     c.raw_trusted(" MB of log, all files together; a larger set has to be split by time into separate projects. Verification: the per-request anomaly score must equal the sum of its alert contributions (CRITICAL=5, ERROR=4, WARNING=3, NOTICE=2; Coraza scores are checked against the rule 980170 correlation report; monitor-only rules with severity <i>emergency</i> contribute 0).</p></div>")
