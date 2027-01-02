@@ -131,6 +131,9 @@ fn page(title: str, pid: Option<i64>, pname: str, active: str,
     b.raw_trusted("<title>")
     b.text(title)
     b.raw_trusted("</title>")
+    // the tab icon, as the original shell declares it (an inline drawing:
+    // the browser would otherwise ask for /favicon.ico on every page)
+    b.raw_trusted("<link rel=\"icon\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2310233f'/%3E%3Ctext x='16' y='21.5' font-size='12' font-family='monospace' font-weight='bold' fill='%2360a5fa' text-anchor='middle'%3EFP%3C/text%3E%3C/svg%3E\">")
     b.raw_trusted("<link rel=\"stylesheet\" href=\"/static/style.css\">")
     // the scripts every page loads, in the order the original shell loads
     // them: the pivot menu, the quick jump, keyboard labeling and undo

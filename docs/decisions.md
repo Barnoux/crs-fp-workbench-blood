@@ -426,8 +426,12 @@ revisit, the file reference takes you to the argument.
     opens the cluster Label form with the verdict chosen, F labels a
     request's match group at once, a refused action shows its message
     under the form while the progress bar follows the request, Ctrl+K
-    finds a rule and Enter opens it, and choosing two log files enables
-    the upload, which lands on the new project. Two behaviours are the
+    finds a rule and Enter opens it, and two log files dragged onto the
+    drop zone are listed (a second drop adds no duplicate, removing
+    them disables the upload again), enable the upload and land on the
+    new project. The tab icon the original's shell declares is back
+    too (an inline drawing; without it the browser asked for
+    `/favicon.ico` on every page and got a 404). Two behaviours are the
     original's own, with the same files, and are left as they are:
     after F on the request page, focus lands on the re-rendered region
     and not on the next row, because the swap event of the bundled htmx

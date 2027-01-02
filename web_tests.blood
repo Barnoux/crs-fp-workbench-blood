@@ -27,6 +27,9 @@ test "home renders the create form and the demo button" {
         // for the pivot menu, the quick jump, keyboard labeling, undo and
         // the live-update behaviour (scroll, focus, error boxes)
         assert t.contains("id=\"fpwb-busy\"")
+        // the tab icon the original shell declares (without it the browser
+        // asks for /favicon.ico on every page and gets a 404)
+        assert t.contains("<link rel=\"icon\" href=\"data:image/svg+xml,")
         assert t.contains("src=\"/static/pivot.js\"")
         assert t.contains("src=\"/static/quickjump.js\"")
         assert t.contains("src=\"/static/labelkeys.js\"")
